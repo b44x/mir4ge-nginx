@@ -100,7 +100,7 @@ RUN cd nginx \
 
 FROM nginx:${NGINX_VERSION} AS release
 
-LABEL org.opencontainers.image.source="https://github.com/b44x/mir4ge" \
+LABEL org.opencontainers.image.source="https://github.com/b44x/mir4ge-nginx" \
       org.opencontainers.image.description="nginx with mir4ge: honeypot traps and silent bans for web scanners and AI pentest agents" \
       org.opencontainers.image.licenses="BSD-2-Clause"
 

@@ -1,6 +1,6 @@
 # mir4ge
 
-[![ci](https://github.com/b44x/mir4ge/actions/workflows/ci.yml/badge.svg)](https://github.com/b44x/mir4ge/actions/workflows/ci.yml)
+[![ci](https://github.com/b44x/mir4ge-nginx/actions/workflows/ci.yml/badge.svg)](https://github.com/b44x/mir4ge-nginx/actions/workflows/ci.yml)
 
 > What the scanner sees isn't there.
 
@@ -23,7 +23,7 @@ By Michell Hoduń ([b4x](https://github.com/b44x)).
 Try it with Docker (amd64 and arm64):
 
 ```sh
-docker run --rm -p 8080:80 ghcr.io/b44x/mir4ge:edge
+docker run --rm -p 8080:80 ghcr.io/b44x/mir4ge-nginx:edge
 curl -i http://127.0.0.1:8080/        # 200
 curl -i http://127.0.0.1:8080/.env    # a decoy, and you are banned
 curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
