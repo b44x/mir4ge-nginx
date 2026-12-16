@@ -448,6 +448,24 @@ class Rewrites(unittest.TestCase):
 
 class Logging(unittest.TestCase):
 
+    def rule(self, ip):
+        lines = [l for l in read("rule.log").splitlines()
+                 if l.startswith(ip + " ")]
+        return lines[-1].split(" ", 1)[1]
+
+    def test_rule_variable(self):
+        for port, path, kw, expect in (
+                (MAIN, "/.env", {}, "trap:/.env"),
+                (MAIN, "/", {"ua": "LowUA"}, "ua:lowua"),
+                (BEHAVE, "/?x=lowsig", {}, "sig:low-sig"),
+                (BEHAVE, "/?q=%24%7Bjndi:x%7D", {},
+                 r"sig:\x5C$\x5C{\x5Cs*jndi:"),
+                (MAIN, "/", {}, "-")):
+            with self.subTest(path=path):
+                ip = fresh_ip()
+                request(port, path, ip, **kw)
+                self.assertEqual(self.rule(ip), expect)
+
     def test_log_injection_is_escaped(self):
         ip = fresh_ip()
         request(MAIN, "/.git/%0aINJECTED%22x%e2%80%ae", ip,
@@ -927,6 +945,17 @@ class Config(unittest.TestCase):
         self.refused("invalid score", server='mir4ge_sig "x" score=0;')
         self.refused("invalid parameter", server='mir4ge_sig "x" foo;')
         self.refused("pcre2_compile() failed", server='mir4ge_sig "(";')
+
+    def test_rule_names(self):
+        rc, err = self.nginx_t(server='mir4ge_sig "x" name=log4shell.v2_a-b;'
+                                      'mir4ge_ua "y" score=3 name=tool;')
+        self.assertEqual(rc, 0, err)
+        for bad in ("", "a/b", "a b", "\\x41", "x" * 33):
+            with self.subTest(name=bad):
+                self.refused("invalid name",
+                             server='mir4ge_sig "x" "name=%s";' % bad)
+        self.refused("invalid name", server='mir4ge_ua "x" name=;')
+        self.refused("invalid parameter", server='mir4ge_ua "x" bogus=1;')
 
     def test_notfound(self):
         rc, err = self.nginx_t(server="mir4ge_notfound 50/10s score=5;"

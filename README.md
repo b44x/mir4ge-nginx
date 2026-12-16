@@ -140,7 +140,7 @@ before broad ones.
 ### mir4ge_ua
 
 ```
-mir4ge_ua regex [score=N];
+mir4ge_ua regex [score=N] [name=name];
 context: http, server, location
 ```
 
@@ -150,7 +150,7 @@ A case-insensitive regular expression for the User-Agent header (its first
 ### mir4ge_sig
 
 ```
-mir4ge_sig regex [in=uri,args,headers] [score=N];
+mir4ge_sig regex [in=uri,args,headers] [score=N] [name=name];
 context: http, server, location
 ```
 
@@ -163,7 +163,8 @@ to look, everywhere by default:
 - `headers`: the first 1 KiB of each of the first 64 request headers.
 
 The first matching rule counts. A request whose signature gets its client
-banned never reaches the site. Request bodies are not inspected: that is a
+banned never reaches the site. `name` (letters, digits, `.`, `_`, `-`, up
+to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too. Request bodies are not inspected: that is a
 WAF's job.
 
 Write a backslash as `\x5c` in your patterns: nginx unescapes `\\`, `\t`,
@@ -252,8 +253,12 @@ inner level has none of its own.
 - `$mir4ge_status`: `pass`, `allow`, `scored`, `trap`, `ban`, `dry_trap`,
   `dry_ban`, or `-` in logs when the module did not look at the request.
 - `$mir4ge_score`: the client's score after this request.
+- `$mir4ge_rule`: what scored this request, such as `trap:/.env`,
+  `sig:rce` or `ua:scanner`. 404 bursts are counted after the access
+  log line is written: they show in the error log only.
 
-`conf/http.conf` defines a `mir4ge` log format with both.
+`conf/http.conf` defines a `mir4ge` log format with all three. For a SIEM,
+use `log_format ... escape=json` with the same variables.
 
 ## Rule packs
 
@@ -330,7 +335,7 @@ One line per event, at `warn` level (requests of already banned clients at
 
 ```
 mir4ge: trap key=203.0.113.5 score=10/10 banned=yes rule="/.env" uri="/.env" ua="curl/8.7.1"
-mir4ge: sig key=198.51.100.9 score=10/10 banned=yes rule="\$\{\s*(jndi|..." uri="/" ua="..."
+mir4ge: sig key=198.51.100.9 score=10/10 banned=yes rule="rce" uri="/" ua="..."
 mir4ge: notfound key=2001:db8:1:2::/64 score=5/10 banned=no rule="notfound 50/10s" uri="/admin.bak" ua="..."
 ```
 
@@ -373,7 +378,7 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 ## Development
 
 ```sh
-make test     # ASan + UBSan build, 80 end-to-end tests, fuzzing
+make test     # ASan + UBSan build, 82 end-to-end tests, fuzzing
 make smoke    # release image with examples/nginx.conf
 ```
 
