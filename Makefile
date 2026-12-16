@@ -9,6 +9,10 @@ SMOKE_PORT ?= 18888
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
 	docker build --target test -t $(TEST_IMAGE) .
+	docker run --rm -w /build/nginx $(TEST_IMAGE) sh -ec '\
+	  ./configure --without-http_rewrite_module --without-pcre \
+	    --with-compat --add-dynamic-module=/build/mir4ge >/dev/null && \
+	  make modules CC="cc -Wconversion -Wshadow"'
 	docker run --rm $(TEST_IMAGE)
 
 ## official nginx image with the module, rules and decoys installed

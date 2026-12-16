@@ -43,6 +43,7 @@ RUN cd nginx \
       --add-dynamic-module=/build/mir4ge \
       --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment" \
       --with-ld-opt="-fsanitize=address,undefined" \
+ && make modules CC="cc -Wconversion -Wshadow" \
  && make -j"$(nproc)" \
  && make install
 

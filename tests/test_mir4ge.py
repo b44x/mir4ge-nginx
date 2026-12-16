@@ -711,6 +711,32 @@ class NotFound(unittest.TestCase):
         self.assertEqual(request(BEHAVE, "/", ip)[0], 200)
         self.assertNotIn("notfound key=%s " % ip, read("error.log"))
 
+    def test_distinct_404_limits_keep_counts_and_share_scores(self):
+        for ip in (fresh_ip(), "2001:db8:404::1"):
+            with self.subTest(ip=ip):
+                key = "2001:db8:404::/64" if ":" in ip else ip
+                self.burst(ip, 1)
+                self.burst(ip, 1, "/articles/")
+                self.burst(ip, 1, "/archive/")
+                self.burst(ip, 1, "/media/")
+                self.assertEqual(request(BEHAVE, "/", ip)[0], 200)
+                self.assertIn("200 pass 0", "\n".join(access_lines(ip)))
+                self.burst(ip, 1, "/articles/")
+                self.assertTrue(wait_error_log(
+                    r"notfound key=%s score=4/10" % re.escape(key)))
+                self.burst(ip, 1, "/archive/")
+                self.assertTrue(wait_error_log(
+                    r"notfound key=%s score=10/10" % re.escape(key)))
+                self.assertEqual(request(BEHAVE, "/", ip)[0], 403)
+
+    def test_inherited_404_limit_spans_locations(self):
+        ip = fresh_ip()
+        self.burst(ip, 3)
+        self.burst(ip, 3, "/public/")
+        self.assertTrue(wait_error_log(
+            r"notfound key=%s score=10/10" % re.escape(ip)))
+        self.assertEqual(request(BEHAVE, "/", ip)[0], 403)
+
     def test_allowed_clients_and_off(self):
         self.burst("198.51.100.8", 20)
         self.assertEqual(request(BEHAVE, "/", "198.51.100.8")[0], 200)

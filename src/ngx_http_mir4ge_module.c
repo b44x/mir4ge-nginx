@@ -7,7 +7,7 @@
  *
  * How it works, in short:
  *
- *   - "traps" are URIs that no legitimate visitor of the site ever requests
+ *   - "traps" are URIs that the site does not use
  *     (/.env, /.git/config, /wp-login.php on a site without WordPress...);
  *   - "ua" rules match User-Agent strings of known scanning tools;
  *   - "sig" rules match attack payloads in the query string and headers;
@@ -16,9 +16,7 @@
  *   - a client whose score reaches the zone threshold is banned for a while,
  *     and banned clients can be held in a tarpit instead of getting a 403;
  *   - a trap answers with 404, or with a decoy document that is answered
- *     exactly like a real static file (same headers, ranges, 304), so that
- *     the scanner learns nothing true about the server and cannot tell the
- *     decoy from the real thing.
+ *     like a static file (headers, ranges, conditional requests).
  *
  * Security notes:
  *
@@ -27,7 +25,7 @@
  *     only for proxies listed in set_real_ip_from;
  *   - decoy documents are read once, at configuration time, with a size
  *     limit; requests can never make the module touch the filesystem;
- *   - only clients that hit a rule use memory in the zone; when the zone is
+ *   - scores and 404 counters use shared memory; when the zone is
  *     full, the least recently seen entries are evicted, and if that is not
  *     enough the module fails open (it does not block anybody);
  *   - everything taken from a request is escaped before it is logged.
@@ -40,6 +38,9 @@
 
 
 #define NGX_HTTP_MIR4GE_KEY_LEN        16
+/* A 404 key appends the mode and three normalized rule parameters. */
+#define NGX_HTTP_MIR4GE_BUCKET_LEN     (NGX_HTTP_MIR4GE_KEY_LEN + 1          \
+                                        + 3 * sizeof(uint32_t))
 #define NGX_HTTP_MIR4GE_SCORE_MAX      1000
 #define NGX_HTTP_MIR4GE_THRESHOLD_MAX  100000
 #define NGX_HTTP_MIR4GE_TIME_MAX       (30 * 24 * 60 * 60)
@@ -50,6 +51,7 @@
 #define NGX_HTTP_MIR4GE_HEADER_MAX     1024
 #define NGX_HTTP_MIR4GE_HEADERS_MAX    64
 #define NGX_HTTP_MIR4GE_LOG_MAX        256
+#define NGX_HTTP_MIR4GE_VAR_MAX        0x0fffffffU  /* ngx_variable_value_t.len:28 */
 #define NGX_HTTP_MIR4GE_EVICT_SCAN     64
 #define NGX_HTTP_MIR4GE_EXPIRE_N       2
 #define NGX_HTTP_MIR4GE_EVICT_N        16
@@ -96,9 +98,10 @@ typedef struct {
     time_t                       ban_until;
     ngx_uint_t                   score;
     ngx_msec_t                   nf_last;     /* last 404, for the bucket */
-    ngx_uint_t                   nf_excess;   /* 404 bucket, 1/1000 units */
+    uint32_t                     nf_excess;   /* 404 bucket, 1/1000 units */
+    uint32_t                     nf_period;   /* bucket lifetime in ms */
     u_char                       len;
-    u_char                       addr[NGX_HTTP_MIR4GE_KEY_LEN];
+    u_char                       addr[NGX_HTTP_MIR4GE_BUCKET_LEN];
 } ngx_http_mir4ge_node_t;
 
 
@@ -106,7 +109,6 @@ typedef struct {
     ngx_rbtree_t                 rbtree;
     ngx_rbtree_node_t            sentinel;
     ngx_queue_t                  queue;
-    ngx_uint_t                   bans;
     time_t                       nomem_logged;
 } ngx_http_mir4ge_shctx_t;
 
@@ -217,15 +219,16 @@ static ngx_int_t ngx_http_mir4ge_block(ngx_http_request_t *r,
 static void ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r);
 static void ngx_http_mir4ge_tarpit_cleanup(void *data);
 static ngx_int_t ngx_http_mir4ge_log_handler(ngx_http_request_t *r);
-static ngx_int_t ngx_http_mir4ge_lookup(ngx_http_request_t *r,
-    ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t delta,
-    time_t now, ngx_uint_t *score);
-static ngx_int_t ngx_http_mir4ge_notfound(ngx_http_request_t *r,
-    ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_ctx_t *ctx, time_t now,
+static void ngx_http_mir4ge_unlock(ngx_http_request_t *r,
+    ngx_http_mir4ge_zone_t *zone, ngx_int_t rc, time_t now);
+static ngx_int_t ngx_http_mir4ge_lookup(ngx_http_mir4ge_zone_t *zone,
+    ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t delta, time_t now, ngx_uint_t *score);
+static ngx_int_t ngx_http_mir4ge_notfound(ngx_http_mir4ge_zone_t *zone,
+    ngx_http_mir4ge_ctx_t *ctx, ngx_str_t *key, uint32_t hash, time_t now,
     ngx_uint_t *score);
 static ngx_http_mir4ge_node_t *ngx_http_mir4ge_find(
     ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len, uint32_t hash);
-static ngx_http_mir4ge_node_t *ngx_http_mir4ge_create(ngx_http_request_t *r,
+static ngx_http_mir4ge_node_t *ngx_http_mir4ge_create(
     ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len, uint32_t hash,
     time_t now);
 static void ngx_http_mir4ge_refresh(ngx_http_mir4ge_zone_t *zone,
@@ -256,8 +259,10 @@ static ngx_int_t ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+#if (NGX_PCRE)
 static ngx_int_t ngx_http_mir4ge_parse_name(ngx_conf_t *cf, ngx_str_t *value,
     ngx_str_t *name);
+#endif
 
 static char *ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -559,9 +564,9 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     ngx_shmtx_lock(&zone->shpool->mutex);
 
-    rc = ngx_http_mir4ge_lookup(r, zone, ctx, delta, now, &score);
+    rc = ngx_http_mir4ge_lookup(zone, ctx, delta, now, &score);
 
-    ngx_shmtx_unlock(&zone->shpool->mutex);
+    ngx_http_mir4ge_unlock(r, zone, rc, now);
 
     if (rc == NGX_ERROR) {
         /* the zone is full: fail open, but traps still answer as traps */
@@ -759,14 +764,15 @@ ngx_http_mir4ge_tarpit_cleanup(void *data)
 /*
  * Log phase: counts "404 Not Found" answers per client in a leaky bucket.
  * "mir4ge_notfound 50/10s" lets a client have 50 of them at once and then
- * 50 every 10 seconds; one more and the rule's score is added.  Content
- * discovery tools cannot do their job without piling up 404s, so this
- * catches them whatever their User-Agent and whatever paths they try.
+ * 50 every 10 seconds. An overflow adds the configured score.
  */
 
 static ngx_int_t
 ngx_http_mir4ge_log_handler(ngx_http_request_t *r)
 {
+    u_char                       buf[NGX_HTTP_MIR4GE_BUCKET_LEN];
+    uint32_t                     policy[3], hash;
+    ngx_str_t                    key;
     time_t                       now;
     ngx_int_t                    rc;
     ngx_uint_t                   score;
@@ -798,13 +804,28 @@ ngx_http_mir4ge_log_handler(ngx_http_request_t *r)
 
     lcf = ctx->lcf;
     zone = lcf->shm_zone->data;
+
+    /*
+     * Bucket keys (17 or 29 bytes) cannot equal score keys (4 or 16).
+     * Use values rather than configuration pointers so inherited rules
+     * and unchanged rules across reloads keep the same bucket.
+     */
+    policy[0] = (uint32_t) lcf->notfound_n;
+    policy[1] = (uint32_t) lcf->notfound_t;
+    policy[2] = (uint32_t) lcf->notfound_score;
+    ngx_memcpy(buf, ctx->key, ctx->key_len);
+    buf[ctx->key_len] = (u_char) lcf->dry_run;
+    ngx_memcpy(buf + ctx->key_len + 1, policy, sizeof(policy));
+    key.data = buf;
+    key.len = ctx->key_len + 1 + sizeof(policy);
+    hash = ngx_crc32_short(key.data, key.len);
     now = ngx_time();
 
     ngx_shmtx_lock(&zone->shpool->mutex);
 
-    rc = ngx_http_mir4ge_notfound(r, zone, ctx, now, &score);
+    rc = ngx_http_mir4ge_notfound(zone, ctx, &key, hash, now, &score);
 
-    ngx_shmtx_unlock(&zone->shpool->mutex);
+    ngx_http_mir4ge_unlock(r, zone, rc, now);
 
     if (rc == NGX_HTTP_MIR4GE_SCORED || rc == NGX_HTTP_MIR4GE_BANNED_NOW) {
         ctx->score = score;
@@ -959,9 +980,6 @@ ngx_http_mir4ge_match_trap(ngx_http_request_t *r, ngx_array_t *traps,
 {
     ngx_uint_t               i;
     ngx_http_mir4ge_trap_t  *trap;
-#if (NGX_PCRE)
-    ngx_int_t                rc;
-#endif
 
     if (traps == NULL) {
         return NULL;
@@ -995,16 +1013,8 @@ ngx_http_mir4ge_match_trap(ngx_http_request_t *r, ngx_array_t *traps,
 
 #if (NGX_PCRE)
         default: /* NGX_HTTP_MIR4GE_REGEX */
-            rc = ngx_regex_exec(trap[i].regex, uri, NULL, 0);
-
-            if (rc >= 0) {
+            if (ngx_http_mir4ge_exec(r, trap[i].regex, uri, &trap[i].pattern)) {
                 return &trap[i];
-            }
-
-            if (rc != NGX_REGEX_NO_MATCHED) {
-                ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
-                              "mir4ge: " ngx_regex_exec_n " failed: %i "
-                              "on trap \"%V\"", rc, &trap[i].pattern);
             }
             break;
 #endif
@@ -1019,7 +1029,6 @@ static ngx_http_mir4ge_ua_t *
 ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
 {
 #if (NGX_PCRE)
-    ngx_int_t              rc;
     ngx_str_t              s;
     ngx_uint_t             i;
     ngx_http_mir4ge_ua_t  *ua;
@@ -1039,16 +1048,8 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
     ua = uas->elts;
 
     for (i = 0; i < uas->nelts; i++) {
-        rc = ngx_regex_exec(ua[i].regex, &s, NULL, 0);
-
-        if (rc >= 0) {
+        if (ngx_http_mir4ge_exec(r, ua[i].regex, &s, &ua[i].pattern)) {
             return &ua[i];
-        }
-
-        if (rc != NGX_REGEX_NO_MATCHED) {
-            ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
-                          "mir4ge: " ngx_regex_exec_n " failed: %i "
-                          "on ua \"%V\"", rc, &ua[i].pattern);
         }
     }
 #endif
@@ -1206,7 +1207,7 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
         p = dst;
         q = src;
         ngx_unescape_uri(&p, &q, len, 0);
-        len = p - dst;
+        len = (size_t) (p - dst);
 
         t = src;
         src = dst;
@@ -1226,6 +1227,29 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
 #endif
 
 
+/* Reserve the log slot under the zone lock, then do I/O outside it. */
+static void
+ngx_http_mir4ge_unlock(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
+    ngx_int_t rc, time_t now)
+{
+    ngx_uint_t  report;
+
+    report = rc == NGX_ERROR
+             && now - zone->sh->nomem_logged >= NGX_HTTP_MIR4GE_NOMEM_LOG;
+    if (report) {
+        zone->sh->nomem_logged = now;
+    }
+
+    ngx_shmtx_unlock(&zone->shpool->mutex);
+
+    if (report) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "mir4ge: zone \"%V\" is full, client is not "
+                      "scored; consider a larger zone", &zone->name);
+    }
+}
+
+
 /*
  * All the functions below are called with the zone mutex held.
  *
@@ -1234,7 +1258,7 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
  */
 
 static ngx_int_t
-ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
+ngx_http_mir4ge_lookup(ngx_http_mir4ge_zone_t *zone,
     ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t delta, time_t now, ngx_uint_t *score)
 {
     ngx_http_mir4ge_node_t  *mn;
@@ -1260,8 +1284,8 @@ ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
             return NGX_HTTP_MIR4GE_CLEAN;
         }
 
-        mn = ngx_http_mir4ge_create(r, zone, ctx->key, ctx->key_len,
-                                     ctx->hash, now);
+        mn = ngx_http_mir4ge_create(zone, ctx->key, ctx->key_len,
+                                    ctx->hash, now);
         if (mn == NULL) {
             return NGX_ERROR;
         }
@@ -1278,64 +1302,60 @@ ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
 
 
 static ngx_int_t
-ngx_http_mir4ge_notfound(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
-    ngx_http_mir4ge_ctx_t *ctx, time_t now, ngx_uint_t *score)
+ngx_http_mir4ge_notfound(ngx_http_mir4ge_zone_t *zone,
+    ngx_http_mir4ge_ctx_t *ctx, ngx_str_t *key, uint32_t hash, time_t now,
+    ngx_uint_t *score)
 {
+    uint64_t                     leak, excess, capacity;
+    ngx_msec_t                   ms;
+    ngx_msec_int_t               elapsed;
+    ngx_http_mir4ge_node_t      *mn;
     ngx_http_mir4ge_loc_conf_t  *lcf = ctx->lcf;
 
-    uint64_t                 leak, excess, capacity;
-    ngx_msec_t               ms;
-    ngx_msec_int_t           elapsed;
-    ngx_http_mir4ge_node_t  *mn;
-
     mn = ngx_http_mir4ge_find(zone, ctx->key, ctx->key_len, ctx->hash);
-
     if (mn && mn->ban_until > now) {
         return NGX_HTTP_MIR4GE_BANNED;
     }
 
+    mn = ngx_http_mir4ge_find(zone, key->data, key->len, hash);
+    ms = ngx_current_msec;
+
     if (mn == NULL) {
-        mn = ngx_http_mir4ge_create(r, zone, ctx->key, ctx->key_len,
-                                     ctx->hash, now);
+        mn = ngx_http_mir4ge_create(zone, key->data, key->len, hash, now);
         if (mn == NULL) {
             return NGX_ERROR;
         }
-    }
 
-    ngx_queue_remove(&mn->queue);
-    ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
-
-    ms = ngx_current_msec;
-    capacity = (uint64_t) lcf->notfound_n * 1000;
-    excess = mn->nf_excess;
-
-    elapsed = (ngx_msec_int_t) (ms - mn->nf_last);
-
-    /* workers update their clocks separately: a few ms back is possible */
-
-    if (elapsed < 0) {
-        elapsed = 0;
-    }
-
-    if (mn->nf_last == 0) {
-        excess = 0;
-
-    } else {
-        leak = (uint64_t) elapsed * capacity / lcf->notfound_t;
-        excess = (excess > leak) ? excess - leak : 0;
-    }
-
-    excess += 1000;
-    mn->nf_last = ms;
-
-    if (excess <= capacity) {
-        mn->nf_excess = (ngx_uint_t) excess;
+        mn->nf_period = (uint32_t) lcf->notfound_t;
+        mn->nf_last = ms;
+        mn->nf_excess = 1000;
         return NGX_HTTP_MIR4GE_CLEAN;
     }
 
-    mn->nf_excess = 0;
+    /* Worker clocks may differ slightly. Never move the bucket back. */
+    elapsed = (ngx_msec_int_t) (ms - mn->nf_last);
+    if (elapsed < 0) {
+        elapsed = 0;
+    } else {
+        mn->nf_last = ms;
+    }
 
-    return ngx_http_mir4ge_add(zone, mn, lcf->notfound_score, now, score);
+    capacity = (uint64_t) lcf->notfound_n * 1000;
+    leak = ngx_min((uint64_t) elapsed, mn->nf_period) * capacity / mn->nf_period;
+    excess = mn->nf_excess > leak ? mn->nf_excess - leak : 0;
+    excess += 1000;
+
+    if (excess <= capacity) {
+        /* Configuration caps capacity at 100000 * 1000. */
+        mn->nf_excess = (uint32_t) excess;
+        ngx_queue_remove(&mn->queue);
+        ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
+        return NGX_HTTP_MIR4GE_CLEAN;
+    }
+
+    /* Release the empty bucket before allocating a score in a full zone. */
+    ngx_http_mir4ge_free(zone, mn);
+    return ngx_http_mir4ge_lookup(zone, ctx, lcf->notfound_score, now, score);
 }
 
 
@@ -1380,8 +1400,8 @@ ngx_http_mir4ge_find(ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len,
 
 
 static ngx_http_mir4ge_node_t *
-ngx_http_mir4ge_create(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
-    u_char *key, size_t len, uint32_t hash, time_t now)
+ngx_http_mir4ge_create(ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len,
+    uint32_t hash, time_t now)
 {
     ngx_http_mir4ge_node_t  *mn;
 
@@ -1395,13 +1415,6 @@ ngx_http_mir4ge_create(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
         mn = ngx_slab_alloc_locked(zone->shpool,
                                    sizeof(ngx_http_mir4ge_node_t));
         if (mn == NULL) {
-            if (now - zone->sh->nomem_logged >= NGX_HTTP_MIR4GE_NOMEM_LOG) {
-                zone->sh->nomem_logged = now;
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "mir4ge: zone \"%V\" is full, client is not "
-                              "scored; consider a larger zone", &zone->name);
-            }
-
             return NULL;
         }
     }
@@ -1450,7 +1463,6 @@ ngx_http_mir4ge_add(ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_node_t *mn,
 
     if (mn->score >= zone->threshold) {
         mn->ban_until = now + zone->ban_time;
-        zone->sh->bans++;
         return NGX_HTTP_MIR4GE_BANNED_NOW;
     }
 
@@ -1485,7 +1497,14 @@ ngx_http_mir4ge_expire(ngx_http_mir4ge_zone_t *zone, time_t now,
             q = ngx_queue_last(&zone->sh->queue);
             mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
 
-            if (mn->ban_until > now || now - mn->last < zone->window) {
+            if (mn->nf_period) {
+                if ((ngx_msec_int_t) (ngx_current_msec - mn->nf_last)
+                    < (ngx_msec_int_t) mn->nf_period)
+                {
+                    return;
+                }
+
+            } else if (mn->ban_until > now || now - mn->last < zone->window) {
                 return;
             }
 
@@ -1536,13 +1555,14 @@ ngx_http_mir4ge_free(ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_node_t *mn)
  * Answers like the static module does for a real file: 405 for methods
  * other than GET and HEAD, the Content-Type of the location ("types",
  * "default_type"), Last-Modified from the decoy file, ETag, byte ranges and
- * conditional requests.  Nothing in the answer marks it as a decoy.
+ * conditional requests.
  */
 
 static ngx_int_t
 ngx_http_mir4ge_send_fake(ngx_http_request_t *r, ngx_http_mir4ge_trap_t *trap)
 {
-    ngx_int_t     rc, i;
+    size_t        i;
+    ngx_int_t     rc;
     ngx_buf_t    *b;
     ngx_str_t    *uri;
     ngx_chain_t   out;
@@ -1558,7 +1578,7 @@ ngx_http_mir4ge_send_fake(ngx_http_request_t *r, ngx_http_mir4ge_trap_t *trap)
     }
 
     r->headers_out.status = NGX_HTTP_OK;
-    r->headers_out.content_length_n = trap->fake.len;
+    r->headers_out.content_length_n = (off_t) trap->fake.len;
     r->headers_out.last_modified_time = trap->fake_mtime;
 
     if (ngx_http_set_etag(r) != NGX_OK) {
@@ -1645,7 +1665,7 @@ ngx_http_mir4ge_log(ngx_http_request_t *r, ngx_uint_t level,
     }
 
     text.data = buf;
-    text.len = p - buf;
+    text.len = (size_t) (p - buf);
 
     ctx = ngx_http_mir4ge_get_ctx(r);
 
@@ -1713,7 +1733,7 @@ ngx_http_mir4ge_escape(ngx_pool_t *pool, ngx_str_t *src, ngx_str_t *dst)
         p = ngx_cpymem(p, "...", sizeof("...") - 1);
     }
 
-    dst->len = p - dst->data;
+    dst->len = (size_t) (p - dst->data);
 
     return NGX_OK;
 }
@@ -1816,20 +1836,16 @@ ngx_http_mir4ge_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
 
 static ngx_int_t
-ngx_http_mir4ge_status_variable(ngx_http_request_t *r,
-    ngx_http_variable_value_t *v, uintptr_t data)
+ngx_http_mir4ge_set_variable(ngx_http_variable_value_t *v, u_char *data,
+    size_t len)
 {
-    ngx_http_mir4ge_ctx_t  *ctx;
-
-    ctx = ngx_http_mir4ge_get_ctx(r->main);
-
-    if (ctx == NULL || ctx->status == NGX_HTTP_MIR4GE_ST_NONE) {
-        v->not_found = 1;
-        return NGX_OK;
+    /* Reject truncation when converting size_t to nginx's 28-bit field. */
+    if (len > NGX_HTTP_MIR4GE_VAR_MAX) {
+        return NGX_ERROR;
     }
 
-    v->len = ngx_http_mir4ge_status_text[ctx->status].len;
-    v->data = ngx_http_mir4ge_status_text[ctx->status].data;
+    v->len = len & NGX_HTTP_MIR4GE_VAR_MAX;
+    v->data = data;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
@@ -1839,10 +1855,29 @@ ngx_http_mir4ge_status_variable(ngx_http_request_t *r,
 
 
 static ngx_int_t
+ngx_http_mir4ge_status_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_str_t              *status;
+    ngx_http_mir4ge_ctx_t  *ctx;
+
+    ctx = ngx_http_mir4ge_get_ctx(r->main);
+
+    if (ctx == NULL || ctx->status == NGX_HTTP_MIR4GE_ST_NONE) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    status = &ngx_http_mir4ge_status_text[ctx->status];
+    return ngx_http_mir4ge_set_variable(v, status->data, status->len);
+}
+
+
+static ngx_int_t
 ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    u_char                 *p;
+    u_char                 *p, *end;
     ngx_http_mir4ge_ctx_t  *ctx;
 
     ctx = ngx_http_mir4ge_get_ctx(r->main);
@@ -1857,13 +1892,8 @@ ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    v->len = ngx_sprintf(p, "%ui", ctx->score) - p;
-    v->data = p;
-    v->valid = 1;
-    v->no_cacheable = 0;
-    v->not_found = 0;
-
-    return NGX_OK;
+    end = ngx_sprintf(p, "%ui", ctx->score);
+    return ngx_http_mir4ge_set_variable(v, p, (size_t) (end - p));
 }
 
 
@@ -1896,13 +1926,8 @@ ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    v->len = ngx_sprintf(p, "%s:%V", ctx->event, ctx->rule) - p;
-    v->data = p;
-    v->valid = 1;
-    v->no_cacheable = 0;
-    v->not_found = 0;
-
-    return NGX_OK;
+    ngx_sprintf(p, "%s:%V", ctx->event, ctx->rule);
+    return ngx_http_mir4ge_set_variable(v, p, len);
 }
 
 
@@ -1951,7 +1976,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            name.len = p - name.data;
+            name.len = (size_t) (p - name.data);
 
             if (name.len == 0) {
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
@@ -1960,7 +1985,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
 
             s.data = p + 1;
-            s.len = value[i].data + value[i].len - s.data;
+            s.len = (size_t) (value[i].data + value[i].len - s.data);
 
             size = ngx_parse_size(&s);
 
@@ -1992,7 +2017,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            zone->threshold = n;
+            zone->threshold = (ngx_uint_t) n;
             continue;
         }
 
@@ -2000,7 +2025,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             || ngx_strncmp(value[i].data, "window=", 7) == 0)
         {
             s.data = (u_char *) ngx_strchr(value[i].data, '=') + 1;
-            s.len = value[i].data + value[i].len - s.data;
+            s.len = (size_t) (value[i].data + value[i].len - s.data);
 
             n = ngx_parse_time(&s, 1);
 
@@ -2032,7 +2057,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            zone->ipv6_prefix = n;
+            zone->ipv6_prefix = (ngx_uint_t) n;
             continue;
         }
 
@@ -2048,7 +2073,7 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_ERROR;
     }
 
-    shm_zone = ngx_shared_memory_add(cf, &name, size,
+    shm_zone = ngx_shared_memory_add(cf, &name, (size_t) size,
                                      &ngx_http_mir4ge_module);
     if (shm_zone == NULL) {
         return NGX_CONF_ERROR;
@@ -2125,7 +2150,7 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     u_char                  *c;
     ngx_int_t                score;
     ngx_str_t               *value, file;
-    ngx_uint_t               i, caseless;
+    ngx_uint_t               i;
     ngx_http_mir4ge_trap_t  *trap;
 
     value = cf->args->elts;
@@ -2147,7 +2172,6 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     trap->type = NGX_HTTP_MIR4GE_PREFIX;
     trap->score = NGX_HTTP_MIR4GE_DEFAULT_SCORE;
-    caseless = 0;
     i = 1;
 
     if (value[1].len == 1 && value[1].data[0] == '=') {
@@ -2162,7 +2186,6 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                && value[1].data[1] == '*')
     {
         trap->type = NGX_HTTP_MIR4GE_REGEX;
-        caseless = 1;
         i = 2;
     }
 
@@ -2175,7 +2198,9 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (trap->type == NGX_HTTP_MIR4GE_REGEX) {
 #if (NGX_PCRE)
-        trap->regex = ngx_http_mir4ge_regex(cf, &trap->pattern, caseless);
+        /* Only the two-character operator "~*" ignores case. */
+        trap->regex = ngx_http_mir4ge_regex(cf, &trap->pattern,
+                                            value[1].len == 2);
         if (trap->regex == NULL) {
             return NGX_CONF_ERROR;
         }
@@ -2207,7 +2232,7 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            trap->score = score;
+            trap->score = (ngx_uint_t) score;
             continue;
         }
 
@@ -2350,7 +2375,7 @@ ngx_http_mir4ge_ua(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             return NGX_CONF_ERROR;
         }
 
-        ua->score = score;
+        ua->score = (ngx_uint_t) score;
     }
 
     /* User-Agent strings are matched case-insensitively */
@@ -2434,7 +2459,7 @@ ngx_http_mir4ge_sig(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            sig->score = score;
+            sig->score = (ngx_uint_t) score;
             continue;
         }
 
@@ -2451,7 +2476,7 @@ ngx_http_mir4ge_sig(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 }
 
                 word.data = p;
-                word.len = next - p;
+                word.len = (size_t) (next - p);
 
                 if (word.len == 3 && ngx_strncmp(p, "uri", 3) == 0) {
                     sig->in |= NGX_HTTP_MIR4GE_IN_URI;
@@ -2519,9 +2544,8 @@ ngx_http_mir4ge_notfound_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_http_mir4ge_loc_conf_t *lcf = conf;
 
     u_char      *slash;
-    ngx_int_t    n, score;
+    ngx_int_t    n, score, ms;
     ngx_str_t   *value, t;
-    ngx_msec_t   ms;
 
     if (lcf->notfound_n != NGX_CONF_UNSET_UINT) {
         return "is duplicate";
@@ -2545,21 +2569,21 @@ ngx_http_mir4ge_notfound_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         goto invalid;
     }
 
-    n = ngx_atoi(value[1].data, slash - value[1].data);
+    n = ngx_atoi(value[1].data, (size_t) (slash - value[1].data));
 
     t.data = slash + 1;
-    t.len = value[1].data + value[1].len - t.data;
+    t.len = (size_t) (value[1].data + value[1].len - t.data);
 
     ms = ngx_parse_time(&t, 0);
 
     if (n == NGX_ERROR || n < 1 || n > 100000
-        || ms == (ngx_msec_t) NGX_ERROR || ms < 1000 || ms > 3600000)
+        || ms == NGX_ERROR || ms < 1000 || ms > 3600000)
     {
         goto invalid;
     }
 
-    lcf->notfound_n = n;
-    lcf->notfound_t = ms;
+    lcf->notfound_n = (ngx_uint_t) n;
+    lcf->notfound_t = (ngx_msec_t) ms;
     lcf->notfound_score = NGX_HTTP_MIR4GE_DEFAULT_SCORE;
 
     lcf->notfound_rule.len = sizeof("notfound ") - 1 + value[1].len;
@@ -2587,7 +2611,7 @@ ngx_http_mir4ge_notfound_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             return NGX_CONF_ERROR;
         }
 
-        lcf->notfound_score = score;
+        lcf->notfound_score = (ngx_uint_t) score;
     }
 
     return NGX_CONF_OK;
@@ -2610,10 +2634,9 @@ ngx_http_mir4ge_tarpit(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_mir4ge_main_conf_t *mcf = conf;
 
-    ngx_int_t    n;
+    ngx_int_t    n, ms;
     ngx_str_t   *value, s;
     ngx_uint_t   i;
-    ngx_msec_t   ms;
 
     if (mcf->tarpit_delay != NGX_CONF_UNSET_MSEC
         || mcf->tarpit_max != NGX_CONF_UNSET_UINT)
@@ -2632,14 +2655,14 @@ ngx_http_mir4ge_tarpit(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
             ms = ngx_parse_time(&s, 0);
 
-            if (ms == (ngx_msec_t) NGX_ERROR || ms < 1000 || ms > 600000) {
+            if (ms == NGX_ERROR || ms < 1000 || ms > 600000) {
                 ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                    "invalid delay \"%V\", it must be between "
                                    "1s and 10m", &value[i]);
                 return NGX_CONF_ERROR;
             }
 
-            mcf->tarpit_delay = ms;
+            mcf->tarpit_delay = (ngx_msec_t) ms;
             continue;
         }
 
@@ -2654,7 +2677,7 @@ ngx_http_mir4ge_tarpit(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return NGX_CONF_ERROR;
             }
 
-            mcf->tarpit_max = n;
+            mcf->tarpit_max = (ngx_uint_t) n;
             continue;
         }
 
@@ -2725,6 +2748,8 @@ ngx_http_mir4ge_parse_score(ngx_str_t *value)
 }
 
 
+#if (NGX_PCRE)
+
 /* "name=" gives a rule a short name for logs: [A-Za-z0-9._-], 1 to 32 */
 
 static ngx_int_t
@@ -2749,7 +2774,7 @@ ngx_http_mir4ge_parse_name(ngx_conf_t *cf, ngx_str_t *value, ngx_str_t *name)
         }
     }
 
-    name->len = last - name->data;
+    name->len = (size_t) (last - name->data);
 
     return NGX_OK;
 
@@ -2760,6 +2785,9 @@ invalid:
                        "\".\", \"_\" or \"-\"", value);
     return NGX_ERROR;
 }
+
+
+#endif
 
 
 /*

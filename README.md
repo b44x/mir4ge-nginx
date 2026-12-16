@@ -33,7 +33,9 @@ The image is the official nginx image with mir4ge, its rules and
 `/etc/nginx/nginx.conf`. Every container gets its own decoys and secret
 traps when it first starts.
 
-From source, against the nginx version you run (`nginx -v`):
+For a source build, use the nginx version you run (`nginx -v`). The bundled
+rules require PCRE. A build without PCRE supports exact and prefix traps
+and 404 counting. Omit regex traps, `mir4ge_ua` and `mir4ge_sig` in that case.
 
 ```sh
 cd nginx-1.30.9
@@ -79,9 +81,11 @@ day, look at the `mir4ge:` lines in the error log, then switch it off.
    its score. After the answer, a **404** counts in a per client bucket;
    overflowing it adds a score too.
 2. Scores are kept per client in a shared memory zone: IPv4 address, or IPv6
-   /64 network. A client that does nothing suspicious uses no memory at all.
+   /64 network. A scored request or a counted 404 creates a zone entry.
 3. When the score reaches the zone `threshold`, the client is banned for
-   `ban` time. Scores older than `window` are forgotten.
+   `ban` time. Each new scoring event restarts the `window` timer. After
+   a full window without points, the entire score resets. A ban expires
+   on its own timer.
 4. A trap always answers as a trap: `404`, or the decoy given with `fake=`.
    Banned clients get `403` (`mir4ge_action deny`), have their connection
    closed without an answer (`close`), or wait in the tarpit (`tarpit`).
@@ -100,9 +104,11 @@ context: http
 ```
 
 Declares a shared memory zone for scores and bans. Defaults: `threshold=10`,
-`ban=1h`, `window=10m`, `ipv6_prefix=64`. Each tracked client takes about 128
-bytes, so 10m holds about 80 000 of them. When the zone is full, the least
-recently seen clients are dropped. Scores and bans survive `nginx -s reload`.
+`ban=1h`, `window=10m`, `ipv6_prefix=64`. A 10 MB zone holds about 80 000
+entries on a typical 64-bit build. Each client can have one score entry
+and one entry per active 404 counter in each mode. When the zone fills up,
+nginx evicts older entries, preferring those without an active ban.
+Scores and bans survive `nginx -s reload`.
 
 ### mir4ge
 
@@ -176,13 +182,17 @@ mir4ge_notfound N/time [score=N] | off;     default: off
 context: http, server, location
 ```
 
-Content discovery tools (ffuf, gobuster, an AI agent guessing paths) cannot
-work without piling up "404 Not Found" answers. This counts them per client
-in a leaky bucket: `50/10s` lets a client have 50 at once, and 50 more every
-10 seconds; the next one adds `score` (10 by default) and empties the bucket.
-Rates from 1 per 1s up to 100000 per 1h.
+Each client has a leaky bucket for 404 responses. With `50/10s` the bucket
+holds 50 responses and drains at five per second. Overflow adds `score`
+(10 by default) and empties the bucket. The count ranges from 1 to 100000
+and the period from 1 second to 1 hour.
 
-A missing image or two never get near it; a fuzzer gets there in seconds.
+Within a zone, locations with the same count, period and score share a
+bucket, including locations that inherit the rule. Changing any of these
+values selects a separate bucket. For example, a 404 under `50/10s` does
+not count toward a location's `1/1m` limit. Both rules contribute to the
+same client score and ban within each mode.
+
 In the access log, `$mir4ge_score` shows the score before the 404 was
 counted.
 
@@ -357,9 +367,9 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 - Shared memory is fixed by `mir4ge_zone`. It never grows. When it is full,
   the oldest entries are evicted, and if that is not enough the client is
   simply not scored (fail open, logged at most once a minute).
-- Per request: one lookup under the zone lock, a few string compares and the
-  regular expressions of the rules in use; a second lookup after a 404 if
-  `mir4ge_notfound` is on. Add `pcre_jit on;` to the main
+- Each evaluated request looks up the score under the zone lock. With
+  `mir4ge_notfound` enabled, a 404 also checks the ban and updates the
+  appropriate bucket in the log phase. Add `pcre_jit on;` to the main
   configuration. Measured on the bare static file benchmark (2 workers, a
   browser-like request with 6 headers and a query string): about 0.4 µs of
   CPU per request for traps and User-Agent rules, about 1.5 µs with the
@@ -386,7 +396,7 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 ## Development
 
 ```sh
-make test     # ASan + UBSan build, 82 end-to-end tests, fuzzing
+make test     # builds with and without PCRE, ASan + UBSan end-to-end tests
 make smoke    # release image with examples/nginx.conf
 ```
 
