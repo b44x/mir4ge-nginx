@@ -75,3 +75,23 @@ jobs:
             docker buildx imagetools create -t "$GHCR_IMAGE:$tag" \
               "$GHCR_IMAGE:$v-amd64" "$GHCR_IMAGE:$v-arm64"
           done
+
+  release:
+    needs: manifest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Publish the annotated tag as a GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag \
+              --title "mir4ge $GITHUB_REF_NAME"
+          fi
