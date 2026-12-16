@@ -42,6 +42,7 @@ PROC = None
 
 _ips = itertools.count(1)
 _ips_lock = threading.Lock()
+_sent = {}                  # client address -> requests sent
 
 
 def fresh_ip():
@@ -59,6 +60,8 @@ def request(port, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
     if own:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers = dict(headers or {}, **{"X-Forwarded-For": ip})
+    with _ips_lock:
+        _sent[ip] = _sent.get(ip, 0) + 1
     if ua is not None:
         headers["User-Agent"] = ua
     try:
@@ -81,9 +84,31 @@ def read(name):
         return f.read().decode("latin-1")
 
 
+def log_lines(name, ip, timeout=5):
+    """Lines of log NAME for client IP.  nginx writes them after it sent
+    the answer, so the client can be faster: wait for one line per request
+    sent."""
+    deadline = time.time() + timeout
+    while True:
+        lines = [line for line in read(name).splitlines()
+                 if line.startswith(ip + " ")]
+        if len(lines) >= _sent.get(ip, 0) or time.time() > deadline:
+            return lines
+        time.sleep(0.02)
+
+
 def access_lines(ip):
-    return [line for line in read("access.log").splitlines()
-            if line.startswith(ip + " ")]
+    return log_lines("access.log", ip)
+
+
+def wait_error_log(pattern, timeout=5):
+    """Events counted in the log phase come after the answer too."""
+    deadline = time.time() + timeout
+    while not re.search(pattern, read("error.log")):
+        if time.time() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def slurp(path):
@@ -449,9 +474,7 @@ class Rewrites(unittest.TestCase):
 class Logging(unittest.TestCase):
 
     def rule(self, ip):
-        lines = [l for l in read("rule.log").splitlines()
-                 if l.startswith(ip + " ")]
-        return lines[-1].split(" ", 1)[1]
+        return log_lines("rule.log", ip)[-1].split(" ", 1)[1]
 
     def test_rule_variable(self):
         for port, path, kw, expect in (
@@ -646,11 +669,10 @@ class NotFound(unittest.TestCase):
         self.burst(ip, 5)
         self.assertEqual(request(BEHAVE, "/", ip)[0], 200)
         self.burst(ip, 1, "/one-more-")
+        self.assertTrue(wait_error_log(
+            r'mir4ge: notfound key=%s score=10/10 banned=yes '
+            r'rule="notfound 5/2s" uri="/one-more-0"' % re.escape(ip)))
         self.assertEqual(request(BEHAVE, "/", ip)[0], 403)
-        self.assertRegex(read("error.log"),
-                         r'mir4ge: notfound key=%s score=10/10 banned=yes '
-                         r'rule="notfound 5/2s" uri="/one-more-0"'
-                         % re.escape(ip))
 
     def test_bucket_drains(self):
         ip = fresh_ip()
