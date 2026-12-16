@@ -1,5 +1,7 @@
 # mir4ge
 
+[![ci](https://github.com/b44x/mir4ge/actions/workflows/ci.yml/badge.svg)](https://github.com/b44x/mir4ge/actions/workflows/ci.yml)
+
 > What the scanner sees isn't there.
 
 **mir4ge** is an nginx module that sets honeypot traps for automated web
@@ -18,12 +20,19 @@ By Michell Hoduń ([b4x](https://github.com/b44x)).
 
 ## Quick start
 
-With Docker:
+Try it with Docker (amd64 and arm64):
 
 ```sh
-make release          # official nginx image + mir4ge, rules and decoys
-make smoke            # start it and check that a trap bans a client
+docker run --rm -p 8080:80 ghcr.io/b44x/mir4ge:edge
+curl -i http://127.0.0.1:8080/        # 200
+curl -i http://127.0.0.1:8080/.env    # a decoy, and you are banned
+curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
 ```
+
+The image is the official nginx image with mir4ge, its rules and
+`examples/nginx.conf`; mount your own `nginx.conf` over
+`/etc/nginx/nginx.conf`. Every container gets its own decoys and secret
+traps when it first starts.
 
 From source, against the nginx version you run (`nginx -v`):
 

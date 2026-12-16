@@ -18,10 +18,8 @@ release:
 ## start the release image with examples/nginx.conf and poke it
 smoke: release
 	@docker rm -f mir4ge-smoke >/dev/null 2>&1 || true
-	docker run -d --name mir4ge-smoke -p 127.0.0.1:$(SMOKE_PORT):80 $(IMAGE) \
-	    sh -c 'cp /etc/nginx/mir4ge/example-nginx.conf /etc/nginx/nginx.conf \
-	           && nginx -t && exec nginx -g "daemon off;"'
-	@sleep 1
+	docker run -d --name mir4ge-smoke -p 127.0.0.1:$(SMOKE_PORT):80 $(IMAGE)
+	@sleep 2
 	@set -e; \
 	  s=$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$(SMOKE_PORT)/); \
 	  echo "GET /       -> $$s"; test "$$s" = 200; \

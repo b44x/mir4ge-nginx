@@ -100,12 +100,17 @@ RUN cd nginx \
 
 FROM nginx:${NGINX_VERSION} AS release
 
+LABEL org.opencontainers.image.source="https://github.com/b44x/mir4ge" \
+      org.opencontainers.image.description="nginx with mir4ge: honeypot traps and silent bans for web scanners and AI pentest agents" \
+      org.opencontainers.image.licenses="BSD-2-Clause"
+
 COPY --from=module /build/nginx/objs/ngx_http_mir4ge_module.so \
      /usr/lib/nginx/modules/ngx_http_mir4ge_module.so
 COPY conf /etc/nginx/mir4ge
 COPY rules /etc/nginx/mir4ge/rules
 COPY fake /etc/nginx/mir4ge/fake
-COPY examples/nginx.conf /etc/nginx/mir4ge/example-nginx.conf
+# works out of the box; mount your own nginx.conf over it
+COPY examples/nginx.conf /etc/nginx/nginx.conf
 COPY tools/mir4ge-init /usr/local/bin/mir4ge-init
 # every new container gets its own decoys and secret traps at first start
 COPY tools/40-mir4ge-init.sh /docker-entrypoint.d/40-mir4ge-init.sh
