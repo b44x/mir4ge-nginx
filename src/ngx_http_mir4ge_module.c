@@ -90,7 +90,7 @@
 
 
 typedef struct {
-    ngx_rbtree_node_t            node;        /* node.key: crc32 of addr */
+    ngx_rbtree_node_t            node;        /* address hash by mode */
     ngx_queue_t                  queue;       /* LRU, most recent first */
     time_t                       last;
     time_t                       ban_until;
@@ -186,6 +186,7 @@ typedef struct {
     ngx_http_mir4ge_loc_conf_t  *lcf;         /* where it was judged */
     const char                  *event;       /* what matched, for */
     ngx_str_t                   *rule;        /* $mir4ge_rule */
+    uint32_t                     hash;
     size_t                       key_len;
     u_char                       key[NGX_HTTP_MIR4GE_KEY_LEN];
 } ngx_http_mir4ge_ctx_t;
@@ -217,11 +218,11 @@ static void ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r);
 static void ngx_http_mir4ge_tarpit_cleanup(void *data);
 static ngx_int_t ngx_http_mir4ge_log_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_mir4ge_lookup(ngx_http_request_t *r,
-    ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len, ngx_uint_t delta,
+    ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t delta,
     time_t now, ngx_uint_t *score);
 static ngx_int_t ngx_http_mir4ge_notfound(ngx_http_request_t *r,
-    ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_loc_conf_t *lcf,
-    u_char *key, size_t len, time_t now, ngx_uint_t *score);
+    ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_ctx_t *ctx, time_t now,
+    ngx_uint_t *score);
 static ngx_http_mir4ge_node_t *ngx_http_mir4ge_find(
     ngx_http_mir4ge_zone_t *zone, u_char *key, size_t len, uint32_t hash);
 static ngx_http_mir4ge_node_t *ngx_http_mir4ge_create(ngx_http_request_t *r,
@@ -537,6 +538,17 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     /* remembered for the log phase, where 404 answers are counted */
     ctx->lcf = lcf;
 
+    /*
+     * A dry run and enforcement can share a zone, even across a reload.
+     * Complementing the hash gives the same address two distinct tree
+     * keys. The full address still breaks ties between different clients.
+     * Reuse this key when counting 404s in the log phase.
+     */
+    ctx->hash = ngx_crc32_short(ctx->key, ctx->key_len);
+    if (lcf->dry_run) {
+        ctx->hash = ~ctx->hash;
+    }
+
     trap = ngx_http_mir4ge_match_trap(r, lcf->traps, &ctx->uri);
     ua = ngx_http_mir4ge_match_ua(r, lcf->uas);
     sig = ngx_http_mir4ge_match_sig(r, lcf->sigs, &ctx->uri);
@@ -547,8 +559,7 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     ngx_shmtx_lock(&zone->shpool->mutex);
 
-    rc = ngx_http_mir4ge_lookup(r, zone, ctx->key, ctx->key_len, delta, now,
-                                &score);
+    rc = ngx_http_mir4ge_lookup(r, zone, ctx, delta, now, &score);
 
     ngx_shmtx_unlock(&zone->shpool->mutex);
 
@@ -791,8 +802,7 @@ ngx_http_mir4ge_log_handler(ngx_http_request_t *r)
 
     ngx_shmtx_lock(&zone->shpool->mutex);
 
-    rc = ngx_http_mir4ge_notfound(r, zone, lcf, ctx->key, ctx->key_len, now,
-                                  &score);
+    rc = ngx_http_mir4ge_notfound(r, zone, ctx, now, &score);
 
     ngx_shmtx_unlock(&zone->shpool->mutex);
 
@@ -1225,13 +1235,11 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
 
 static ngx_int_t
 ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
-    u_char *key, size_t len, ngx_uint_t delta, time_t now, ngx_uint_t *score)
+    ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t delta, time_t now, ngx_uint_t *score)
 {
-    uint32_t                 hash;
     ngx_http_mir4ge_node_t  *mn;
 
-    hash = ngx_crc32_short(key, len);
-    mn = ngx_http_mir4ge_find(zone, key, len, hash);
+    mn = ngx_http_mir4ge_find(zone, ctx->key, ctx->key_len, ctx->hash);
 
     if (mn && mn->ban_until > now) {
         /* keep active offenders away from the eviction end of the queue */
@@ -1252,7 +1260,8 @@ ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
             return NGX_HTTP_MIR4GE_CLEAN;
         }
 
-        mn = ngx_http_mir4ge_create(r, zone, key, len, hash, now);
+        mn = ngx_http_mir4ge_create(r, zone, ctx->key, ctx->key_len,
+                                     ctx->hash, now);
         if (mn == NULL) {
             return NGX_ERROR;
         }
@@ -1270,24 +1279,24 @@ ngx_http_mir4ge_lookup(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
 
 static ngx_int_t
 ngx_http_mir4ge_notfound(ngx_http_request_t *r, ngx_http_mir4ge_zone_t *zone,
-    ngx_http_mir4ge_loc_conf_t *lcf, u_char *key, size_t len, time_t now,
-    ngx_uint_t *score)
+    ngx_http_mir4ge_ctx_t *ctx, time_t now, ngx_uint_t *score)
 {
-    uint32_t                 hash;
+    ngx_http_mir4ge_loc_conf_t  *lcf = ctx->lcf;
+
     uint64_t                 leak, excess, capacity;
     ngx_msec_t               ms;
     ngx_msec_int_t           elapsed;
     ngx_http_mir4ge_node_t  *mn;
 
-    hash = ngx_crc32_short(key, len);
-    mn = ngx_http_mir4ge_find(zone, key, len, hash);
+    mn = ngx_http_mir4ge_find(zone, ctx->key, ctx->key_len, ctx->hash);
 
     if (mn && mn->ban_until > now) {
         return NGX_HTTP_MIR4GE_BANNED;
     }
 
     if (mn == NULL) {
-        mn = ngx_http_mir4ge_create(r, zone, key, len, hash, now);
+        mn = ngx_http_mir4ge_create(r, zone, ctx->key, ctx->key_len,
+                                     ctx->hash, now);
         if (mn == NULL) {
             return NGX_ERROR;
         }

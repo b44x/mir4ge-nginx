@@ -7,13 +7,12 @@
 **mir4ge** is an nginx module that sets honeypot traps for automated web
 scanners and AI pentest agents, and bans the clients that fall into them.
 
-Legitimate visitors never ask for `/.env`, `/.git/config` or `/wp-login.php`
-on a site that has no WordPress. Scanners always do. mir4ge answers such
+Automated scanners often look for `/.env`, `/.git/config` or `/wp-login.php`.
+Choose traps for paths your site does not use. mir4ge answers such
 requests with a 404 or a believable decoy (a fake `.env` that leads nowhere),
 adds points to the client's score, and once the score reaches a threshold the
-client is banned. Scanners that avoid every trap are still betrayed by what
-they cannot help doing: piling up 404s while they guess paths, and sending
-attack payloads. The ban is shared by all nginx workers, and a banned client
+client is banned. Bursts of 404s and matching payload signatures can also
+add points. The ban is shared by all nginx workers, and a banned client
 can be held in a tarpit instead of getting a tell-tale 403.
 
 By Michell Hoduń ([b4x](https://github.com/b44x)).
@@ -217,10 +216,10 @@ context: http
 ```
 
 A request in the tarpit waits a random 50% to 100% of `delay` (1s to 10m),
-then its connection is dropped. It costs a timer and its memory, no CPU.
+then its connection is dropped. nginx uses a timer while the request waits.
 Each worker process holds at most `max` such requests and drops the
-connection at once beyond that, so the tarpit cannot be turned into a way to
-exhaust nginx. A reload or shutdown does not wait for them.
+connection at once beyond that. Each pending request still uses memory
+and a connection or stream. A reload or shutdown does not wait for them.
 
 ### mir4ge_stealth
 
@@ -241,8 +240,13 @@ mir4ge_dry_run on | off;        default: off
 context: http, server, location
 ```
 
-Scores, logs and records bans, but blocks nothing and lets trap requests
-through.
+Logs simulated scores and bans and lets requests through to the site,
+including requests for trap paths. Protect real files independently.
+
+Dry-run scores, 404 counters and bans are separate from enforcement, even
+when both modes share a zone. Switching dry run off and reloading nginx
+keeps unexpired enforcement bans and ignores simulated bans. Both modes
+use the same zone memory and eviction queue.
 
 Like `add_header` and `allow`, the list directives (`mir4ge_trap`,
 `mir4ge_ua`, `mir4ge_sig`, `mir4ge_allow`) are inherited from the outer level only if the
@@ -315,6 +319,10 @@ running `mir4ge-init`, and keep them out of public repositories.
 
 ## Client addresses
 
+Clients sharing a NAT address share a score and ban. With the example
+threshold of 10, one 10-point trap can block that address for an hour.
+Review matches in dry run and adjust the rules and threshold for your site.
+
 mir4ge scores the connection address. Behind a proxy, load balancer or CDN
 that is the proxy, so configure the realip module, at http or server level,
 with **only** your proxies:
@@ -357,7 +365,7 @@ so requests cannot forge log lines or send escape sequences to your terminal.
   CPU per request for traps and User-Agent rules, about 1.5 µs with the
   signature pack. That is 20% of serving a tiny cached file, and nothing next
   to any application behind nginx.
-- Requests in the tarpit cost no CPU; their number is capped per worker.
+- The number of requests in the tarpit is capped per worker.
 - If no `mir4ge zone=...` appears in the configuration, the module registers
   nothing and costs nothing.
 

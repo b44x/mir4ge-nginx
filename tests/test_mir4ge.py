@@ -169,9 +169,9 @@ def wait_ports(timeout=30):
 def setUpModule():
     global PREFIX, PROC
     PREFIX = make_prefix()
-    stderr = open(os.path.join(PREFIX, "logs", "stderr.log"), "wb")
-    PROC = subprocess.Popen([NGINX, "-p", PREFIX, "-c", "conf/nginx.conf"],
-                            stdout=stderr, stderr=stderr)
+    with open(os.path.join(PREFIX, "logs", "stderr.log"), "wb") as stderr:
+        PROC = subprocess.Popen([NGINX, "-p", PREFIX, "-c", "conf/nginx.conf"],
+                                stdout=stderr, stderr=stderr)
     wait_ports()
 
 
@@ -444,6 +444,35 @@ class DryRun(unittest.TestCase):
         ip = fresh_ip()
         self.assertEqual(request(DRY, "/", ip, ua="sqlmap/1.8")[0], 200)
         self.assertIn("200 dry_ban 10", access_lines(ip)[0])
+
+    def test_bans_stay_in_their_mode(self):
+        for ip in (fresh_ip(), "2001:db8:deca::1"):
+            with self.subTest(ip=ip):
+                request(DRY, "/.env", ip)
+                self.assertEqual(request(MAIN, "/", ip)[0], 200)
+                self.assertIn("200 pass 0", access_lines(ip)[-1])
+                request(DRY, "/", ip)
+                self.assertIn("200 dry_ban 10", access_lines(ip)[-1])
+
+    def test_partial_scores_do_not_mix(self):
+        ip = fresh_ip()
+        for port in (MAIN, DRY, MAIN, DRY):
+            self.assertEqual(request(port, "/", ip, ua="lowua")[0], 200)
+        self.assertEqual([line.split()[-1] for line in access_lines(ip)],
+                         ["4", "4", "8", "8"])
+        self.assertEqual(request(MAIN, "/", ip, ua="lowua")[0], CLOSED)
+        request(DRY, "/", ip)
+        self.assertIn("200 pass 8", access_lines(ip)[-1])
+        self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
+
+    def test_dry_run_404s_do_not_score_live_requests(self):
+        ip = fresh_ip()
+        for _ in range(6):
+            self.assertEqual(request(BEHAVE, "/observe/missing", ip)[0], 404)
+        self.assertTrue(wait_error_log(
+            r"mir4ge: notfound key=%s .*dry_run=on" % re.escape(ip)))
+        self.assertEqual(request(BEHAVE, "/", ip)[0], 200)
+        self.assertIn("200 pass 0", access_lines(ip)[-1])
 
 
 class Expiry(unittest.TestCase):
@@ -1033,16 +1062,13 @@ class Init(unittest.TestCase):
         d = os.path.join(prefix, "conf/mir4ge")
 
         self.init(d)
-        first = [open(os.path.join(d, f)).read() for f in
-                 ("fake/env.txt", "fake/git-config.txt",
-                  "local/secret-traps.conf")]
+        files = ("fake/env.txt", "fake/git-config.txt", "local/secret-traps.conf")
+        first = [slurp(os.path.join(d, f)) for f in files]
         self.assertNotEqual(first[0].encode(), fake("env.txt"))
         self.assertIn("already initialized", self.init(d))
 
         self.init(d, force=True)
-        second = [open(os.path.join(d, f)).read() for f in
-                  ("fake/env.txt", "fake/git-config.txt",
-                   "local/secret-traps.conf")]
+        second = [slurp(os.path.join(d, f)) for f in files]
         for a, b in zip(first, second):
             self.assertNotEqual(a, b)
 
@@ -1052,7 +1078,7 @@ class Init(unittest.TestCase):
 
         traps = re.findall(r"mir4ge_trap (/[a-z-]+-[a-z0-9]{6}/);", second[2])
         self.assertEqual(len(traps), 3)
-        robots = open(os.path.join(d, "local/robots.txt")).read()
+        robots = slurp(os.path.join(d, "local/robots.txt"))
         for t in traps:
             self.assertIn("Disallow: %s\n" % t, robots)
 
