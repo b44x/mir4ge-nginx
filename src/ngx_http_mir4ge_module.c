@@ -137,6 +137,7 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                    pattern;
+    ngx_str_t                    name;        /* empty: the pattern */
     ngx_uint_t                   score;
 #if (NGX_PCRE)
     ngx_regex_t                 *regex;
@@ -146,6 +147,7 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                    pattern;
+    ngx_str_t                    name;        /* empty: the pattern */
     ngx_uint_t                   score;
     ngx_uint_t                   in;
 #if (NGX_PCRE)
@@ -182,6 +184,8 @@ typedef struct {
     ngx_uint_t                   status;
     ngx_uint_t                   score;
     ngx_http_mir4ge_loc_conf_t  *lcf;         /* where it was judged */
+    const char                  *event;       /* what matched, for */
+    ngx_str_t                   *rule;        /* $mir4ge_rule */
     size_t                       key_len;
     u_char                       key[NGX_HTTP_MIR4GE_KEY_LEN];
 } ngx_http_mir4ge_ctx_t;
@@ -249,6 +253,10 @@ static ngx_int_t ngx_http_mir4ge_status_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_mir4ge_parse_name(ngx_conf_t *cf, ngx_str_t *value,
+    ngx_str_t *name);
 
 static char *ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -314,14 +322,14 @@ static ngx_command_t  ngx_http_mir4ge_commands[] = {
       NULL },
 
     { ngx_string("mir4ge_ua"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE12,
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE123,
       ngx_http_mir4ge_ua,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
 
     { ngx_string("mir4ge_sig"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE123,
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1234,
       ngx_http_mir4ge_sig,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -411,6 +419,9 @@ static ngx_http_variable_t  ngx_http_mir4ge_vars[] = {
 
     { ngx_string("mir4ge_score"), NULL,
       ngx_http_mir4ge_score_variable, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("mir4ge_rule"), NULL,
+      ngx_http_mir4ge_rule_variable, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
       ngx_http_null_variable
 };
@@ -570,11 +581,11 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     } else if (sig) {
         event = "sig";
-        rule = &sig->pattern;
+        rule = sig->name.len ? &sig->name : &sig->pattern;
 
     } else if (ua) {
         event = "ua";
-        rule = &ua->pattern;
+        rule = ua->name.len ? &ua->name : &ua->pattern;
 
     } else {
         ctx->status = NGX_HTTP_MIR4GE_ST_PASS;
@@ -582,6 +593,9 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     }
 
     banned = (rc == NGX_HTTP_MIR4GE_BANNED_NOW);
+
+    ctx->event = event;
+    ctx->rule = rule;
 
     ngx_http_mir4ge_log(r, NGX_LOG_WARN, event, zone, ctx->key, ctx->key_len,
                         score, rule, banned, lcf->dry_run);
@@ -784,6 +798,8 @@ ngx_http_mir4ge_log_handler(ngx_http_request_t *r)
 
     if (rc == NGX_HTTP_MIR4GE_SCORED || rc == NGX_HTTP_MIR4GE_BANNED_NOW) {
         ctx->score = score;
+        ctx->event = "notfound";
+        ctx->rule = &lcf->notfound_rule;
         ngx_http_mir4ge_log(r, NGX_LOG_WARN, "notfound", zone, ctx->key,
                             ctx->key_len, score, &lcf->notfound_rule,
                             rc == NGX_HTTP_MIR4GE_BANNED_NOW, lcf->dry_run);
@@ -1843,6 +1859,45 @@ ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
 
 
 /*
+ * "trap:/.env", "sig:log4shell", "ua:scanner"...: what scored this request.
+ * Request data never gets here, only configured patterns and names.  404
+ * bursts are counted after the access log is written, so it does not show
+ * them; the error log does.
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    size_t                  len;
+    u_char                 *p;
+    ngx_http_mir4ge_ctx_t  *ctx;
+
+    ctx = ngx_http_mir4ge_get_ctx(r->main);
+
+    if (ctx == NULL || ctx->event == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    len = ngx_strlen(ctx->event) + 1 + ctx->rule->len;
+
+    p = ngx_pnalloc(r->pool, len);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    v->len = ngx_sprintf(p, "%s:%V", ctx->event, ctx->rule) - p;
+    v->data = p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+
+    return NGX_OK;
+}
+
+
+/*
  * mir4ge_zone zone=name:size [threshold=N] [ban=time] [window=time]
  *             [ipv6_prefix=N];
  */
@@ -2235,6 +2290,7 @@ ngx_http_mir4ge_ua(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     ngx_int_t              score;
     ngx_str_t             *value;
+    ngx_uint_t             i;
     ngx_http_mir4ge_ua_t  *ua;
 
     value = cf->args->elts;
@@ -2257,19 +2313,30 @@ ngx_http_mir4ge_ua(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ua->pattern = value[1];
     ua->score = NGX_HTTP_MIR4GE_DEFAULT_SCORE;
 
-    if (cf->args->nelts == 3) {
+    for (i = 2; i < cf->args->nelts; i++) {
 
-        if (ngx_strncmp(value[2].data, "score=", 6) != 0) {
+        if (ngx_strncmp(value[i].data, "name=", 5) == 0) {
+
+            if (ngx_http_mir4ge_parse_name(cf, &value[i], &ua->name)
+                != NGX_OK)
+            {
+                return NGX_CONF_ERROR;
+            }
+
+            continue;
+        }
+
+        if (ngx_strncmp(value[i].data, "score=", 6) != 0) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "invalid parameter \"%V\"", &value[2]);
+                               "invalid parameter \"%V\"", &value[i]);
             return NGX_CONF_ERROR;
         }
 
-        score = ngx_http_mir4ge_parse_score(&value[2]);
+        score = ngx_http_mir4ge_parse_score(&value[i]);
         if (score == NGX_ERROR) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "invalid score \"%V\", it must be between "
-                               "1 and %d", &value[2],
+                               "1 and %d", &value[i],
                                NGX_HTTP_MIR4GE_SCORE_MAX);
             return NGX_CONF_ERROR;
         }
@@ -2335,6 +2402,17 @@ ngx_http_mir4ge_sig(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
               |NGX_HTTP_MIR4GE_IN_HEADERS;
 
     for (i = 2; i < cf->args->nelts; i++) {
+
+        if (ngx_strncmp(value[i].data, "name=", 5) == 0) {
+
+            if (ngx_http_mir4ge_parse_name(cf, &value[i], &sig->name)
+                != NGX_OK)
+            {
+                return NGX_CONF_ERROR;
+            }
+
+            continue;
+        }
 
         if (ngx_strncmp(value[i].data, "score=", 6) == 0) {
 
@@ -2635,6 +2713,43 @@ ngx_http_mir4ge_parse_score(ngx_str_t *value)
     }
 
     return n;
+}
+
+
+/* "name=" gives a rule a short name for logs: [A-Za-z0-9._-], 1 to 32 */
+
+static ngx_int_t
+ngx_http_mir4ge_parse_name(ngx_conf_t *cf, ngx_str_t *value, ngx_str_t *name)
+{
+    u_char  c, *p, *last;
+
+    p = value->data + 5;
+    last = value->data + value->len;
+
+    if (last - p < 1 || last - p > 32) {
+        goto invalid;
+    }
+
+    for (name->data = p; p < last; p++) {
+        c = *p;
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+        {
+            goto invalid;
+        }
+    }
+
+    name->len = last - name->data;
+
+    return NGX_OK;
+
+invalid:
+
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "invalid name \"%V\": 1 to 32 letters, digits, "
+                       "\".\", \"_\" or \"-\"", value);
+    return NGX_ERROR;
 }
 
 
