@@ -1,0 +1,3 @@
+# local canary tokens: keep real ones out of git
+fake/*.local.txt
+.DS_Store

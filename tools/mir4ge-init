@@ -1,0 +1,330 @@
+#!/bin/sh
+#
+# mir4ge-init: make this mir4ge installation unlike any other.
+#
+#   mir4ge-init [--robots FILE] [DIR]
+#       DIR defaults to /etc/nginx/mir4ge.  --robots puts the secret trap
+#       paths into your existing robots.txt (again and again, if you like:
+#       old trap lines are replaced, nothing else changes)
+#   MIR4GE_FORCE=1 mir4ge-init     generate everything again
+#
+# mir4ge's code and rules are public, so scanners can learn them.  This
+# script writes what only this server knows:
+#
+#   fake/env.txt, fake/git-config.txt
+#       decoys with random, plausible values (Laravel, Node or Django
+#       flavour) and an old modification time, so no two servers serve the
+#       same decoy
+#   local/secret-traps.conf
+#       traps on random paths that exist in no public rule list
+#   local/robots.txt
+#       those paths as "Disallow": polite crawlers stay away, while scanners
+#       and AI agents read robots.txt and go exactly there
+#   local/hidden-links.html
+#       invisible links to the same paths, for crawlers that follow links
+#
+# Afterwards: nginx -t && nginx -s reload
+#
+# Copyright (C) Michell Hoduń (b4x), https://github.com/b44x
+# SPDX-License-Identifier: BSD-2-Clause
+
+set -eu
+
+ROBOTS=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --robots) [ $# -ge 2 ] || { echo "mir4ge-init: --robots FILE" >&2; exit 2; }
+              ROBOTS=$2; shift 2 ;;
+    -h|--help) sed -n '3,30p' "$0"; exit 0 ;;
+    -*)       echo "mir4ge-init: unknown option $1" >&2; exit 2 ;;
+    *)        break ;;
+    esac
+done
+
+DIR=${1:-/etc/nginx/mir4ge}
+LOCAL=$DIR/local
+
+if [ ! -d "$DIR/fake" ]; then
+    echo "mir4ge-init: $DIR/fake not found, is mir4ge installed in $DIR?" >&2
+    exit 1
+fi
+
+if [ -n "$ROBOTS" ] && [ ! -f "$ROBOTS" ]; then
+    echo "mir4ge-init: $ROBOTS not found" >&2
+    exit 1
+fi
+
+umask 022
+mkdir -p "$LOCAL"
+
+GENERATE=1
+if [ -e "$LOCAL/.initialized" ] && [ "${MIR4GE_FORCE:-0}" != 1 ]; then
+    GENERATE=0
+fi
+
+
+rand() {    # rand LENGTH CHARSET
+    LC_ALL=C tr -dc "$2" < /dev/urandom | head -c "$1"
+}
+
+num() {     # num MIN MAX
+    _n=$(od -An -N4 -tu4 /dev/urandom | tr -d ' \n')
+    echo $(( $1 + _n % ($2 - $1 + 1) ))
+}
+
+pick() {    # pick WORD...
+    shift "$(num 0 $(( $# - 1 )))"
+    echo "$1"
+}
+
+stamp() {   # stamp FILE: modified 20 to 400 days ago
+    _t=$(( $(date +%s) - $(num 20 400) * 86400 - $(num 0 86399) ))
+    touch -d "@$_t" "$1" 2>/dev/null \
+        || touch -t "$(date -r "$_t" +%Y%m%d%H%M.%S)" "$1"
+}
+
+
+# --- decoys -------------------------------------------------------------------
+
+generate() {
+
+app=$(pick api backend portal shop crm billing core platform panel booking)
+dom=$(pick internal corp lan intra private)
+net="10.$(num 1 254).$(num 0 254)"
+db_host="$net.$(num 2 250)"
+cache_host="$net.$(num 2 250)"
+db_pass=$(rand 24 'A-Za-z0-9')
+cache_pass=$(rand 32 'A-Za-z0-9')
+mail_pass=$(rand 20 'A-Za-z0-9')
+
+case $(pick laravel node django) in
+
+laravel)
+    cat > "$DIR/fake/env.txt" <<EOF
+APP_NAME=$app
+APP_ENV=production
+APP_KEY=base64:$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+APP_DEBUG=false
+APP_URL=https://$app.$dom
+
+LOG_CHANNEL=stack
+LOG_LEVEL=$(pick warning error info)
+
+DB_CONNECTION=mysql
+DB_HOST=$db_host
+DB_PORT=3306
+DB_DATABASE=${app}_prod
+DB_USERNAME=${app}_prod
+DB_PASSWORD=$db_pass
+
+REDIS_HOST=$cache_host
+REDIS_PASSWORD=$cache_pass
+REDIS_PORT=6379
+
+MAIL_MAILER=smtp
+MAIL_HOST=smtp.$dom
+MAIL_PORT=587
+MAIL_USERNAME=noreply@$app.$dom
+MAIL_PASSWORD=$mail_pass
+
+SESSION_DRIVER=redis
+QUEUE_CONNECTION=redis
+EOF
+    ;;
+
+node)
+    cat > "$DIR/fake/env.txt" <<EOF
+NODE_ENV=production
+PORT=$(pick 3000 4000 5000 8080)
+DATABASE_URL=postgres://${app}:$db_pass@$db_host:5432/${app}_prod
+REDIS_URL=redis://:$cache_pass@$cache_host:6379/0
+JWT_SECRET=$(rand 48 'A-Za-z0-9')
+SESSION_SECRET=$(rand 40 'A-Za-z0-9')
+SMTP_HOST=smtp.$dom
+SMTP_PORT=587
+SMTP_USER=noreply@$app.$dom
+SMTP_PASS=$mail_pass
+CORS_ORIGIN=https://$app.$dom
+EOF
+    ;;
+
+django)
+    cat > "$DIR/fake/env.txt" <<EOF
+DJANGO_SETTINGS_MODULE=$app.settings.production
+DJANGO_SECRET_KEY=$(rand 50 'A-Za-z0-9!@#%^&*(_=+)-')
+DJANGO_DEBUG=False
+DJANGO_ALLOWED_HOSTS=$app.$dom,localhost
+DATABASE_URL=postgres://${app}:$db_pass@$db_host:5432/${app}
+CELERY_BROKER_URL=redis://:$cache_pass@$cache_host:6379/1
+EMAIL_HOST=smtp.$dom
+EMAIL_PORT=587
+EMAIL_HOST_USER=noreply@$app.$dom
+EMAIL_HOST_PASSWORD=$mail_pass
+EOF
+    ;;
+esac
+
+branch=$(pick main master)
+
+cat > "$DIR/fake/git-config.txt" <<EOF
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[remote "origin"]
+	url = git@git.$dom:$(pick platform team dev infra web)/$app.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "$branch"]
+	remote = origin
+	merge = refs/heads/$branch
+EOF
+
+stamp "$DIR/fake/env.txt"
+stamp "$DIR/fake/git-config.txt"
+
+
+# --- secret traps -------------------------------------------------------------
+
+paths=""
+for _i in 1 2 3; do
+    word=$(pick old-admin staging internal backup private dev-panel db-admin \
+                legacy admin-old test-api beta reports)
+    paths="$paths /$word-$(rand 6 'a-z0-9')/"
+done
+
+{
+    echo "# Written by mir4ge-init on $(date -u +%Y-%m-%d)."
+    echo "# Traps on paths only this server knows: keep this file private."
+    for p in $paths; do
+        echo "mir4ge_trap $p;"
+    done
+} > "$LOCAL/secret-traps.conf"
+
+{
+    echo "User-agent: *"
+    for p in $paths; do
+        echo "Disallow: $p"
+    done
+} > "$LOCAL/robots.txt"
+
+{
+    echo "<!-- mir4ge: paste before </body>; humans and search engines never see"
+    echo "     these links, crawlers that ignore the rules follow them -->"
+    for p in $paths; do
+        echo "<a href=\"$p\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"display:none\">admin</a>"
+    done
+} > "$LOCAL/hidden-links.html"
+
+# every trap path ever written, so --robots can take old ones out again
+for p in $paths; do
+    echo "$p"
+done >> "$LOCAL/robots-paths"
+
+: > "$LOCAL/.initialized"
+}
+
+
+# --- robots.txt ---------------------------------------------------------------
+#
+# The trap paths go into EVERY group of the file, right after its
+# User-agent lines: a crawler obeys only the most specific group that names
+# it, so a "User-agent: Googlebot" group without them would let Googlebot
+# follow a hidden link into a trap and get banned.  Lines carry no marker
+# (robots.txt is public); lines from earlier runs are recognized by their
+# paths, listed in local/robots-paths.
+
+merge_robots() {
+    [ -f "$LOCAL/robots.txt.orig" ] || cp "$ROBOTS" "$LOCAL/robots.txt.orig"
+
+    awk -v cur="$paths" -v old="$(tr '\n' ' ' < "$LOCAL/robots-paths")" '
+        function emit(  i) {
+            for (i = 1; i <= n; i++) print "Disallow: " C[i] eol
+        }
+        BEGIN {
+            n = split(cur, C, " ")
+            m = split(old, O, " ")
+            for (i = 1; i <= m; i++) H[O[i]] = 1
+            eol = ""
+        }
+        {
+            line = $0
+            if (NR == 1 && line ~ /\r$/) eol = "\r"
+            t = line
+            sub(/\r$/, "", t)
+            l = tolower(t)
+
+            if (l ~ /^[ \t]*disallow[ \t]*:/) {
+                p = t
+                sub(/^[^:]*:[ \t]*/, "", p)
+                sub(/[ \t]+$/, "", p)
+                if (p in H) next
+            }
+
+            if (l ~ /^[ \t]*user-agent[ \t]*:/) {
+                ua = 1; seen = 1
+                print line
+                next
+            }
+
+            # the rules of a group start at its first line that is not
+            # blank or a comment
+            if (ua && l !~ /^[ \t]*#/ && l !~ /^[ \t]*$/) {
+                emit()
+                ua = 0
+            }
+
+            print line
+        }
+        END {
+            if (!seen) {
+                if (NR) print eol
+                print "User-agent: *" eol
+                emit()
+            } else if (ua) {
+                emit()
+            }
+        }
+    ' "$ROBOTS" > "$LOCAL/robots.merged"
+
+    # rewrite in place: owner and mode of the file stay as they are
+    cat "$LOCAL/robots.merged" > "$ROBOTS"
+    rm -f "$LOCAL/robots.merged"
+}
+
+
+if [ "$GENERATE" = 1 ]; then
+    generate
+else
+    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*\);$/\1/p' \
+                "$LOCAL/secret-traps.conf" | tr '\n' ' ')
+    [ -e "$LOCAL/robots-paths" ] || for p in $paths; do echo "$p"; done \
+        > "$LOCAL/robots-paths"
+fi
+
+if [ -n "$ROBOTS" ]; then
+    merge_robots
+fi
+
+if [ "$GENERATE" = 0 ] && [ -z "$ROBOTS" ]; then
+    echo "mir4ge-init: $DIR is already initialized (MIR4GE_FORCE=1 redoes it)"
+    exit 0
+fi
+
+if [ -n "$ROBOTS" ]; then
+    step1="1. $ROBOTS now hides the secret traps from polite crawlers"
+else
+    step1="1. add the lines of $LOCAL/robots.txt to your robots.txt
+     (mir4ge-init --robots /path/to/robots.txt does it for you),
+     or serve that file as /robots.txt if you have none"
+fi
+
+cat <<EOF
+mir4ge-init: done.
+  decoys:       $DIR/fake/env.txt, $DIR/fake/git-config.txt
+  secret traps:$(for p in $paths; do printf ' %s' "$p"; done)
+Next:
+  $step1
+  2. optional: paste $LOCAL/hidden-links.html into your pages
+  3. nginx -t && nginx -s reload
+EOF
