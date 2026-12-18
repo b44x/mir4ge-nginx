@@ -23,9 +23,13 @@ security advisories of the repository, with steps to reproduce.
   only for their exact path; `mir4ge-init` makes decoys and secret traps
   unique per installation; stealth mode makes trap paths answer like any
   other path.
-- **Bounded work.** Signatures look at a bounded part of the request (4 KiB
-  of query string, 1 KiB of 64 headers); the tarpit holds a bounded number
-  of requests per worker and never delays a reload.
+- **No blind spots, bounded work.** Signatures look at the whole query
+  string and every header, so padding cannot hide a payload; nginx bounds
+  their size. Every pattern runs with match and memory limits, and one that
+  hits them is not run again on that request, so a costly regular
+  expression cannot stall a worker. The tarpit holds a bounded number of
+  requests per worker and lets them go within a second when nginx reloads
+  or shuts down.
 - **Safe logs.** Request data is escaped and truncated before it is logged.
 - **Safe configuration.** Values that end up in response headers are checked,
   scores and times are range checked, and a trap on `/` is refused.
@@ -43,3 +47,9 @@ AddressSanitizer and UndefinedBehaviorSanitizer: end-to-end tests of traps,
 bans, IPv6 grouping, rewrites, log escaping, zone exhaustion, parallel
 clients across workers, refused configurations, and a fuzzing pass with
 hostile URIs and headers. The build uses `-Werror`.
+
+`make fuzz` runs coverage-guided libFuzzer harnesses, also on every change:
+one feeds request data through the shipped rules, decoding and log
+escaping, and checks that no shipped pattern ever hits its limits; the
+other drives the shared memory zone through full-zone eviction and checks
+its tree, queue and memory accounting after every step.

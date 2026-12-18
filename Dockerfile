@@ -2,6 +2,7 @@
 #
 # Targets:
 #   test     nginx + mir4ge built with AddressSanitizer/UBSan, runs the suite
+#   fuzz     libFuzzer harnesses for request handling and the shared zone
 #   release  official nginx image with the mir4ge dynamic module installed
 #
 #   docker build --target test -t mir4ge-test . && docker run --rm mir4ge-test
@@ -18,10 +19,12 @@ ARG NGINX_SHA256=ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf41403
 FROM debian:trixie-slim AS test
 ARG NGINX_VERSION
 ARG NGINX_SHA256
+LABEL mir4ge.build=test
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl libpcre2-dev zlib1g-dev python3 \
+      python3-h2 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -33,15 +36,18 @@ RUN curl -fsSLO "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
 COPY config /build/mir4ge/config
 COPY src /build/mir4ge/src
 
-# alignment checks are off: the nginx core reads unaligned words on purpose
+# alignment checks are off: the nginx core reads unaligned words on purpose;
+# NGX_DEBUG_PALLOC makes every pool allocation a malloc of its own, so ASan
+# sees overreads of pool memory too
 RUN cd nginx \
  && ./configure \
       --prefix=/opt/nginx \
       --with-debug \
       --with-compat \
       --with-http_realip_module \
+      --with-http_v2_module \
       --add-dynamic-module=/build/mir4ge \
-      --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment" \
+      --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1" \
       --with-ld-opt="-fsanitize=address,undefined" \
  && make modules CC="cc -Wconversion -Wshadow" \
  && make -j"$(nproc)" \
@@ -62,6 +68,58 @@ ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_odr_violation=0 \
     MIR4GE_ROOT=/build
 
 CMD ["python3", "-u", "/build/tests/test_mir4ge.py", "-v"]
+
+
+# --- fuzz: libFuzzer harnesses ---------------------------------------------
+#
+# A plain nginx built with clang, ASan, UBSan and coverage; each harness
+# includes the module source and links the nginx objects, so the real pool,
+# slab, rbtree, regex and unescape code runs.  NGX_DEBUG_PALLOC makes every
+# pool allocation a malloc of its own, so ASan sees overreads of pool memory.
+
+FROM debian:trixie-slim AS fuzz
+ARG NGINX_VERSION
+ARG NGINX_SHA256
+LABEL mir4ge.build=fuzz
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      binutils ca-certificates clang curl libc6-dev libclang-rt-19-dev \
+      libpcre2-dev llvm make zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+RUN curl -fsSLO "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
+ && echo "${NGINX_SHA256}  nginx-${NGINX_VERSION}.tar.gz" | sha256sum -c - \
+ && tar xzf "nginx-${NGINX_VERSION}.tar.gz" \
+ && mv "nginx-${NGINX_VERSION}" nginx
+
+ENV FUZZ_CFLAGS="-O1 -g -fno-omit-frame-pointer -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1"
+
+RUN cd nginx \
+ && ./configure --with-cc=clang --with-compat \
+      --with-cc-opt="$FUZZ_CFLAGS -fsanitize=address,undefined,fuzzer-no-link" \
+      --with-ld-opt="-fsanitize=address,undefined" \
+ && make -j"$(nproc)" \
+ && objcopy --redefine-sym main=nginx_main objs/src/core/nginx.o
+
+COPY src /build/src
+COPY rules /build/rules
+COPY tests/fuzz /build/tests/fuzz
+
+RUN cd nginx \
+ && for f in request zone; do \
+      clang $FUZZ_CFLAGS -fsanitize=address,undefined,fuzzer -Wall \
+        -I src/core -I src/event -I src/event/modules -I src/event/quic \
+        -I src/os/unix -I src/http -I src/http/modules -I objs \
+        -o /build/fuzz_$f /build/tests/fuzz/fuzz_$f.c \
+        $(find objs/src -name '*.o') objs/ngx_modules.o \
+        -lcrypt -lpcre2-8 -lz || exit 1; \
+    done
+
+ENV ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    MIR4GE_RULES=/build/rules
 
 
 # --- module: built against the official image ------------------------------

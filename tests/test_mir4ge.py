@@ -26,6 +26,12 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import h2.config
+import h2.connection
+import h2.errors
+import h2.events
+import h2.exceptions
+
 NGINX = os.environ.get("NGINX_BIN", "/opt/nginx/sbin/nginx")
 MODULE = os.environ.get("MIR4GE_MODULE",
                         "/opt/nginx/modules/ngx_http_mir4ge_module.so")
@@ -36,6 +42,7 @@ MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE = range(18080, 18087)
 PORTS = (MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE)
 
 CLOSED = "closed"          # the server dropped the connection (444)
+RESET = "reset"            # the server reset the HTTP/2 stream
 
 PREFIX = None
 PROC = None
@@ -79,6 +86,130 @@ def request(port, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
             conn.close()
 
 
+class H2:
+    """HTTP/2 with prior knowledge over cleartext, on python3-h2, with the
+    control the tests need: several streams on one connection, resets from
+    either side, and when and how each stream ended.
+
+    A finished stream is (status, headers, body), or (RESET, {"error":
+    code}, b"") when the server reset it, or (CLOSED, {}, b"") when the
+    connection went away.  After a GOAWAY the server may still end the
+    streams it had begun, but python3-h2 reads no frame past it: the next
+    one ends the pending streams as reset."""
+
+    def __init__(self, port, timeout=10, strict=True):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout)
+        cfg = h2.config.H2Configuration(
+            client_side=True, header_encoding="utf-8",
+            validate_outbound_headers=strict,
+            normalize_outbound_headers=strict)
+        self.conn = h2.connection.H2Connection(cfg)
+        self.conn.initiate_connection()
+        self.streams = {}
+        self.goaway = None          # error code of a GOAWAY, if any
+        self.closed = False
+        self.flush()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.sock.close()
+
+    def flush(self):
+        data = self.conn.data_to_send()
+        if data:
+            self.sock.sendall(data)
+
+    def send(self, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
+             headers=(), body=None):
+        sid = self.conn.get_next_available_stream_id()
+        hdrs = [(":method", method), (":scheme", "http"),
+                (":authority", "localhost"), (":path", path),
+                ("x-forwarded-for", ip)]
+        if ua is not None:
+            hdrs.append(("user-agent", ua))
+        hdrs += list(headers)
+        with _ips_lock:
+            _sent[ip] = _sent.get(ip, 0) + 1
+        self.streams[sid] = {"status": None, "headers": {}, "body": b"",
+                             "error": None, "done": None}
+        self.conn.send_headers(sid, hdrs, end_stream=body is None)
+        if body is not None:
+            self.conn.send_data(sid, body, end_stream=True)
+        self.flush()
+        return sid
+
+    def reset(self, sid):
+        self.conn.reset_stream(sid, h2.errors.ErrorCodes.CANCEL)
+        self.flush()
+        self.streams[sid].update(error="client reset", done=time.monotonic())
+
+    def done(self, sid):
+        return self.streams[sid]["done"] is not None
+
+    def wait(self, sids, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not all(self.done(sid) for sid in sids):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("HTTP/2 streams %s did not end" % sids)
+            self.sock.settimeout(left)
+            try:
+                data = self.sock.recv(65536)
+            except (ConnectionResetError, BrokenPipeError):
+                data = b""
+            if not data:
+                self.closed = True
+                for st in self.streams.values():
+                    if st["done"] is None:
+                        st.update(error=CLOSED, done=time.monotonic())
+                break
+            try:
+                events = self.conn.receive_data(data)
+            except h2.exceptions.ProtocolError:
+                if self.goaway is None:
+                    raise
+                for st in self.streams.values():
+                    if st["done"] is None:
+                        st.update(error="after goaway", done=time.monotonic())
+                break
+            for ev in events:
+                self.event(ev)
+            self.flush()
+        return [self.result(sid) for sid in sids]
+
+    def event(self, ev):
+        st = self.streams.get(getattr(ev, "stream_id", None))
+        now = time.monotonic()
+        if isinstance(ev, h2.events.ConnectionTerminated):
+            self.goaway = ev.error_code
+        elif st is None:
+            return
+        elif isinstance(ev, h2.events.ResponseReceived):
+            st["headers"] = dict(ev.headers)
+            st["status"] = int(st["headers"].pop(":status"))
+        elif isinstance(ev, h2.events.DataReceived):
+            st["body"] += ev.data
+            self.conn.acknowledge_received_data(ev.flow_controlled_length,
+                                                ev.stream_id)
+        elif isinstance(ev, h2.events.StreamEnded):
+            st["done"] = now
+        elif isinstance(ev, h2.events.StreamReset):
+            st.update(error=ev.error_code, done=now)
+
+    def result(self, sid):
+        st = self.streams[sid]
+        if st["error"] == CLOSED:
+            return CLOSED, {}, b""
+        if st["error"] is not None:
+            return RESET, {"error": st["error"]}, b""
+        return st["status"], st["headers"], st["body"]
+
+    def get(self, path, ip, **kw):
+        return self.wait([self.send(path, ip, **kw)])[0]
+
+
 def read(name):
     with open(os.path.join(PREFIX, "logs", name), "rb") as f:
         return f.read().decode("latin-1")
@@ -109,6 +240,20 @@ def wait_error_log(pattern, timeout=5):
             return False
         time.sleep(0.02)
     return True
+
+
+def log_problems(logs):
+    """Sanitizer reports, crashes, alerts and emergencies in nginx logs.
+    UBSan also reports a few harmless spots in the nginx core
+    (memcpy(dst, NULL, 0) in ngx_pstrdup): only reports naming mir4ge
+    count."""
+    problems = [bad for bad in ("AddressSanitizer", "exited on signal",
+                                "[alert]", "[emerg]") if bad in logs]
+    for report in re.split(r"\n(?=\S+: runtime error: )", logs)[1:]:
+        report = report.split("\n\n")[0]
+        if "mir4ge" in report:
+            problems.append(report)
+    return problems
 
 
 def slurp(path):
@@ -792,6 +937,49 @@ class Signatures(unittest.TestCase):
         ip = self.check("/", 200, headers={"X-Foo": "lowsig"})
         self.assertIn("200 scored 4", access_lines(ip)[-1])
 
+    def test_no_blind_spots(self):
+        # padding, or enough headers, in front of a payload must not hide it
+        payload = "${jndi:ldap://x/a}"
+        self.check("/", 403, headers={"X-Api-Version": "a" * 3000 + payload})
+        pad = {"X-Pad%d" % i: "x" for i in range(80)}
+        self.check("/", 403, headers=dict(pad, **{"X-Api-Version": payload}))
+        self.check("/?" + "a=b&" * 2000 + "q=%24%7Bjndi:x%7D", 403)
+        # an invalid escape stays as it is, as most applications read it
+        self.check("/?q=%5${jndi:ldap://x/a}", 403)
+        self.check("/?q=%%${jndi:ldap://x/a}", 403)
+        self.check("/?q=%2${jndi:ldap://x/a}%", 403)
+        with H2(BEHAVE) as c:
+            hdrs = [("x-pad%d" % i, "x") for i in range(200)]
+            hdrs.append(("x-api-version", payload))
+            self.assertEqual(c.get("/", fresh_ip(), headers=hdrs)[0], 403)
+
+    def test_costly_pattern_is_cut_short(self):
+        # "^(x+x+)+y$" backtracks exponentially: with PCRE's own limits one
+        # match runs about 100 ms, the module's limits stop it within 1 ms.
+        # 6 requests with 11 such values each would take seconds otherwise.
+        q = "x" * 28 + "!y"
+        hdrs = {"X-A%d" % i: q for i in range(10)}
+        start = time.monotonic()
+        for _ in range(6):
+            self.check("/?q=" + q, 200, headers=hdrs)
+        self.assertLess(time.monotonic() - start, 1.5)
+
+        # a pattern that hit its limits is not run again on the request:
+        # 200 such headers cost one cut-short match, not 200 (0.7 s)
+        hdrs = {"X-A%d" % i: q for i in range(200)}
+        took = []
+        for _ in range(3):
+            start = time.monotonic()
+            self.check("/", 200, headers=hdrs)
+            took.append(time.monotonic() - start)
+        self.assertLess(min(took), 0.08, took)
+
+        # logged once a minute per worker, never as an alert
+        self.assertTrue(wait_error_log(r"counted as no match"))
+        log = read("error.log")
+        self.assertLessEqual(log.count("counted as no match"), 2)
+        self.assertNotRegex(log, r"\[alert\].*mir4ge")
+
     def test_no_false_positives(self):
         for path in ("/?q=hello+world", "/?q=union+station", "/?q=select",
                      "/?q=%24%7Bname%7D", "/?" + "a=b&" * 2000):
@@ -856,6 +1044,249 @@ class Tarpit(unittest.TestCase):
             self.assertGreaterEqual(took, 0.9, results)
 
 
+class Http2(unittest.TestCase):
+    """The same protection over HTTP/2, where many requests, possibly of
+    many clients (a CDN, a proxy), share one connection."""
+
+    def banned(self, port=MAIN):
+        ip = fresh_ip()
+        if port == MAIN:
+            request(MAIN, "/.env", ip)
+        else:
+            request(BEHAVE, "/?q=%24%7Bjndi:x%7D", ip)
+        return ip
+
+    def test_decoy_is_the_same_as_over_http1(self):
+        # comparing the protocols must not give the honeypot away
+        s1, h1, b1 = request(MAIN, "/.env", fresh_ip())
+        with H2(MAIN) as c:
+            s2, h2_, b2 = c.get("/.env", fresh_ip())
+            r1 = request(MAIN, "/.env", fresh_ip(),
+                         headers={"Range": "bytes=2-5"})
+            r2 = c.get("/.env", fresh_ip(), headers=[("range", "bytes=2-5")])
+        self.assertEqual((s2, b2), (s1, b1))
+        self.assertEqual(s2, 200)
+        for name in ("content-type", "content-length", "etag",
+                     "last-modified", "accept-ranges", "server"):
+            self.assertEqual(h2_.get(name), h1.get(name), name)
+        self.assertEqual(set(h2_), set(h1) - {"connection", "keep-alive"})
+        self.assertEqual((r2[0], r2[2]), (r1[0], r1[2]))
+        self.assertEqual(r2[0], 206)
+
+    def test_ban_crosses_protocols(self):
+        ip = fresh_ip()
+        with H2(MAIN) as c:
+            self.assertEqual(c.get("/.env", ip)[0], 200)
+        self.assertEqual(request(MAIN, "/deny/", ip)[0], 403)
+
+        ip = self.banned()
+        with H2(MAIN) as c:
+            self.assertEqual(c.get("/deny/", ip)[0], 403)
+
+    def test_every_stream_of_a_banned_client_is_stopped(self):
+        ip = self.banned()
+        with H2(MAIN) as c:
+            sids = [c.send("/deny/", ip) for _ in range(20)]
+            self.assertEqual([r[0] for r in c.wait(sids)], [403] * 20)
+        lines = access_lines(ip)
+        self.assertEqual(sum('HTTP/2.0" 403 ban ' in l for l in lines), 20)
+
+    def test_close_resets_only_the_stream(self):
+        # "close" resets the stream exactly as nginx's own "return 444"
+        # does; the connection, and other clients on it, carry on
+        ip = self.banned()
+        with H2(MAIN) as c:
+            plain = c.get("/off/444", fresh_ip())
+            banned = c.get("/", ip)
+            self.assertEqual(banned[0], RESET)
+            self.assertEqual(banned, plain)
+            self.assertEqual(c.get("/", fresh_ip())[0], 200)
+            self.assertIsNone(c.goaway)
+            self.assertFalse(c.closed)
+
+    def test_tarpit_holds_the_stream_not_the_connection(self):
+        ip = self.banned(BEHAVE)
+        with H2(BEHAVE) as c:
+            start = time.monotonic()
+            held = c.send("/tarpit/", ip)
+            others = [c.send("/", fresh_ip()) for _ in range(5)]
+            self.assertEqual([r[0] for r in c.wait(others)], [200] * 5)
+            self.assertLess(time.monotonic() - start, 0.8)
+            self.assertFalse(c.done(held))
+
+            self.assertEqual(c.wait([held])[0][0], RESET)
+            self.assertGreaterEqual(c.streams[held]["done"] - start, 0.9)
+            self.assertEqual(c.get("/", fresh_ip())[0], 200)
+            self.assertIsNone(c.goaway)
+
+    def test_tarpit_cap_counts_streams(self):
+        # one connection is served by one worker: 3 streams are held, the
+        # others are reset at once
+        ip = self.banned(BEHAVE)
+        with H2(BEHAVE) as c:
+            start = time.monotonic()
+            sids = [c.send("/tarpit/", ip) for _ in range(6)]
+            self.assertEqual({r[0] for r in c.wait(sids)}, {RESET})
+            took = sorted(c.streams[sid]["done"] - start for sid in sids)
+            self.assertLess(took[2], 0.8, took)
+            self.assertGreaterEqual(took[3], 0.9, took)
+
+    def test_reset_streams_free_their_place(self):
+        ip = self.banned(BEHAVE)
+        with H2(BEHAVE) as c:
+            sids = [c.send("/tarpit/", ip) for _ in range(3)]
+            time.sleep(0.3)
+            for sid in sids:
+                c.reset(sid)
+            time.sleep(0.3)
+            # same connection, same worker: had a place leaked, these
+            # would be reset at once
+            start = time.monotonic()
+            sids = [c.send("/tarpit/", ip) for _ in range(3)]
+            c.wait(sids)
+            took = [c.streams[sid]["done"] - start for sid in sids]
+            self.assertGreaterEqual(min(took), 0.9, took)
+
+    def test_dropped_connections_free_their_places(self):
+        ip = self.banned(BEHAVE)
+        conns = [H2(BEHAVE) for _ in range(4)]
+        for c in conns:
+            for _ in range(3):
+                c.send("/tarpit/", ip)
+        time.sleep(0.3)
+        for c in conns:
+            c.sock.close()
+        time.sleep(0.5)
+        # had the counter leaked, both workers would be full now
+        conns = [H2(BEHAVE) for _ in range(2)]
+        start = time.monotonic()
+        sids = [c.send("/tarpit/", ip) for c in conns]
+        for c, sid in zip(conns, sids):
+            with c:
+                self.assertEqual(c.wait([sid])[0][0], RESET)
+                self.assertGreaterEqual(c.streams[sid]["done"] - start, 0.9)
+
+    def test_signatures_in_headers(self):
+        with H2(BEHAVE) as c:
+            hit = [("x-api-version", "${jndi:ldap://x/a}")]
+            self.assertEqual(c.get("/", fresh_ip(), headers=hit)[0], 403)
+            # HTTP/2 sends cookies in pieces; nginx joins them first
+            pieces = [("cookie", "a=1"), ("cookie", "b=${jndi:x}")]
+            self.assertEqual(c.get("/", fresh_ip(), headers=pieces)[0], 403)
+            pieces = [("cookie", "a=1"), ("cookie", "b=2")]
+            self.assertEqual(c.get("/", fresh_ip(), headers=pieces)[0], 200)
+
+    def test_404_burst_over_one_connection(self):
+        ip = fresh_ip()
+        with H2(BEHAVE) as c:
+            sids = [c.send("/h2-missing-%d" % i, ip) for i in range(12)]
+            statuses = [r[0] for r in c.wait(sids)]
+            self.assertEqual(statuses[:5], [404] * 5)
+            self.assertIn(403, statuses)
+            self.assertTrue(wait_error_log(
+                r"mir4ge: notfound key=%s score=10/10 banned=yes "
+                % re.escape(ip)))
+            self.assertEqual(c.get("/", ip)[0], 403)
+
+
+class Reload(unittest.TestCase):
+    """A reload must not wait for clients held in the tarpit, over either
+    protocol, and must keep the bans.  It runs an nginx of its own with a
+    long tarpit, so that a prompt exit cannot be mistaken for the end of the
+    delay."""
+
+    PORT = 18090
+    CONF = """
+daemon off;
+master_process on;
+worker_processes 1;
+error_log logs/error.log info;
+pid logs/reload.pid;
+events { worker_connections 64; }
+http {
+    access_log off;
+    http2 on;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;
+    mir4ge_zone zone=reload:1m;
+    mir4ge_tarpit delay=60s max=8;
+    server {
+        listen 127.0.0.1:%d;
+        root html;
+        mir4ge zone=reload;
+        mir4ge_action tarpit;
+        mir4ge_trap /trap;
+        location / { }
+        location /deny/ { mir4ge_action deny; }
+    }
+}
+"""
+
+    def test_reload_does_not_wait_for_the_tarpit(self):
+        prefix = make_prefix()
+        with open(os.path.join(prefix, "conf", "nginx.conf"), "w") as f:
+            f.write("load_module %s;\n%s" % (MODULE, self.CONF % self.PORT))
+        with open(os.path.join(prefix, "logs", "stderr.log"), "wb") as err:
+            proc = subprocess.Popen([NGINX, "-p", prefix,
+                                     "-c", "conf/nginx.conf"],
+                                    stdout=err, stderr=err)
+        try:
+            deadline = time.time() + 30
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", self.PORT),
+                                             1).close()
+                    break
+                except OSError:
+                    self.assertTrue(time.time() < deadline
+                                    and proc.poll() is None)
+                    time.sleep(0.1)
+
+            ip = fresh_ip()
+            self.assertEqual(request(self.PORT, "/trap", ip)[0], 404)
+
+            ended = {}
+
+            def hold_http1():
+                try:
+                    ended["status"] = request(self.PORT, "/", ip)[0]
+                except OSError as e:
+                    ended["status"] = repr(e)
+                ended["at"] = time.monotonic()
+
+            t = threading.Thread(target=hold_http1)
+            t.start()
+            with H2(self.PORT, timeout=30) as c:
+                sid = c.send("/", ip)
+                time.sleep(0.5)
+                self.assertFalse(c.done(sid))
+                hup = time.monotonic()
+                proc.send_signal(signal.SIGHUP)
+                status = c.wait([sid], timeout=30)[0][0]
+                self.assertIn(status, (RESET, CLOSED))
+                self.assertLess(c.streams[sid]["done"] - hup, 5)
+            t.join(30)
+            self.assertEqual(ended.get("status"), CLOSED)
+            self.assertLess(ended["at"] - hup, 5)
+
+            # the new worker answers, and the ban outlived the reload
+            self.assertEqual(request(self.PORT, "/", fresh_ip())[0], 200)
+            self.assertEqual(request(self.PORT, "/deny/", ip)[0], 403)
+        finally:
+            proc.send_signal(signal.SIGQUIT)
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            logs = (slurp(os.path.join(prefix, "logs", "error.log"))
+                    + slurp(os.path.join(prefix, "logs", "stderr.log")))
+            shutil.rmtree(prefix, ignore_errors=True)
+        # in particular no "open socket left in connection" from the old
+        # worker: held clients were let go before it exited
+        self.assertEqual(log_problems(logs), [])
+
+
 class Fuzz(unittest.TestCase):
     """Hostile input must never crash a worker or corrupt memory
     (the sanitizer check at the end reads what happened inside)."""
@@ -884,6 +1315,52 @@ class Fuzz(unittest.TestCase):
                 pass        # nginx may answer 400 and close: that is fine
 
         self.assertEqual(request(MAIN, "/", fresh_ip())[0], 200)
+
+    def test_random_http2(self):
+        # odd headers, bodies, streams reset by the client at any moment,
+        # connections dropped in the middle; no stream may be left hanging
+        import random
+        rnd = random.Random(4321)
+        ports = (MAIN, DRY, BEHAVE)
+        names = ("x-a", "cookie", "referer", "x-api-version", "accept",
+                 "user-agent", "range", "if-none-match")
+        banned = [fresh_ip() for _ in range(4)]
+        for ip in banned:
+            request(MAIN, "/.env", ip)
+        c, hung = None, []
+        for i in range(1500):
+            if c is None or c.closed or c.goaway is not None:
+                c = H2(rnd.choice(ports), timeout=5, strict=False)
+            path = "/" + "".join(rnd.choice(self.PIECES)
+                                 for _ in range(rnd.randint(0, 80)))
+            hdrs = [(rnd.choice(names),
+                     "".join(chr(rnd.randint(0x20, 0xff))
+                             for _ in range(rnd.choice((0, 3, 40, 2000)))))
+                    for _ in range(rnd.randint(0, 6))]
+            ip = rnd.choice(banned) if i % 5 == 0 else fresh_ip()
+            body = b"x" * rnd.randint(1, 3000) if rnd.random() < 0.2 else None
+            try:
+                sid = c.send(path, ip, method=rnd.choice(("GET", "HEAD",
+                                                          "POST")),
+                             headers=hdrs, body=body)
+                fate = rnd.random()
+                if fate < 0.15:
+                    c.reset(sid)
+                elif fate < 0.2:
+                    c.sock.close()
+                    c = None
+                else:
+                    c.wait([sid], timeout=5)
+            except TimeoutError:
+                hung.append(path)
+                c.sock.close()
+                c = None
+            except (h2.exceptions.H2Error, OSError):
+                c.sock.close()
+                c = None
+        self.assertEqual(hung, [])
+        with H2(MAIN) as c:
+            self.assertEqual(c.get("/", fresh_ip())[0], 200)
 
 
 class Config(unittest.TestCase):
@@ -1165,16 +1642,8 @@ class ZzSanitizers(unittest.TestCase):
 
     def test_no_memory_errors_or_crashes(self):
         stop_nginx()
-        logs = read("error.log") + read("stderr.log")
-        for bad in ("AddressSanitizer", "exited on signal", "[alert]",
-                    "[emerg]"):
-            self.assertNotIn(bad, logs)
-
-        # UBSan also reports a few harmless spots in the nginx core
-        # (memcpy(dst, NULL, 0) in ngx_pstrdup): only ours count
-        for report in re.split(r"\n(?=\S+: runtime error: )", logs)[1:]:
-            report = report.split("\n\n")[0]
-            self.assertNotIn("mir4ge", report, report)
+        self.assertEqual(log_problems(read("error.log") + read("stderr.log")),
+                         [])
 
 
 if __name__ == "__main__":
