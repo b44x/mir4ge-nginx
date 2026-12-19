@@ -11,12 +11,17 @@
 # mir4ge's code and rules are public, so scanners can learn them.  This
 # script writes what only this server knows:
 #
-#   fake/env.txt, fake/git-config.txt
+#   fake/env.txt, fake/git-config.txt, fake/git-HEAD.txt
 #       decoys with random, plausible values (Laravel, Node or Django
 #       flavour) and an old modification time, so no two servers serve the
 #       same decoy
+#   local/canaries.conf
+#       a signature for the secrets in fake/env.txt: nobody has them but
+#       whoever read the decoy, so a request carrying one bans at once.
+#       Rewritten on every run: run again after editing fake/env.txt
 #   local/secret-traps.conf
-#       traps on random paths that exist in no public rule list
+#       traps on random paths that exist in no public rule list; one hit
+#       bans (score 1000, the most a rule can give)
 #   local/robots.txt
 #       those paths as "Disallow": polite crawlers stay away, while scanners
 #       and AI agents read robots.txt and go exactly there
@@ -35,7 +40,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --robots) [ $# -ge 2 ] || { echo "mir4ge-init: --robots FILE" >&2; exit 2; }
               ROBOTS=$2; shift 2 ;;
-    -h|--help) sed -n '3,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,35p' "$0"; exit 0 ;;
     -*)       echo "mir4ge-init: unknown option $1" >&2; exit 2 ;;
     *)        break ;;
     esac
@@ -96,6 +101,7 @@ cache_host="$net.$(num 2 250)"
 db_pass=$(rand 24 'A-Za-z0-9')
 cache_pass=$(rand 32 'A-Za-z0-9')
 mail_pass=$(rand 20 'A-Za-z0-9')
+api_token=$(rand 40 'A-Za-z0-9')
 
 case $(pick laravel node django) in
 
@@ -129,6 +135,8 @@ MAIL_PASSWORD=$mail_pass
 
 SESSION_DRIVER=redis
 QUEUE_CONNECTION=redis
+
+INTERNAL_API_TOKEN=$api_token
 EOF
     ;;
 
@@ -145,6 +153,7 @@ SMTP_PORT=587
 SMTP_USER=noreply@$app.$dom
 SMTP_PASS=$mail_pass
 CORS_ORIGIN=https://$app.$dom
+INTERNAL_API_KEY=$api_token
 EOF
     ;;
 
@@ -160,6 +169,7 @@ EMAIL_HOST=smtp.$dom
 EMAIL_PORT=587
 EMAIL_HOST_USER=noreply@$app.$dom
 EMAIL_HOST_PASSWORD=$mail_pass
+INTERNAL_API_TOKEN=$api_token
 EOF
     ;;
 esac
@@ -197,7 +207,7 @@ done
     echo "# Written by mir4ge-init on $(date -u +%Y-%m-%d)."
     echo "# Traps on paths only this server knows: keep this file private."
     for p in $paths; do
-        echo "mir4ge_trap $p;"
+        echo "mir4ge_trap $p score=1000;"
     done
 } > "$LOCAL/secret-traps.conf"
 
@@ -293,14 +303,65 @@ merge_robots() {
 }
 
 
+# --- derived from the decoys, on every run -------------------------------------
+#
+# Installations made by an older mir4ge-init get these without new decoys
+# or new trap paths.
+
+# a hit on a secret trap bans at once
+upgrade_secret_traps() {
+    grep -q '^mir4ge_trap /[^ ;]*;$' "$LOCAL/secret-traps.conf" || return 0
+    sed 's/^\(mir4ge_trap \/[^ ;]*\);$/\1 score=1000;/' \
+        "$LOCAL/secret-traps.conf" > "$LOCAL/secret-traps.new"
+    cat "$LOCAL/secret-traps.new" > "$LOCAL/secret-traps.conf"
+    rm -f "$LOCAL/secret-traps.new"
+    echo "mir4ge-init: secret traps now ban at once"
+}
+
+# .git/HEAD names the branch .git/config does
+git_head() {
+    _b=$(sed -n 's/^\[branch "\(.*\)"\]$/\1/p' "$DIR/fake/git-config.txt" \
+             | head -1)
+    _h="ref: refs/heads/${_b:-main}"
+    [ "$(cat "$DIR/fake/git-HEAD.txt" 2>/dev/null)" = "$_h" ] && return 0
+    printf '%s\n' "$_h" > "$DIR/fake/git-HEAD.txt"
+    touch -r "$DIR/fake/git-config.txt" "$DIR/fake/git-HEAD.txt"
+}
+
+# The random secrets of the decoy: runs of 16 or more letters and digits,
+# with both in them.  They are matched in the URI, the query string and
+# every header, so an API key sent as a bearer token or a password in a
+# query string gives the thief away.
+canaries() {
+    _t=$(grep -oE '[A-Za-z0-9]{16,}' "$DIR/fake/env.txt" \
+             | grep '[0-9]' | grep '[A-Za-z]' | sort -u | tr '\n' '|')
+    _t=${_t%|}
+    [ -e "$LOCAL/canaries.conf" ] || _new=1
+    {
+        echo "# Written by mir4ge-init from fake/env.txt: keep this file private."
+        echo "# A request carrying a secret from the decoy bans at once."
+        if [ -n "$_t" ]; then
+            echo "mir4ge_sig \"$_t\" name=canary score=1000;"
+        fi
+    } > "$LOCAL/canaries.conf"
+    if [ -n "${_new:-}" ] && [ "$GENERATE" = 0 ]; then
+        echo "mir4ge-init: wrote $LOCAL/canaries.conf"
+    fi
+}
+
+
 if [ "$GENERATE" = 1 ]; then
     generate
 else
-    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*\);$/\1/p' \
+    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*\)[ ;].*$/\1/p' \
                 "$LOCAL/secret-traps.conf" | tr '\n' ' ')
     [ -e "$LOCAL/robots-paths" ] || for p in $paths; do echo "$p"; done \
         > "$LOCAL/robots-paths"
+    upgrade_secret_traps
 fi
+
+git_head
+canaries
 
 if [ -n "$ROBOTS" ]; then
     merge_robots
@@ -321,7 +382,9 @@ fi
 
 cat <<EOF
 mir4ge-init: done.
-  decoys:       $DIR/fake/env.txt, $DIR/fake/git-config.txt
+  decoys:       $DIR/fake/env.txt, $DIR/fake/git-config.txt,
+                $DIR/fake/git-HEAD.txt
+  canaries:     $LOCAL/canaries.conf
   secret traps:$(for p in $paths; do printf ' %s' "$p"; done)
 Next:
   $step1
