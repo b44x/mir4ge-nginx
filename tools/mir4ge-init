@@ -72,6 +72,15 @@ rand() {    # rand LENGTH CHARSET
     LC_ALL=C tr -dc "$2" < /dev/urandom | head -c "$1"
 }
 
+# Letters and digits, at least one of each: canaries are made only of such
+# runs, so that no word of a hand-edited decoy becomes one.
+secret() {  # secret LENGTH
+    while :; do
+        _s=$(rand "$1" 'A-Za-z0-9')
+        case $_s in *[0-9]*) case $_s in *[A-Za-z]*) echo "$_s"; return ;; esac ;; esac
+    done
+}
+
 num() {     # num MIN MAX
     _n=$(od -An -N4 -tu4 /dev/urandom | tr -d ' \n')
     echo $(( $1 + _n % ($2 - $1 + 1) ))
@@ -98,10 +107,10 @@ dom=$(pick internal corp lan intra private)
 net="10.$(num 1 254).$(num 0 254)"
 db_host="$net.$(num 2 250)"
 cache_host="$net.$(num 2 250)"
-db_pass=$(rand 24 'A-Za-z0-9')
-cache_pass=$(rand 32 'A-Za-z0-9')
-mail_pass=$(rand 20 'A-Za-z0-9')
-api_token=$(rand 40 'A-Za-z0-9')
+db_pass=$(secret 24)
+cache_pass=$(secret 32)
+mail_pass=$(secret 20)
+api_token=$(secret 40)
 
 case $(pick laravel node django) in
 
@@ -146,8 +155,8 @@ NODE_ENV=production
 PORT=$(pick 3000 4000 5000 8080)
 DATABASE_URL=postgres://${app}:$db_pass@$db_host:5432/${app}_prod
 REDIS_URL=redis://:$cache_pass@$cache_host:6379/0
-JWT_SECRET=$(rand 48 'A-Za-z0-9')
-SESSION_SECRET=$(rand 40 'A-Za-z0-9')
+JWT_SECRET=$(secret 48)
+SESSION_SECRET=$(secret 40)
 SMTP_HOST=smtp.$dom
 SMTP_PORT=587
 SMTP_USER=noreply@$app.$dom

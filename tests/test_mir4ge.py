@@ -1583,10 +1583,11 @@ class Init(unittest.TestCase):
         self.assertNotEqual(first[0].encode(), fake("env.txt"))
         self.assertIn("already initialized", self.init(d))
 
+        # new secrets; .git/config is drawn from a few hundred, may repeat
         self.init(d, force=True)
         second = [slurp(os.path.join(d, f)) for f in files]
-        for a, b in zip(first, second):
-            self.assertNotEqual(a, b)
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[2], second[2])
 
         # decoys look old, like files nobody touched for a while
         age = time.time() - os.stat(os.path.join(d, "fake/env.txt")).st_mtime
