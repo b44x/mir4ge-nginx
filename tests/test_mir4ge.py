@@ -407,6 +407,19 @@ class Traps(unittest.TestCase):
                 self.assertEqual((status, body), (200, fake("env.txt")))
                 self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
 
+    def test_site_answer_wins_on_its_error_page(self):
+        # "location ~ /\. { return 404; }": mir4ge judges such a request on
+        # its way to the error page.  The answer must be the site's 404
+        # page, as for any other missing path: neither a decoy with a 404
+        # status nor nginx's bare 404 page.  The trap still bans.
+        missing = request(MAIN, "/no-such-file", fresh_ip())
+        self.assertEqual(missing[::2], (404, b"custom 404\n"))
+        for path in ("/.hidden/decoy", "/.hidden/plain"):
+            with self.subTest(path=path):
+                ip = fresh_ip()
+                self.assertEqual(request(MAIN, path, ip)[::2], missing[::2])
+                self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
+
     def test_decoy_only_for_its_exact_path(self):
         # a real server answers 404 to these: so must the decoy, or one
         # request would expose the honeypot; the client is banned anyway

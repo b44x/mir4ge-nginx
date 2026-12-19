@@ -400,8 +400,10 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 ## Known limitations
 
 - Requests answered by `return` or redirected by `rewrite ... redirect` never
-  reach the preaccess phase, where mir4ge works. Banned clients still get
-  those answers.
+  reach the preaccess phase, where mir4ge works. If the answer goes through
+  an `error_page`, mir4ge judges the request there: traps count, banned
+  clients are stopped, and a trap gets the site's error page like any other
+  such path. Without one, banned clients get those answers.
 - realip configured at location level runs after mir4ge: configure it at http
   or server level.
 - Signatures do not look at request bodies: a payload in a POST body is not
