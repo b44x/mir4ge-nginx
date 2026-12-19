@@ -164,13 +164,19 @@ to look, everywhere by default:
 
 - `uri`: the decoded, normalized path;
 - `args`: the query string, decoded twice (double encoding does not hide
-  anything) with `+` as a space, its first 4 KiB;
-- `headers`: the first 1 KiB of each of the first 64 request headers.
+  anything) with `+` as a space; an invalid escape stays as it is, the way
+  most applications read it;
+- `headers`: every request header.
+
+They are looked at whole, so padding or extra headers in front of a payload
+do not hide it; nginx already limits their size
+(`large_client_header_buffers`). Every pattern runs with match limits, and
+one that hits them counts as no match and is not run again on that request.
 
 The first matching rule counts. A request whose signature gets its client
 banned never reaches the site. `name` (letters, digits, `.`, `_`, `-`, up
-to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too. Request bodies are not inspected: that is a
-WAF's job.
+to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too.
+Request bodies are not inspected: that is a WAF's job.
 
 Write a backslash as `\x5c` in your patterns: nginx unescapes `\\`, `\t`,
 `\n` and `\r` inside quoted strings before the regex sees them.
@@ -218,6 +224,10 @@ an answer (like `return 444`), which tells scanners nothing. `tarpit` holds
 the request for a while, then drops the connection: to the scanner the site
 just looks slow and broken, and it wastes its time.
 
+Over HTTP/2, `close` and the end of the tarpit reset the request's stream,
+as `return 444` does, and leave the connection open: other clients on a
+shared connection, such as a CDN's or a proxy's, are not affected.
+
 ### mir4ge_tarpit
 
 ```
@@ -229,7 +239,8 @@ A request in the tarpit waits a random 50% to 100% of `delay` (1s to 10m),
 then its connection is dropped. nginx uses a timer while the request waits.
 Each worker process holds at most `max` such requests and drops the
 connection at once beyond that. Each pending request still uses memory
-and a connection or stream. A reload or shutdown does not wait for them.
+and a connection or stream. On a reload or shutdown they are let go within
+a second.
 
 ### mir4ge_stealth
 
@@ -386,9 +397,8 @@ so requests cannot forge log lines or send escape sequences to your terminal.
   those answers.
 - realip configured at location level runs after mir4ge: configure it at http
   or server level.
-- Signatures see the first 4 KiB of the query string and 1 KiB of each
-  header; a payload placed further is not seen (it still has to get past
-  your application).
+- Signatures do not look at request bodies: a payload in a POST body is not
+  seen.
 - A scanner with many addresses (botnet, residential proxies) gets one ban per
   address. mir4ge raises the cost of scanning, it does not replace a WAF,
   patching, or a firewall.
@@ -397,6 +407,7 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 
 ```sh
 make test     # builds with and without PCRE, ASan + UBSan end-to-end tests
+make fuzz     # libFuzzer harnesses, FUZZ_TIME=60 seconds each by default
 make smoke    # release image with examples/nginx.conf
 ```
 

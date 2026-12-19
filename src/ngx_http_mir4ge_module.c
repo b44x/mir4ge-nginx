@@ -47,15 +47,31 @@
 #define NGX_HTTP_MIR4GE_FAKE_MAX       65536
 #define NGX_HTTP_MIR4GE_TYPE_MAX       128
 #define NGX_HTTP_MIR4GE_UA_MAX         1024
-#define NGX_HTTP_MIR4GE_ARGS_MAX       4096
-#define NGX_HTTP_MIR4GE_HEADER_MAX     1024
-#define NGX_HTTP_MIR4GE_HEADERS_MAX    64
 #define NGX_HTTP_MIR4GE_LOG_MAX        256
 #define NGX_HTTP_MIR4GE_VAR_MAX        0x0fffffffU  /* ngx_variable_value_t.len:28 */
 #define NGX_HTTP_MIR4GE_EVICT_SCAN     64
 #define NGX_HTTP_MIR4GE_EXPIRE_N       2
 #define NGX_HTTP_MIR4GE_EVICT_N        16
 #define NGX_HTTP_MIR4GE_NOMEM_LOG      60
+#define NGX_HTTP_MIR4GE_REGEX_LOG      60
+#define NGX_HTTP_MIR4GE_TARPIT_STEP    1000
+
+/*
+ * Every pattern is compiled with these limits in front of it.  nginx runs
+ * PCRE with the library defaults (10 million steps, gigabytes of
+ * backtracking memory per match), so one badly written pattern, such as
+ * "(a+)+$", could make each request burn seconds of CPU.  The limits keep
+ * any pattern on any input to a few milliseconds and a few megabytes.
+ * The shipped rules never get near them; the fuzzing harness checks that.
+ */
+#if (NGX_PCRE2 && (PCRE2_MAJOR > 10 || PCRE2_MINOR >= 30))
+#define NGX_HTTP_MIR4GE_REGEX_LIMITS   "(*LIMIT_MATCH=100000)(*LIMIT_HEAP=8192)"
+#elif (NGX_PCRE2)
+#define NGX_HTTP_MIR4GE_REGEX_LIMITS   "(*LIMIT_MATCH=100000)"
+#else
+#define NGX_HTTP_MIR4GE_REGEX_LIMITS   "(*LIMIT_MATCH=100000)"                \
+                                       "(*LIMIT_RECURSION=10000)"
+#endif
 
 #define NGX_HTTP_MIR4GE_DEFAULT_SCORE  10
 
@@ -189,6 +205,7 @@ typedef struct {
     const char                  *event;       /* what matched, for */
     ngx_str_t                   *rule;        /* $mir4ge_rule */
     uint32_t                     hash;
+    ngx_msec_t                   tarpit_end;  /* when the tarpit lets go */
     size_t                       key_len;
     u_char                       key[NGX_HTTP_MIR4GE_KEY_LEN];
 } ngx_http_mir4ge_ctx_t;
@@ -435,6 +452,11 @@ static ngx_http_variable_t  ngx_http_mir4ge_vars[] = {
 
 /* requests held in the tarpit by this worker */
 static ngx_uint_t  ngx_http_mir4ge_tarpits;
+
+#if (NGX_PCRE)
+/* when this worker last logged a failed match */
+static time_t      ngx_http_mir4ge_regex_logged;
+#endif
 
 
 /* indexed by NGX_HTTP_MIR4GE_ST_* */
@@ -686,6 +708,7 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     ngx_msec_t                    delay;
     ngx_event_t                  *wev;
     ngx_pool_cleanup_t           *cln;
+    ngx_http_mir4ge_ctx_t        *ctx;
     ngx_http_mir4ge_main_conf_t  *mcf;
 
     switch (lcf->action) {
@@ -701,8 +724,9 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     }
 
     mcf = ngx_http_get_module_main_conf(r, ngx_http_mir4ge_module);
+    ctx = ngx_http_mir4ge_get_ctx(r);
 
-    if (ngx_http_mir4ge_tarpits >= mcf->tarpit_max) {
+    if (ctx == NULL || ngx_http_mir4ge_tarpits >= mcf->tarpit_max) {
         return NGX_HTTP_CLOSE;
     }
 
@@ -717,16 +741,21 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     delay = mcf->tarpit_delay / 2
             + (ngx_msec_t) ngx_random() % (mcf->tarpit_delay / 2 + 1);
 
+    ctx->tarpit_end = ngx_current_msec + delay;
+
     r->read_event_handler = ngx_http_test_reading;
     r->write_event_handler = ngx_http_mir4ge_tarpit_handler;
 
+    /*
+     * The delay is waited out a second at a time: when the worker shuts
+     * down (reload, quit), held clients are let go at the next step and
+     * their connections closed the regular way, not after the whole delay
+     * and not left open behind an exiting worker.
+     */
+
     wev = r->connection->write;
     wev->delayed = 1;
-
-    /* a reload or shutdown does not wait for scanners in the tarpit */
-    wev->cancelable = 1;
-
-    ngx_add_timer(wev, delay);
+    ngx_add_timer(wev, ngx_min(delay, NGX_HTTP_MIR4GE_TARPIT_STEP));
 
     return NGX_AGAIN;
 }
@@ -735,7 +764,9 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
 static void
 ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r)
 {
-    ngx_event_t  *wev;
+    ngx_event_t            *wev;
+    ngx_msec_int_t          left;
+    ngx_http_mir4ge_ctx_t  *ctx;
 
     wev = r->connection->write;
 
@@ -748,7 +779,18 @@ ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r)
         return;
     }
 
-    wev->cancelable = 0;
+    ctx = ngx_http_mir4ge_get_ctx(r);
+
+    if (ctx && !ngx_exiting) {
+        left = (ngx_msec_int_t) (ctx->tarpit_end - ngx_current_msec);
+
+        if (left > 0) {
+            wev->delayed = 1;
+            ngx_add_timer(wev, ngx_min((ngx_msec_t) left,
+                                       NGX_HTTP_MIR4GE_TARPIT_STEP));
+            return;
+        }
+    }
 
     ngx_http_finalize_request(r, NGX_HTTP_CLOSE);
 }
@@ -1013,7 +1055,9 @@ ngx_http_mir4ge_match_trap(ngx_http_request_t *r, ngx_array_t *traps,
 
 #if (NGX_PCRE)
         default: /* NGX_HTTP_MIR4GE_REGEX */
-            if (ngx_http_mir4ge_exec(r, trap[i].regex, uri, &trap[i].pattern)) {
+            if (ngx_http_mir4ge_exec(r, trap[i].regex, uri, &trap[i].pattern)
+                > 0)
+            {
                 return &trap[i];
             }
             break;
@@ -1037,7 +1081,10 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
         return NULL;
     }
 
-    /* bound the work regular expressions do on client supplied data */
+    /*
+     * Only the start of the User-Agent is looked at: a scanner that pads it
+     * might as well change it, so looking further would buy nothing.
+     */
 
     s = r->headers_in.user_agent->value;
 
@@ -1048,7 +1095,7 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
     ua = uas->elts;
 
     for (i = 0; i < uas->nelts; i++) {
-        if (ngx_http_mir4ge_exec(r, ua[i].regex, &s, &ua[i].pattern)) {
+        if (ngx_http_mir4ge_exec(r, ua[i].regex, &s, &ua[i].pattern) > 0) {
             return &ua[i];
         }
     }
@@ -1060,7 +1107,12 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
 
 /*
  * Signatures look at the decoded URI, the query string (decoded twice, with
- * "+" as a space) and the request headers, each bounded in length.
+ * "+" as a space) and the request headers, all of them: a payload must not
+ * get through by coming after enough padding or enough headers.  nginx
+ * bounds how large these can be (large_client_header_buffers), so the work
+ * grows with the request.  A pattern that hits its match limits is not run
+ * again on the same request, which bounds a costly pattern to one failed
+ * match per request.
  */
 
 static ngx_http_mir4ge_sig_t *
@@ -1068,8 +1120,9 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
     ngx_str_t *uri)
 {
 #if (NGX_PCRE)
-    ngx_str_t               s, args;
-    ngx_uint_t              i, j, n, decoded;
+    ngx_int_t               rc;
+    ngx_str_t               args;
+    ngx_uint_t              i, j, decoded;
     ngx_list_part_t        *part;
     ngx_table_elt_t        *h;
     ngx_http_mir4ge_sig_t  *sig;
@@ -1085,14 +1138,14 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
     for (i = 0; i < sigs->nelts; i++) {
 
         if (sig[i].in & NGX_HTTP_MIR4GE_IN_URI) {
-            s = *uri;
+            rc = ngx_http_mir4ge_exec(r, sig[i].regex, uri, &sig[i].pattern);
 
-            if (s.len > NGX_HTTP_MIR4GE_ARGS_MAX) {
-                s.len = NGX_HTTP_MIR4GE_ARGS_MAX;
+            if (rc > 0) {
+                return &sig[i];
             }
 
-            if (ngx_http_mir4ge_exec(r, sig[i].regex, &s, &sig[i].pattern)) {
-                return &sig[i];
+            if (rc < 0) {
+                continue;
             }
         }
 
@@ -1106,11 +1159,17 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
                 }
             }
 
-            if (args.len
-                && ngx_http_mir4ge_exec(r, sig[i].regex, &args,
-                                        &sig[i].pattern))
-            {
-                return &sig[i];
+            if (args.len) {
+                rc = ngx_http_mir4ge_exec(r, sig[i].regex, &args,
+                                          &sig[i].pattern);
+
+                if (rc > 0) {
+                    return &sig[i];
+                }
+
+                if (rc < 0) {
+                    continue;
+                }
             }
         }
 
@@ -1119,7 +1178,7 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
             part = &r->headers_in.headers.part;
             h = part->elts;
 
-            for (j = 0, n = 0; /* void */ ; j++) {
+            for (j = 0; /* void */ ; j++) {
 
                 if (j >= part->nelts) {
                     if (part->next == NULL) {
@@ -1131,20 +1190,15 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
                     j = 0;
                 }
 
-                if (n++ == NGX_HTTP_MIR4GE_HEADERS_MAX) {
-                    break;
-                }
+                rc = ngx_http_mir4ge_exec(r, sig[i].regex, &h[j].value,
+                                          &sig[i].pattern);
 
-                s = h[j].value;
-
-                if (s.len > NGX_HTTP_MIR4GE_HEADER_MAX) {
-                    s.len = NGX_HTTP_MIR4GE_HEADER_MAX;
-                }
-
-                if (ngx_http_mir4ge_exec(r, sig[i].regex, &s,
-                                         &sig[i].pattern))
-                {
+                if (rc > 0) {
                     return &sig[i];
+                }
+
+                if (rc < 0) {
+                    break;
                 }
             }
         }
@@ -1157,10 +1211,18 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
 
 #if (NGX_PCRE)
 
+/*
+ * Returns 1 on a match, 0 on none, and NGX_ERROR when the pattern hit its
+ * limits, which counts as no match.  That is logged at most once a minute
+ * per worker: the input comes from clients, and a client must not be able
+ * to flood the error log.
+ */
+
 static ngx_int_t
 ngx_http_mir4ge_exec(ngx_http_request_t *r, ngx_regex_t *re, ngx_str_t *s,
     ngx_str_t *pattern)
 {
+    time_t     now;
     ngx_int_t  rc;
 
     rc = ngx_regex_exec(re, s, NULL, 0);
@@ -1169,13 +1231,77 @@ ngx_http_mir4ge_exec(ngx_http_request_t *r, ngx_regex_t *re, ngx_str_t *s,
         return 1;
     }
 
-    if (rc != NGX_REGEX_NO_MATCHED) {
-        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
-                      "mir4ge: " ngx_regex_exec_n " failed: %i on \"%V\"",
-                      rc, pattern);
+    if (rc == NGX_REGEX_NO_MATCHED) {
+        return 0;
     }
 
-    return 0;
+    now = ngx_time();
+
+    if (now - ngx_http_mir4ge_regex_logged >= NGX_HTTP_MIR4GE_REGEX_LOG) {
+        ngx_http_mir4ge_regex_logged = now;
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "mir4ge: " ngx_regex_exec_n " failed: %i on \"%V\", "
+                      "counted as no match; the pattern is probably too "
+                      "costly (logged once a minute)", rc, pattern);
+    }
+
+    return NGX_ERROR;
+}
+
+
+/*
+ * Decodes "%XX" the way lenient applications read a query string (PHP,
+ * Python, browsers): an invalid escape stays as it is.  ngx_unescape_uri()
+ * drops it together with the character after it, so "%5${jndi:...}" would
+ * reach the signatures as "{jndi:...}" while the application sees
+ * "%5${jndi:...}".  The output is never longer than the input.
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_hex(u_char ch)
+{
+    u_char  c;
+
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+
+    c = (u_char) (ch | 0x20);
+
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+
+    return -1;
+}
+
+
+static size_t
+ngx_http_mir4ge_unescape(u_char *dst, u_char *src, size_t len)
+{
+    u_char     *d, *last;
+    ngx_int_t   hi, lo;
+
+    d = dst;
+    last = src + len;
+
+    while (src < last) {
+
+        if (*src == '%' && last - src >= 3) {
+            hi = ngx_http_mir4ge_hex(src[1]);
+            lo = ngx_http_mir4ge_hex(src[2]);
+
+            if (hi >= 0 && lo >= 0) {
+                *d++ = (u_char) ((hi << 4) | lo);
+                src += 3;
+                continue;
+            }
+        }
+
+        *d++ = *src++;
+    }
+
+    return (size_t) (d - dst);
 }
 
 
@@ -1183,10 +1309,10 @@ static ngx_int_t
 ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
 {
     size_t       len, i;
-    u_char      *buf, *src, *dst, *p, *q, *t;
+    u_char      *buf, *src, *dst, *t;
     ngx_uint_t   pass;
 
-    len = ngx_min(r->args.len, NGX_HTTP_MIR4GE_ARGS_MAX);
+    len = r->args.len;
 
     buf = ngx_pnalloc(r->pool, len * 2);
     if (buf == NULL) {
@@ -1204,10 +1330,7 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
 
     for (pass = 0; pass < 2; pass++) {
 
-        p = dst;
-        q = src;
-        ngx_unescape_uri(&p, &q, len, 0);
-        len = (size_t) (p - dst);
+        len = ngx_http_mir4ge_unescape(dst, src, len);
 
         t = src;
         src = dst;
@@ -2887,23 +3010,46 @@ done:
 static ngx_regex_t *
 ngx_http_mir4ge_regex(ngx_conf_t *cf, ngx_str_t *pattern, ngx_uint_t caseless)
 {
-    u_char               errstr[NGX_MAX_CONF_ERRSTR];
-    ngx_regex_compile_t  rc;
+    u_char               *p;
+    u_char                errstr[NGX_MAX_CONF_ERRSTR];
+    ngx_regex_compile_t   rc;
 
     ngx_memzero(&rc, sizeof(ngx_regex_compile_t));
 
-    rc.pattern = *pattern;
+    rc.pattern.len = sizeof(NGX_HTTP_MIR4GE_REGEX_LIMITS) - 1 + pattern->len;
+    rc.pattern.data = ngx_pnalloc(cf->pool, rc.pattern.len);
+    if (rc.pattern.data == NULL) {
+        return NULL;
+    }
+
+    p = ngx_cpymem(rc.pattern.data, NGX_HTTP_MIR4GE_REGEX_LIMITS,
+                   sizeof(NGX_HTTP_MIR4GE_REGEX_LIMITS) - 1);
+    ngx_memcpy(p, pattern->data, pattern->len);
+
     rc.pool = cf->pool;
     rc.options = caseless ? NGX_REGEX_CASELESS : 0;
     rc.err.len = NGX_MAX_CONF_ERRSTR;
     rc.err.data = errstr;
 
-    if (ngx_regex_compile(&rc) != NGX_OK) {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "%V", &rc.err);
+    if (ngx_regex_compile(&rc) == NGX_OK) {
+        return rc.regex;
+    }
+
+    /* report the error against the pattern as it was written */
+
+    rc.pattern = *pattern;
+    rc.err.len = NGX_MAX_CONF_ERRSTR;
+
+    if (ngx_regex_compile(&rc) == NGX_OK) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "the PCRE library does not support the match "
+                           "limits mir4ge needs (\"%s\")",
+                           NGX_HTTP_MIR4GE_REGEX_LIMITS);
         return NULL;
     }
 
-    return rc.regex;
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "%V", &rc.err);
+    return NULL;
 }
 
 #endif

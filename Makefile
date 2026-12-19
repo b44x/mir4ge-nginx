@@ -2,22 +2,45 @@
 
 IMAGE      ?= mir4ge
 TEST_IMAGE ?= mir4ge-test
+FUZZ_IMAGE ?= mir4ge-fuzz
+FUZZ_TIME  ?= 60
 SMOKE_PORT ?= 18888
 
-.PHONY: test release smoke clean
+# each build leaves the previous image behind untagged: drop those of
+# mir4ge, and only those
+PRUNE = docker image prune -f --filter label=$(1) >/dev/null
+
+.PHONY: test fuzz release smoke clean
 
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
 	docker build --target test -t $(TEST_IMAGE) .
+	$(call PRUNE,mir4ge.build=test)
 	docker run --rm -w /build/nginx $(TEST_IMAGE) sh -ec '\
 	  ./configure --without-http_rewrite_module --without-pcre \
 	    --with-compat --add-dynamic-module=/build/mir4ge >/dev/null && \
 	  make modules CC="cc -Wconversion -Wshadow"'
 	docker run --rm $(TEST_IMAGE)
 
+## libFuzzer with ASan/UBSan: request handling and the shared zone,
+## FUZZ_TIME seconds each; a crash prints the input that caused it
+fuzz:
+	docker build --target fuzz -t $(FUZZ_IMAGE) .
+	$(call PRUNE,mir4ge.build=fuzz)
+	docker run --rm $(FUZZ_IMAGE) sh -c '\
+	  run() { \
+	    echo "$$1: $(FUZZ_TIME)s"; \
+	    if ! /build/$$@ -max_total_time=$(FUZZ_TIME) -print_final_stats=1 \
+	         >/tmp/out 2>&1; then tail -60 /tmp/out; exit 1; fi; \
+	    grep -E "^stat::(number_of_executed_units|peak_rss_mb)" /tmp/out; \
+	  }; \
+	  run fuzz_request -dict=/build/tests/fuzz/request.dict -max_len=6000 && \
+	  run fuzz_zone -max_len=4096'
+
 ## official nginx image with the module, rules and decoys installed
 release:
 	docker build --target release -t $(IMAGE) .
+	$(call PRUNE,org.opencontainers.image.source=https://github.com/b44x/mir4ge-nginx)
 
 ## start the release image with examples/nginx.conf and poke it
 smoke: release
@@ -40,4 +63,4 @@ smoke: release
 
 clean:
 	-docker rm -f mir4ge-smoke
-	-docker rmi $(IMAGE) $(TEST_IMAGE)
+	-docker rmi $(IMAGE) $(TEST_IMAGE) $(FUZZ_IMAGE)
