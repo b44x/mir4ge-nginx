@@ -411,7 +411,8 @@ class Traps(unittest.TestCase):
         # "location ~ /\. { return 404; }": mir4ge judges such a request on
         # its way to the error page.  The answer must be the site's 404
         # page, as for any other missing path: neither a decoy with a 404
-        # status nor nginx's bare 404 page.  The trap still bans.
+        # status nor nginx's bare 404 page.  The trap still bans, and a
+        # banned client is dropped there too, logged as such.
         missing = request(MAIN, "/no-such-file", fresh_ip())
         self.assertEqual(missing[::2], (404, b"custom 404\n"))
         for path in ("/.hidden/decoy", "/.hidden/plain"):
@@ -419,6 +420,9 @@ class Traps(unittest.TestCase):
                 ip = fresh_ip()
                 self.assertEqual(request(MAIN, path, ip)[::2], missing[::2])
                 self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
+                self.assertEqual(request(MAIN, path, ip)[0], CLOSED)
+                self.assertIn('"GET %s HTTP/1.1" 444 ban' % path,
+                              access_lines(ip)[-1])
 
     def test_decoy_only_for_its_exact_path(self):
         # a real server answers 404 to these: so must the decoy, or one

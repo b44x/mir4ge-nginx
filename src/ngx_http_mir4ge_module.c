@@ -723,6 +723,16 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     ngx_http_mir4ge_ctx_t        *ctx;
     ngx_http_mir4ge_main_conf_t  *mcf;
 
+    /*
+     * Judged on the way to an error page, the request carries the error's
+     * status, which $status logs first.  A dropped client is sent nothing:
+     * the log says 444, as for any other.
+     */
+
+    if (lcf->action != NGX_HTTP_MIR4GE_DENY) {
+        r->err_status = 0;
+    }
+
     switch (lcf->action) {
 
     case NGX_HTTP_MIR4GE_CLOSE:
