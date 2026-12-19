@@ -648,6 +648,18 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
         ctx->status = NGX_HTTP_MIR4GE_ST_TRAP;
 
         /*
+         * Judged on the way to an error page: the location answered the
+         * request itself ("return 404", "deny"...), so the site's error
+         * page is the answer, as for any other such path.  A decoy with
+         * the error status, or a 404 of our own (nginx's bare page, the
+         * error page being used up), would make trap paths stand out.
+         */
+
+        if (r->err_status) {
+            return NGX_DECLINED;
+        }
+
+        /*
          * Even when this hit got the client banned, it receives the trap
          * answer: a decoy is worth more than a closed connection.
          *
@@ -710,6 +722,16 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     ngx_pool_cleanup_t           *cln;
     ngx_http_mir4ge_ctx_t        *ctx;
     ngx_http_mir4ge_main_conf_t  *mcf;
+
+    /*
+     * Judged on the way to an error page, the request carries the error's
+     * status, which $status logs first.  A dropped client is sent nothing:
+     * the log says 444, as for any other.
+     */
+
+    if (lcf->action != NGX_HTTP_MIR4GE_DENY) {
+        r->err_status = 0;
+    }
 
     switch (lcf->action) {
 

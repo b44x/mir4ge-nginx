@@ -407,6 +407,23 @@ class Traps(unittest.TestCase):
                 self.assertEqual((status, body), (200, fake("env.txt")))
                 self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
 
+    def test_site_answer_wins_on_its_error_page(self):
+        # "location ~ /\. { return 404; }": mir4ge judges such a request on
+        # its way to the error page.  The answer must be the site's 404
+        # page, as for any other missing path: neither a decoy with a 404
+        # status nor nginx's bare 404 page.  The trap still bans, and a
+        # banned client is dropped there too, logged as such.
+        missing = request(MAIN, "/no-such-file", fresh_ip())
+        self.assertEqual(missing[::2], (404, b"custom 404\n"))
+        for path in ("/.hidden/decoy", "/.hidden/plain"):
+            with self.subTest(path=path):
+                ip = fresh_ip()
+                self.assertEqual(request(MAIN, path, ip)[::2], missing[::2])
+                self.assertEqual(request(MAIN, "/", ip)[0], CLOSED)
+                self.assertEqual(request(MAIN, path, ip)[0], CLOSED)
+                self.assertIn('"GET %s HTTP/1.1" 444 ban' % path,
+                              access_lines(ip)[-1])
+
     def test_decoy_only_for_its_exact_path(self):
         # a real server answers 404 to these: so must the decoy, or one
         # request would expose the honeypot; the client is banned anyway
@@ -1570,17 +1587,33 @@ class Init(unittest.TestCase):
         self.assertNotEqual(first[0].encode(), fake("env.txt"))
         self.assertIn("already initialized", self.init(d))
 
+        # new secrets; .git/config is drawn from a few hundred, may repeat
         self.init(d, force=True)
         second = [slurp(os.path.join(d, f)) for f in files]
-        for a, b in zip(first, second):
-            self.assertNotEqual(a, b)
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[2], second[2])
 
         # decoys look old, like files nobody touched for a while
         age = time.time() - os.stat(os.path.join(d, "fake/env.txt")).st_mtime
         self.assertGreater(age, 19 * 86400)
 
-        traps = re.findall(r"mir4ge_trap (/[a-z-]+-[a-z0-9]{6}/);", second[2])
+        traps = re.findall(r"mir4ge_trap (/[a-z-]+-[a-z0-9]{6}/) score=1000;",
+                           second[2])
         self.assertEqual(len(traps), 3)
+
+        # .git/HEAD names the branch of .git/config
+        branch = re.search(r'\[branch "(\w+)"\]', second[1]).group(1)
+        self.assertEqual(slurp(os.path.join(d, "fake/git-HEAD.txt")),
+                         "ref: refs/heads/%s\n" % branch)
+
+        # every random secret of the decoy is a canary, nothing else is
+        canaries = slurp(os.path.join(d, "local/canaries.conf"))
+        pattern = re.search(r'mir4ge_sig "([^"]+)" name=canary score=1000;',
+                            canaries).group(1)
+        secrets = {t for t in re.findall(r"[A-Za-z0-9]{16,}", second[0])
+                   if re.search(r"\d", t) and re.search(r"[A-Za-z]", t)}
+        self.assertGreaterEqual(len(secrets), 4)
+        self.assertEqual(set(pattern.split("|")), secrets)
         robots = slurp(os.path.join(d, "local/robots.txt"))
         for t in traps:
             self.assertIn("Disallow: %s\n" % t, robots)
@@ -1596,6 +1629,116 @@ class Init(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+    def test_older_installation_gets_canaries_head_and_instant_bans(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        robots = os.path.join(prefix, "html/robots.txt")
+        with open(robots, "w") as f:
+            f.write("User-agent: *\nDisallow: /admin/\n")
+        self.init(d, robots=robots)
+
+        # what an older mir4ge-init left behind
+        traps_file = os.path.join(d, "local/secret-traps.conf")
+        old = slurp(traps_file).replace(" score=1000;", ";")
+        with open(traps_file, "w") as f:
+            f.write(old)
+        for f in ("local/canaries.conf", "fake/git-HEAD.txt"):
+            os.remove(os.path.join(d, f))
+        env, robots_before = slurp(os.path.join(d, "fake/env.txt")), slurp(robots)
+
+        out = self.init(d, robots=robots)
+        self.assertIn("secret traps now ban at once", out)
+        self.assertEqual(slurp(traps_file),
+                         old.replace(";\n", " score=1000;\n"))
+        self.assertTrue(os.path.exists(os.path.join(d, "fake/git-HEAD.txt")))
+        self.assertIn("name=canary", slurp(os.path.join(d, "local/canaries.conf")))
+        # same decoys, same trap paths, robots.txt untouched
+        self.assertEqual(slurp(os.path.join(d, "fake/env.txt")), env)
+        self.assertEqual(slurp(robots), robots_before)
+        self.assertIn("already initialized", self.init(d))
+
+    def test_secret_traps_and_canaries_ban_whatever_the_threshold(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+
+        # a threshold no ordinary trap reaches alone
+        http_conf = os.path.join(d, "http.conf")
+        conf = slurp(http_conf)
+        self.assertIn("threshold=10 ", conf)
+        with open(http_conf, "w") as f:
+            f.write(conf.replace("threshold=10 ", "threshold=500 "))
+
+        port = 18998
+        with open(os.path.join(prefix, "conf", "i.conf"), "w") as f:
+            f.write("load_module %s;\ndaemon off;\nworker_processes 1;\n"
+                    "error_log logs/error.log info;\npid logs/i.pid;\n"
+                    "events {}\nhttp {\ninclude mir4ge/http.conf;\n"
+                    "set_real_ip_from 127.0.0.1;\n"
+                    "real_ip_header X-Forwarded-For;\n"
+                    "server {\nlisten 127.0.0.1:%d;\nroot html;\n"
+                    "include mir4ge/server.conf;\n"
+                    "location / { mir4ge_action deny; }\n}\n}\n"
+                    % (MODULE, port))
+        with open(os.path.join(prefix, "logs", "stderr.log"), "wb") as err:
+            proc = subprocess.Popen([NGINX, "-p", prefix, "-c", "conf/i.conf"],
+                                    stdout=err, stderr=err)
+        try:
+            deadline = time.time() + 30
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    break
+                except OSError:
+                    self.assertTrue(time.time() < deadline
+                                    and proc.poll() is None)
+                    time.sleep(0.1)
+
+            env = slurp(os.path.join(d, "fake/env.txt"))
+            token = re.search(r"INTERNAL_API_(?:TOKEN|KEY)=(\w+)", env).group(1)
+            secret = re.findall(r"mir4ge_trap (/\S+/) ",
+                                slurp(os.path.join(d, "local/secret-traps.conf")))[0]
+            branch = re.search(r'\[branch "(\w+)"\]', slurp(
+                os.path.join(d, "fake/git-config.txt"))).group(1)
+
+            # the decoy HEAD; an ordinary trap does not ban at 500
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/.git/HEAD", ip)[::2],
+                             (200, ("ref: refs/heads/%s\n" % branch).encode()))
+            self.assertEqual(request(port, "/", ip)[0], 200)
+
+            # one hit on a secret trap bans
+            ip = fresh_ip()
+            request(port, secret, ip)
+            self.assertEqual(request(port, "/", ip)[0], 403)
+
+            # so does a stolen secret, in a header or in the query string
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/api/me", ip, headers={
+                "Authorization": "Bearer " + token})[0], 403)
+            self.assertEqual(request(port, "/", ip)[0], 403)
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/?api_key=" + token.lower(), ip)[0],
+                             403)
+
+            # an unknown token is nobody's business
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/", ip, headers={
+                "Authorization": "Bearer " + "a1" * 20})[0], 200)
+        finally:
+            proc.send_signal(signal.SIGQUIT)
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        logs = slurp(os.path.join(prefix, "logs/error.log"))
+        self.assertIn('rule="canary"', logs)
+        self.assertEqual(log_problems(logs), [])
+
     def test_robots_merge(self):
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
@@ -1609,7 +1752,7 @@ class Init(unittest.TestCase):
 
         def traps():
             conf = slurp(os.path.join(d, "local/secret-traps.conf"))
-            return re.findall(r"mir4ge_trap (/\S+/);", conf)
+            return re.findall(r"mir4ge_trap (/\S+/)[ ;]", conf)
 
         def expected(paths):
             lines = "".join("Disallow: %s\n" % p for p in paths)

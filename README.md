@@ -307,14 +307,14 @@ it. So nothing in it should be the same on two servers, and nothing should
 look different from a real site:
 
 - **Unique decoys.** `mir4ge-init` writes decoys with random, plausible
-  values (a Laravel, Node or Django `.env`, a matching `.git/config`) and an
-  old modification time. The Docker image runs it at the first start of each
+  values (a Laravel, Node or Django `.env`, a matching `.git/config` and
+  `.git/HEAD`) and an old modification time. The Docker image runs it at the first start of each
   container. The decoys in the repository are only a fallback.
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
   three random paths that are in no public rule list, plus `robots.txt`
   lines and hidden links that lead to them. Search engines respect
   `Disallow` and never go there; scanners and AI agents read `robots.txt`
-  precisely to go there.
+  precisely to go there. One hit bans (score 1000, the most a rule gives).
 
   Have a `robots.txt` already? `mir4ge-init --robots /var/www/robots.txt`
   puts the paths into **every** group of it (a crawler obeys only the most
@@ -324,6 +324,12 @@ look different from a real site:
   file mentions mir4ge. With Docker, set `MIR4GE_ROBOTS=/path/robots.txt`.
   If your application generates `robots.txt` (WordPress, Django...), add the
   lines of `local/robots.txt` to every group in its settings.
+- **Canaries.** `mir4ge-init` also writes `local/canaries.conf`, a
+  signature for the secrets in your `fake/env.txt`. Nobody has them but
+  whoever read the decoy, so a request that carries one (an API key as a
+  bearer token, a password in the query string) bans its client at once.
+  An AI agent tries what it finds. Run `mir4ge-init` again after editing
+  `fake/env.txt`.
 - **Decoys answer like files.** Same headers as a static file, ranges, 304,
   405 for POST, and only for their exact path.
 - **Stealth traps.** With `mir4ge_stealth on`, traps without a decoy get the
@@ -334,9 +340,10 @@ look different from a real site:
   not avoid the 404 bucket and the payload signatures: guessing paths and
   sending payloads is what scanning is.
 
-To get warned when somebody uses what they stole, put canary credentials
-(for example an AWS key from canarytokens.org) in your `fake/env.txt` after
-running `mir4ge-init`, and keep them out of public repositories.
+Canaries catch stolen secrets used against this server. To get warned when
+they are used anywhere else, put canary credentials (for example an AWS key
+from canarytokens.org) in your `fake/env.txt`, run `mir4ge-init` again, and
+keep them out of public repositories.
 
 ## Client addresses
 
@@ -393,8 +400,10 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 ## Known limitations
 
 - Requests answered by `return` or redirected by `rewrite ... redirect` never
-  reach the preaccess phase, where mir4ge works. Banned clients still get
-  those answers.
+  reach the preaccess phase, where mir4ge works. If the answer goes through
+  an `error_page`, mir4ge judges the request there: traps count, banned
+  clients are stopped, and a trap gets the site's error page like any other
+  such path. Without one, banned clients get those answers.
 - realip configured at location level runs after mir4ge: configure it at http
   or server level.
 - Signatures do not look at request bodies: a payload in a POST body is not
