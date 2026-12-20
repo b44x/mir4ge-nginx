@@ -53,6 +53,33 @@ def reference():
     return sections
 
 
+def format_log_block(match):
+    """Keep the original text for copying while allowing line breaks between fields."""
+    entries = []
+    for line in html.unescape(match[1]).splitlines():
+        # Keep quoted values (including spaces) together. Escape every token.
+        tokens = re.findall(r'mir4ge: \w+|\w+="[^"]*"|\S+|\s+', line)
+        fields = []
+        details = False
+        for token in tokens:
+            name, sep, value = token.partition("=")
+            if name == "rule" and not details:
+                fields.append('<span class="request-fields">')
+                details = True
+            if token.isspace():
+                fields.append(token)
+            elif sep:
+                fields.append(f'<span>{escape(name)}=<b>{escape(value)}</b></span>')
+            else:
+                fields.append(f'<span class="event">{escape(token)}</span>')
+        if details:
+            fields.append('</span>')
+        entries.append('<span class="entry">' + "".join(fields) + '</span>')
+    return ('<div class="cmd error-log"><span>NGINX error log</span>'
+            '<button type="button" aria-label="Copy log examples">Copy</button>'
+            '<pre><code>' + "\n".join(entries) + '</code></pre></div>')
+
+
 def build():
     index = read("docs/index.html")
     header = index[index.index('  <header'):index.index('  <main>')]
@@ -80,6 +107,8 @@ def build():
             body = body.replace("\ncontext: ", "\nContext: ", 1)
             add("Directives", key, label, body)
         else:
+            if key == "logs":
+                body = re.sub(r"<pre><code>(mir4ge: [^<]+)</code></pre>", format_log_block, body)
             add("Reference", key, label, body)
     for path in files:
         key = path.split("/")[1].split(".")[0] + "-conf"

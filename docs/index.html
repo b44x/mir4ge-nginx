@@ -33,7 +33,7 @@
       <div class="wrap">
         <div class="label"><i></i> Open-source NGINX module</div>
         <h1>Make scanners<br>chase a <em>mirage.</em></h1>
-        <p>Serve a fake <code>.env</code> file, flag the scanner, and slow down its next request before it reaches your app.</p>
+        <p>Set a trap at <code>/.env</code>. A single request can trigger a ban, even when NGINX returns a 404.</p>
         <div class="actions">
           <a class="primary" id="watch" href="#demo"><span aria-hidden="true">▶</span> Play demo</a>
           <a class="secondary" href="#start"><b aria-hidden="true">&gt;_</b> Try with Docker</a>
@@ -87,7 +87,7 @@
       <div class="label"><i></i> How it works</div>
       <h2>One trap. Two different outcomes.</h2>
       <div class="steps">
-        <article><span>01</span><h3>Serve a decoy</h3><p>Choose a path your app never uses. In this example, NGINX returns a generated <code>.env</code> file with fake credentials.</p></article>
+        <article><span>01</span><h3>Set a trap</h3><p>Choose a path your app never uses. Return a 404 or serve a decoy, like the fake <code>.env</code> file in the demo.</p></article>
         <article><span>02</span><h3>Score the hit</h3><p>The trap adds 10 points, enough to reach the ban threshold in this configuration. NGINX workers share the score and ban.</p></article>
         <article><span>03</span><h3>Delay the next request</h3><p>The tarpit holds the scanner’s next request, then closes the connection. A visitor from a different IP gets the page as usual.</p></article>
       </div>

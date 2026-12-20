@@ -46,7 +46,7 @@ em{color:var(--accent);font-style:normal}
 .switch{display:flex;gap:3px;padding:3px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
 .switch button{font-weight:500;color:var(--dim);font-size:14px;border-radius:6px;padding:4px 15px}
 .switch [aria-pressed=true]{color:white;background:#2c2d36}
-.row,#logs code{height:72px;display:grid;align-items:center;margin:0 29px;border-bottom:1px solid var(--line);gap:15px;transition:opacity .15s}
+.row,.console #logs > code{height:72px;display:grid;align-items:center;margin:0 29px;border-bottom:1px solid var(--line);gap:15px;transition:opacity .15s}
 .row{grid-template-columns:26% 25% 1fr auto;font:500 16px var(--mono)}
 .client{gap:13px;font:550 17px "Helvetica Neue",Arial,sans-serif}
 .client svg,#voice svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
@@ -55,10 +55,10 @@ em{color:var(--accent);font-style:normal}
 .client svg,.row strong{color:var(--tone)}
 .row strong{font-size:18px;font-weight:550}
 .result{font-size:15px;color:#cacbd3}
-#logs code{font-size:clamp(12px,1.2vw,16px);color:var(--accent);white-space:pre;display:flex;overflow-x:auto}
-#logs code:nth-child(2){color:var(--green)}
+.console #logs > code{font-size:clamp(12px,1.2vw,16px);color:var(--accent);white-space:pre;display:flex;overflow-x:auto}
+.console #logs > code:nth-child(2){color:var(--green)}
 .pending{opacity:.42}
-#logs .pending{visibility:hidden}
+.console #logs > .pending{visibility:hidden}
 .controls{gap:20px;min-height:80px;padding:18px 29px}
 #toggle{font:24px/1 system-ui;width:30px;color:var(--accent)}
 #seek{flex:1;min-width:40px;height:5px;margin:0;accent-color:var(--accent)}
@@ -108,13 +108,13 @@ footer span{margin-right:auto}
   .bar{padding:14px 15px}
   .bar h2{font-size:16px;gap:9px}
   .switch button{padding:4px 8px;font-size:12px}
-  .row,#logs code{height:84px;margin:0 16px;font-size:14px}
+  .row,.console #logs > code{height:84px;margin:0 16px;font-size:14px}
   .row{grid-template-columns:1fr 1fr;gap:6px;align-content:center}
   .client{gap:8px;font-size:15px}
   .client svg{height:17px;width:17px}
   .row strong,.row code{text-align:right;font-size:14px}
   .result{font-size:13px}
-  #logs code{white-space:normal;font-size:13px;overflow-wrap:anywhere}
+  .console #logs > code{white-space:normal;font-size:13px;overflow-wrap:anywhere}
   .controls{flex-wrap:wrap;gap:15px 11px;padding:17px 15px}
   output{font-size:12px}
   #seek{min-width:calc(100% - 150px)}
