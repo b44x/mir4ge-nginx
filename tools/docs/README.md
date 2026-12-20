@@ -1,8 +1,9 @@
 # Maintaining the mir4ge site
 
 Run `make docs` and `make docs-check` from the repository root with Python 3
-and Pandoc 3.8.2.1 installed. Both commands work offline. The generated
-`docs/configuration.html` stays out of Git.
+and Pandoc 3.8.2.1 installed. Both commands work offline. Generated HTML, CSV and ZIP
+files stay out of Git. Only the hand-written index is tracked as HTML in
+`docs/`.
 
 ## Editing the site
 
@@ -23,6 +24,23 @@ verify how directives behave. If their registration format changes, update
 the parser. The site check verifies the public file list and local links.
 When adding an asset, also review the list in `tools/docs/check-site.py`.
 Never put credentials, raw production logs or site-specific decoys in `docs/`.
+
+## Benchmarks
+
+The page template is `tools/docs/benchmarks.html`. Edit the styles and
+controls in `docs/benchmarks.css` and `docs/benchmarks.js`. The generator
+in `tools/docs/benchmarks.py` checks the two recorded datasets, calculates
+the tables and charts, exports the CSV and builds a ZIP from a fixed file
+list. Neither the site nor the Pages workflow runs the workload.
+
+Keep each release's harness, image digest and raw results together in
+`tools/docs/bench/<tag>/`. Follow its README to repeat the measurements.
+Keep the original results intact. Review a new dataset before publishing
+it, including the host details, workload, response counts, timing checks
+and test limitations. Update the versioned download paths in the generator,
+template, public file list and ignore rules together. Check the README and
+home page against the new results. Preview all four comparisons and print
+the page to check the full report.
 
 ## GitHub Pages
 
