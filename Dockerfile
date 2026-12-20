@@ -57,6 +57,7 @@ COPY conf /build/conf
 COPY rules /build/rules
 COPY fake /build/fake
 COPY tools /build/tools
+COPY examples/static-site.conf /build/examples/static-site.conf
 COPY tests /build/tests
 
 # detect_odr_violation=0: nginx itself defines ngx_module_names both in the
@@ -168,6 +169,7 @@ COPY --from=module /build/nginx/objs/ngx_http_mir4ge_module.so \
 COPY conf /etc/nginx/mir4ge
 COPY rules /etc/nginx/mir4ge/rules
 COPY fake /etc/nginx/mir4ge/fake
+COPY examples/static-site.conf /etc/nginx/mir4ge/static-site.conf
 # works out of the box; mount your own nginx.conf over it
 COPY examples/nginx.conf /etc/nginx/nginx.conf
 COPY tools/mir4ge-init /usr/local/bin/mir4ge-init

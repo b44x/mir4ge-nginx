@@ -263,12 +263,22 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 0:     /* a request is judged, with this score */
         case 1:
             fz_client(&ctx, a, b & 0x80, &zone);
+
+            /* sometimes the zone has no memory left at all */
+            fz_alloc_fail = (op % 6 == 1 && (b & 0x40));
             rc = ngx_http_mir4ge_lookup(&zone, &ctx, b % 40, now, &score);
+            fz_alloc_fail = 0;
+
             FZ_CHECK(rc == NGX_ERROR || rc == NGX_HTTP_MIR4GE_CLEAN
                      || rc == NGX_HTTP_MIR4GE_SCORED
                      || rc == NGX_HTTP_MIR4GE_BANNED_NOW
                      || rc == NGX_HTTP_MIR4GE_BANNED);
-            FZ_CHECK(score <= NGX_HTTP_MIR4GE_THRESHOLD_MAX);
+            FZ_CHECK(rc == NGX_ERROR || score <= NGX_HTTP_MIR4GE_THRESHOLD_MAX);
+
+            /* nothing recorded: unknown, never "none" */
+            FZ_CHECK((ngx_http_mir4ge_ban_state(rc)
+                      == NGX_HTTP_MIR4GE_BAN_UNKNOWN) == (rc == NGX_ERROR));
+            FZ_CHECK(ngx_http_mir4ge_ban_state(rc) != NGX_HTTP_MIR4GE_BAN_UNSET);
 
             if (rc == NGX_HTTP_MIR4GE_BANNED_NOW) {
                 FZ_CHECK(score >= zone.threshold);

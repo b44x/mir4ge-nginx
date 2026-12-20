@@ -5,7 +5,8 @@
 #   mir4ge-init [--robots FILE] [DIR]
 #       DIR defaults to /etc/nginx/mir4ge.  --robots puts the secret trap
 #       paths into your existing robots.txt (again and again, if you like:
-#       old trap lines are replaced, nothing else changes)
+#       old trap lines are replaced, nothing else changes); it refuses a
+#       file that is a link or has another name
 #   MIR4GE_FORCE=1 mir4ge-init     generate everything again
 #
 # mir4ge's code and rules are public, so scanners can learn them.  This
@@ -13,20 +14,29 @@
 #
 #   fake/env.txt, fake/git-config.txt, fake/git-HEAD.txt
 #       decoys with random, plausible values (Laravel, Node or Django
-#       flavour) and an old modification time, so no two servers serve the
-#       same decoy
+#       flavour), keys in random order and an old modification time, so no
+#       two servers serve the same decoy
 #   local/canaries.conf
 #       a signature for the secrets in fake/env.txt: nobody has them but
-#       whoever read the decoy, so a request carrying one bans at once.
+#       whoever read the decoy, so a request carrying one bans at once
+#       (score 1000, with any threshold up to 1000).
 #       Rewritten on every run: run again after editing fake/env.txt
 #   local/secret-traps.conf
-#       traps on random paths that exist in no public rule list; one hit
-#       bans (score 1000, the most a rule can give)
+#       traps on 2 to 5 random paths that exist in no public rule list; one
+#       hit bans (score 1000, the most a rule can give, so with any
+#       threshold up to 1000).  $mir4ge_rule says "trap:secret": one
+#       name to alert on, whatever the paths
+#   local/breadcrumbs.conf
+#       a trap on the admin path that fake/env.txt names, and nothing else
+#       does: whoever asks for it read the decoy and acted on it, maybe
+#       from another address ("trap:breadcrumb", score 1000).
+#       Rewritten on every run, like canaries.conf
 #   local/robots.txt
 #       those paths as "Disallow": polite crawlers stay away, while scanners
 #       and AI agents read robots.txt and go exactly there
 #   local/hidden-links.html
-#       invisible links to the same paths, for crawlers that follow links
+#       invisible links to the same paths, for crawlers that follow links:
+#       paste them into your pages, before </body>
 #
 # Afterwards: nginx -t && nginx -s reload
 #
@@ -54,9 +64,57 @@ if [ ! -d "$DIR/fake" ]; then
     exit 1
 fi
 
-if [ -n "$ROBOTS" ] && [ ! -f "$ROBOTS" ]; then
-    echo "mir4ge-init: $ROBOTS not found" >&2
+# Run as root on a robots.txt in a directory the application may write to,
+# a link or another file put in its place at the right moment would make
+# this read and write, as root, wherever it points.  Checking the file
+# first does not help: it can be swapped after the check.  So it is touched
+# only where nobody but root (or whoever runs this) can swap it: every
+# directory on its way is theirs and nobody else may write to it, unless it
+# is sticky (like /tmp) and what is in it is theirs.  Prints the path to use.
+safe_path() {
+    _d=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+    _p=${_d%/}/$(basename -- "$1")
+    _me=$(id -u)
+    _c=$_p
+    while [ "$_c" != / ]; do
+        _up=$(dirname -- "$_c")
+        case $(ls -ldn -- "$_up" | awk '{print $3}') in
+        0|"$_me") ;;
+        *) return 1 ;;
+        esac
+        case $(ls -ldn -- "$_up" | awk '{print $1}') in
+        ?????w*|????????w*|??????????+*)          # group, others, an ACL
+            case $(ls -ldn -- "$_up" | awk '{print $1}') in
+            ?????????[tT]*) ;;
+            *) return 1 ;;
+            esac
+            case $(ls -ldn -- "$_c" | awk '{print $3}') in
+            0|"$_me") ;;
+            *) return 1 ;;
+            esac ;;
+        esac
+        _c=$_up
+    done
+    printf '%s\n' "$_p"
+}
+
+plain_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] \
+        && [ "$(ls -ld "$1" | awk '{print $2}')" = 1 ] && return 0
+    echo "mir4ge-init: $1 is not a plain file (link?), not touching it" >&2
     exit 1
+}
+
+if [ -n "$ROBOTS" ]; then
+    [ -e "$ROBOTS" ] || { echo "mir4ge-init: $ROBOTS not found" >&2; exit 1; }
+    _safe=$(safe_path "$ROBOTS") || {
+        echo "mir4ge-init: others than root can change $ROBOTS or a" \
+             "directory on its way, not touching it: add the lines of" \
+             "local/robots.txt yourself" >&2
+        exit 1
+    }
+    ROBOTS=$_safe
+    plain_file "$ROBOTS"
 fi
 
 umask 022
@@ -73,11 +131,15 @@ rand() {    # rand LENGTH CHARSET
 }
 
 # Letters and digits, at least one of each: canaries are made only of such
-# runs, so that no word of a hand-edited decoy becomes one.
+# runs, so that no word of a hand-edited decoy becomes one.  Capitals and
+# small letters both, too: canaries tell case, and browsers write host names
+# in small letters, so no page can put one in the Referer or Origin of its
+# visitors' requests to ban them.
 secret() {  # secret LENGTH
     while :; do
         _s=$(rand "$1" 'A-Za-z0-9')
-        case $_s in *[0-9]*) case $_s in *[A-Za-z]*) echo "$_s"; return ;; esac ;; esac
+        case $_s in *[0-9]*) case $_s in *[A-Z]*) case $_s in *[a-z]*)
+            echo "$_s"; return ;; esac ;; esac ;; esac
     done
 }
 
@@ -90,6 +152,42 @@ pick() {    # pick WORD...
     shift "$(num 0 $(( $# - 1 )))"
     echo "$1"
 }
+
+# A path that looks made by hand: a word and a random tail with a digit
+# in it, no run of 16 letters and digits (that would make it a canary).
+crumb() {
+    while :; do
+        _c="$(pick $WORDS)-$(rand "$(num 5 9)" 'a-z0-9')"
+        case $_c in *[0-9]*) echo "$_c"; return ;; esac
+    done
+}
+
+# Keys in random order: blocks after the first one, or the lines after the
+# first one of a file without blocks.
+shuffle() { # shuffle FILE
+    awk -v seed="$(num 1 2147483646)" '
+        BEGIN { srand(seed); RS = "" }
+        { b[++n] = $0 }
+        END {
+            if (n == 1) {
+                m = split(b[1], l, "\n")
+                for (i = m; i > 2; i--) {
+                    j = 2 + int(rand() * (i - 1)); t = l[i]; l[i] = l[j]; l[j] = t
+                }
+                for (i = 1; i <= m; i++) print l[i]
+            } else {
+                for (i = n; i > 2; i--) {
+                    j = 2 + int(rand() * (i - 1)); t = b[i]; b[i] = b[j]; b[j] = t
+                }
+                for (i = 1; i <= n; i++) { print b[i]; if (i < n) print "" }
+            }
+        }' "$1" > "$1.new"
+    mv "$1.new" "$1"
+}
+
+WORDS="admin staging internal backup private panel dbadmin legacy reports
+       export archive console portal intranet preview sandbox ops debug
+       metrics manage cms uploads files billing support tools status monitor"
 
 stamp() {   # stamp FILE: modified 20 to 400 days ago
     _t=$(( $(date +%s) - $(num 20 400) * 86400 - $(num 0 86399) ))
@@ -107,10 +205,11 @@ dom=$(pick internal corp lan intra private)
 net="10.$(num 1 254).$(num 0 254)"
 db_host="$net.$(num 2 250)"
 cache_host="$net.$(num 2 250)"
-db_pass=$(secret 24)
-cache_pass=$(secret 32)
-mail_pass=$(secret 20)
-api_token=$(secret 40)
+db_pass=$(secret "$(num 18 32)")
+cache_pass=$(secret "$(num 24 48)")
+mail_pass=$(secret "$(num 16 28)")
+api_token=$(secret "$(num 32 64)")
+crumb=$(crumb)
 
 case $(pick laravel node django) in
 
@@ -146,6 +245,7 @@ SESSION_DRIVER=redis
 QUEUE_CONNECTION=redis
 
 INTERNAL_API_TOKEN=$api_token
+TELESCOPE_PATH=$crumb
 EOF
     ;;
 
@@ -155,14 +255,15 @@ NODE_ENV=production
 PORT=$(pick 3000 4000 5000 8080)
 DATABASE_URL=postgres://${app}:$db_pass@$db_host:5432/${app}_prod
 REDIS_URL=redis://:$cache_pass@$cache_host:6379/0
-JWT_SECRET=$(secret 48)
-SESSION_SECRET=$(secret 40)
+JWT_SECRET=$(secret "$(num 40 64)")
+SESSION_SECRET=$(secret "$(num 32 48)")
 SMTP_HOST=smtp.$dom
 SMTP_PORT=587
 SMTP_USER=noreply@$app.$dom
 SMTP_PASS=$mail_pass
 CORS_ORIGIN=https://$app.$dom
 INTERNAL_API_KEY=$api_token
+ADMIN_PATH=/$crumb
 EOF
     ;;
 
@@ -179,9 +280,11 @@ EMAIL_PORT=587
 EMAIL_HOST_USER=noreply@$app.$dom
 EMAIL_HOST_PASSWORD=$mail_pass
 INTERNAL_API_TOKEN=$api_token
+DJANGO_ADMIN_URL=$crumb/
 EOF
     ;;
 esac
+shuffle "$DIR/fake/env.txt"
 
 branch=$(pick main master)
 
@@ -205,18 +308,27 @@ stamp "$DIR/fake/git-config.txt"
 
 # --- secret traps -------------------------------------------------------------
 
+# Paths of several shapes, as robots.txt shows them; the traps leave out
+# the final "/", so they catch the path with or without it.
 paths=""
-for _i in 1 2 3; do
-    word=$(pick old-admin staging internal backup private dev-panel db-admin \
-                legacy admin-old test-api beta reports)
-    paths="$paths /$word-$(rand 6 'a-z0-9')/"
+_i=$(num 2 5)
+while [ "$_i" -gt 0 ]; do
+    w=$(pick $WORDS)
+    r=$(rand "$(num 5 8)" 'a-z0-9')
+    case $(num 1 4) in
+    1) paths="$paths /$w-$r/" ;;
+    2) paths="$paths /${w}_$r/" ;;
+    3) paths="$paths /$w/$r/" ;;
+    4) paths="$paths /$(pick old new dev test tmp v2)-$w-$r/" ;;
+    esac
+    _i=$(( _i - 1 ))
 done
 
 {
     echo "# Written by mir4ge-init on $(date -u +%Y-%m-%d)."
     echo "# Traps on paths only this server knows: keep this file private."
     for p in $paths; do
-        echo "mir4ge_trap $p score=1000;"
+        echo "mir4ge_trap ${p%/} score=1000 name=secret;"
     done
 } > "$LOCAL/secret-traps.conf"
 
@@ -228,8 +340,6 @@ done
 } > "$LOCAL/robots.txt"
 
 {
-    echo "<!-- mir4ge: paste before </body>; humans and search engines never see"
-    echo "     these links, crawlers that ignore the rules follow them -->"
     for p in $paths; do
         echo "<a href=\"$p\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"display:none\">admin</a>"
     done
@@ -254,6 +364,7 @@ done >> "$LOCAL/robots-paths"
 # paths, listed in local/robots-paths.
 
 merge_robots() {
+    plain_file "$ROBOTS"
     [ -f "$LOCAL/robots.txt.orig" ] || cp "$ROBOTS" "$LOCAL/robots.txt.orig"
 
     awk -v cur="$paths" -v old="$(tr '\n' ' ' < "$LOCAL/robots-paths")" '
@@ -263,7 +374,13 @@ merge_robots() {
         BEGIN {
             n = split(cur, C, " ")
             m = split(old, O, " ")
-            for (i = 1; i <= m; i++) H[O[i]] = 1
+            # with or without the final "/", as 0.1.3 wrote them too
+            for (i = 1; i <= m; i++) {
+                H[O[i]] = 1
+                q = O[i]
+                sub(/\/$/, "", q)
+                if (q != "") H[q] = 1
+            }
             eol = ""
         }
         {
@@ -307,6 +424,7 @@ merge_robots() {
     ' "$ROBOTS" > "$LOCAL/robots.merged"
 
     # rewrite in place: owner and mode of the file stay as they are
+    plain_file "$ROBOTS"
     cat "$LOCAL/robots.merged" > "$ROBOTS"
     rm -f "$LOCAL/robots.merged"
 }
@@ -317,14 +435,16 @@ merge_robots() {
 # Installations made by an older mir4ge-init get these without new decoys
 # or new trap paths.
 
-# a hit on a secret trap bans at once
+# A hit on a secret trap bans at once, with or without the final "/", and
+# is named "trap:secret": also traps a way back to 0.1.3 took the name off.
 upgrade_secret_traps() {
-    grep -q '^mir4ge_trap /[^ ;]*;$' "$LOCAL/secret-traps.conf" || return 0
-    sed 's/^\(mir4ge_trap \/[^ ;]*\);$/\1 score=1000;/' \
+    _old='^mir4ge_trap \(/[^ ;]*[^/ ;]\)/\{0,1\}\( score=1000\)\{0,1\};$'
+    grep -q "$_old" "$LOCAL/secret-traps.conf" || return 0
+    sed "s|$_old|mir4ge_trap \\1 score=1000 name=secret;|" \
         "$LOCAL/secret-traps.conf" > "$LOCAL/secret-traps.new"
     cat "$LOCAL/secret-traps.new" > "$LOCAL/secret-traps.conf"
     rm -f "$LOCAL/secret-traps.new"
-    echo "mir4ge-init: secret traps now ban at once"
+    echo "mir4ge-init: secret traps now ban at once, named trap:secret"
 }
 
 # .git/HEAD names the branch .git/config does
@@ -340,7 +460,8 @@ git_head() {
 # The random secrets of the decoy: runs of 16 or more letters and digits,
 # with both in them.  They are matched in the URI, the query string and
 # every header, so an API key sent as a bearer token or a password in a
-# query string gives the thief away.
+# query string gives the thief away; as they are written, since whoever
+# uses a key copies it exactly ("(?-i)": see secret()).
 canaries() {
     _t=$(grep -oE '[A-Za-z0-9]{16,}' "$DIR/fake/env.txt" \
              | grep '[0-9]' | grep '[A-Za-z]' | sort -u | tr '\n' '|')
@@ -348,9 +469,10 @@ canaries() {
     [ -e "$LOCAL/canaries.conf" ] || _new=1
     {
         echo "# Written by mir4ge-init from fake/env.txt: keep this file private."
-        echo "# A request carrying a secret from the decoy bans at once."
+        echo "# A request carrying a secret from the decoy scores 1000, on top"
+        echo "# of whatever else it matched: with any threshold up to 1000 it bans."
         if [ -n "$_t" ]; then
-            echo "mir4ge_sig \"$_t\" name=canary score=1000;"
+            echo "mir4ge_sig \"(?-i)$_t\" name=canary score=1000;"
         fi
     } > "$LOCAL/canaries.conf"
     if [ -n "${_new:-}" ] && [ "$GENERATE" = 0 ]; then
@@ -358,11 +480,33 @@ canaries() {
     fi
 }
 
+# The admin path the decoy names: that path and what is under it, not
+# every path it begins.  Only a value of 8 to 64 characters with a letter
+# and a digit that nginx can take as it is, as mir4ge-init writes them:
+# a short hand-edited value (/v2, /admin) gets no trap.
+breadcrumbs() {
+    _c=$(awk -F= '
+        $1 ~ /^(TELESCOPE_PATH|ADMIN_PATH|DJANGO_ADMIN_URL)$/ && NF == 2 {
+            v = $2; sub(/^\/+/, "", v); sub(/\/+$/, "", v)
+            if (v ~ /^[A-Za-z0-9][A-Za-z0-9_-]+$/ && length(v) >= 8 \
+                && length(v) <= 64 && v ~ /[0-9]/ && v ~ /[A-Za-z]/) print v
+        }' "$DIR/fake/env.txt" | head -1)
+    {
+        echo "# Written by mir4ge-init from fake/env.txt: keep this file private."
+        echo "# A path only the decoy names: asking for it bans at once."
+        if [ -n "$_c" ]; then
+            echo "mir4ge_trap = /$_c score=1000 name=breadcrumb;"
+            echo "mir4ge_trap /$_c/ score=1000 name=breadcrumb;"
+        fi
+    } > "$LOCAL/breadcrumbs.conf"
+}
+
 
 if [ "$GENERATE" = 1 ]; then
     generate
 else
-    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*\)[ ;].*$/\1/p' \
+    # as robots.txt shows them: with the final "/"
+    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*[^/ ;]\)\/\{0,1\}[ ;].*$/\1\//p' \
                 "$LOCAL/secret-traps.conf" | tr '\n' ' ')
     [ -e "$LOCAL/robots-paths" ] || for p in $paths; do echo "$p"; done \
         > "$LOCAL/robots-paths"
@@ -371,6 +515,7 @@ fi
 
 git_head
 canaries
+breadcrumbs
 
 if [ -n "$ROBOTS" ]; then
     merge_robots
@@ -393,10 +538,12 @@ cat <<EOF
 mir4ge-init: done.
   decoys:       $DIR/fake/env.txt, $DIR/fake/git-config.txt,
                 $DIR/fake/git-HEAD.txt
-  canaries:     $LOCAL/canaries.conf
+  canaries:     $LOCAL/canaries.conf, $LOCAL/breadcrumbs.conf
   secret traps:$(for p in $paths; do printf ' %s' "$p"; done)
 Next:
   $step1
-  2. optional: paste $LOCAL/hidden-links.html into your pages
+  2. optional: paste the links of $LOCAL/hidden-links.html into your
+     pages, before </body>: people never see them, crawlers that ignore
+     robots.txt follow them
   3. nginx -t && nginx -s reload
 EOF

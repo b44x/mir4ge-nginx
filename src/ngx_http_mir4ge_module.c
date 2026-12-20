@@ -47,6 +47,7 @@
 #define NGX_HTTP_MIR4GE_FAKE_MAX       65536
 #define NGX_HTTP_MIR4GE_TYPE_MAX       128
 #define NGX_HTTP_MIR4GE_UA_MAX         1024
+#define NGX_HTTP_MIR4GE_BASIC_MAX      4096   /* base64 of "user:password" */
 #define NGX_HTTP_MIR4GE_LOG_MAX        256
 #define NGX_HTTP_MIR4GE_VAR_MAX        0x0fffffffU  /* ngx_variable_value_t.len:28 */
 #define NGX_HTTP_MIR4GE_EVICT_SCAN     64
@@ -106,6 +107,18 @@
 #define NGX_HTTP_MIR4GE_ST_DRY_TRAP    6
 #define NGX_HTTP_MIR4GE_ST_DRY_BAN     7
 
+/* whether a signature named "canary" matched, as $mir4ge_canary_hit */
+#define NGX_HTTP_MIR4GE_CANARY_NONE    0      /* "-": none looked at */
+#define NGX_HTTP_MIR4GE_CANARY_MISS    1      /* "0" */
+#define NGX_HTTP_MIR4GE_CANARY_HIT     2      /* "1" */
+
+/* what the scoreboard said about the client, as $mir4ge_ban_state */
+#define NGX_HTTP_MIR4GE_BAN_UNSET      0      /* the zone was not asked */
+#define NGX_HTTP_MIR4GE_BAN_NONE       1
+#define NGX_HTTP_MIR4GE_BAN_NEW        2
+#define NGX_HTTP_MIR4GE_BAN_ACTIVE     3
+#define NGX_HTTP_MIR4GE_BAN_UNKNOWN    4      /* the zone was full */
+
 
 typedef struct {
     ngx_rbtree_node_t            node;        /* address hash by mode */
@@ -142,6 +155,7 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                    pattern;
+    ngx_str_t                    name;        /* empty: the pattern */
     ngx_uint_t                   type;
     ngx_uint_t                   score;
 #if (NGX_PCRE)
@@ -168,6 +182,7 @@ typedef struct {
     ngx_str_t                    name;        /* empty: the pattern */
     ngx_uint_t                   score;
     ngx_uint_t                   in;
+    ngx_uint_t                   canary;      /* named "canary" */
 #if (NGX_PCRE)
     ngx_regex_t                 *regex;
 #endif
@@ -178,6 +193,7 @@ typedef struct {
     ngx_flag_t                   enabled;
     ngx_msec_t                   tarpit_delay;
     ngx_uint_t                   tarpit_max;
+    ngx_uint_t                   tarpit_overflow;  /* CLOSE or DENY */
 } ngx_http_mir4ge_main_conf_t;
 
 
@@ -199,6 +215,7 @@ typedef struct {
 
 typedef struct {
     ngx_str_t                    uri;         /* URI before any rewrite */
+    ngx_str_t                    args;        /* and its query string */
     ngx_uint_t                   status;
     ngx_uint_t                   score;
     ngx_http_mir4ge_loc_conf_t  *lcf;         /* where it was judged */
@@ -206,6 +223,10 @@ typedef struct {
     ngx_str_t                   *rule;        /* $mir4ge_rule */
     uint32_t                     hash;
     ngx_msec_t                   tarpit_end;  /* when the tarpit lets go */
+    ngx_uint_t                   canary;      /* NGX_HTTP_MIR4GE_CANARY_* */
+    ngx_uint_t                   ban;         /* NGX_HTTP_MIR4GE_BAN_* */
+    ngx_int_t                    refuse;      /* 0, or 403/404: never let
+                                                 the application see it */
     size_t                       key_len;
     u_char                       key[NGX_HTTP_MIR4GE_KEY_LEN];
 } ngx_http_mir4ge_ctx_t;
@@ -224,13 +245,24 @@ static ngx_http_mir4ge_trap_t *ngx_http_mir4ge_match_trap(
 static ngx_http_mir4ge_ua_t *ngx_http_mir4ge_match_ua(ngx_http_request_t *r,
     ngx_array_t *uas);
 static ngx_http_mir4ge_sig_t *ngx_http_mir4ge_match_sig(
-    ngx_http_request_t *r, ngx_array_t *sigs, ngx_str_t *uri);
+    ngx_http_request_t *r, ngx_array_t *sigs, ngx_str_t *uri,
+    ngx_str_t *query, ngx_uint_t *canary, ngx_http_mir4ge_sig_t **hit);
 #if (NGX_PCRE)
+static ngx_uint_t ngx_http_mir4ge_match_one(ngx_http_request_t *r,
+    ngx_http_mir4ge_sig_t *sig, ngx_str_t *uri, ngx_str_t *query,
+    ngx_str_t *args, ngx_uint_t *decoded, ngx_str_t *basic);
+static void ngx_http_mir4ge_basic(ngx_http_request_t *r, ngx_str_t *out);
 static ngx_int_t ngx_http_mir4ge_exec(ngx_http_request_t *r, ngx_regex_t *re,
-    ngx_str_t *s, ngx_str_t *pattern);
+    ngx_str_t *s, ngx_str_t *label);
 static ngx_int_t ngx_http_mir4ge_decode_args(ngx_http_request_t *r,
-    ngx_str_t *out);
+    ngx_str_t *query, ngx_str_t *out);
 #endif
+static ngx_uint_t ngx_http_mir4ge_ban_state(ngx_int_t rc);
+static ngx_uint_t ngx_http_mir4ge_banned_here(ngx_http_request_t *r,
+    ngx_http_mir4ge_loc_conf_t *lcf, u_char *key, size_t *len,
+    ngx_uint_t *score);
+static ngx_int_t ngx_http_mir4ge_tarpit_full(ngx_http_request_t *r,
+    ngx_http_mir4ge_main_conf_t *mcf);
 static ngx_int_t ngx_http_mir4ge_block(ngx_http_request_t *r,
     ngx_http_mir4ge_loc_conf_t *lcf);
 static void ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r);
@@ -276,10 +308,12 @@ static ngx_int_t ngx_http_mir4ge_score_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
-#if (NGX_PCRE)
+static ngx_int_t ngx_http_mir4ge_canary_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_mir4ge_ban_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_mir4ge_parse_name(ngx_conf_t *cf, ngx_str_t *value,
     ngx_str_t *name);
-#endif
 
 static char *ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
@@ -366,7 +400,7 @@ static ngx_command_t  ngx_http_mir4ge_commands[] = {
       NULL },
 
     { ngx_string("mir4ge_tarpit"),
-      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE12,
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE123,
       ngx_http_mir4ge_tarpit,
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
@@ -446,12 +480,21 @@ static ngx_http_variable_t  ngx_http_mir4ge_vars[] = {
     { ngx_string("mir4ge_rule"), NULL,
       ngx_http_mir4ge_rule_variable, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
+    { ngx_string("mir4ge_canary_hit"), NULL,
+      ngx_http_mir4ge_canary_variable, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("mir4ge_ban_state"), NULL,
+      ngx_http_mir4ge_ban_variable, 0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
       ngx_http_null_variable
 };
 
 
 /* requests held in the tarpit by this worker */
 static ngx_uint_t  ngx_http_mir4ge_tarpits;
+
+/* when this worker last logged a full tarpit */
+static time_t      ngx_http_mir4ge_tarpit_logged;
 
 #if (NGX_PCRE)
 /* when this worker last logged a failed match */
@@ -469,6 +512,24 @@ static ngx_str_t  ngx_http_mir4ge_status_text[] = {
     ngx_string("ban"),
     ngx_string("dry_trap"),
     ngx_string("dry_ban")
+};
+
+
+/* indexed by NGX_HTTP_MIR4GE_CANARY_* */
+static ngx_str_t  ngx_http_mir4ge_canary_text[] = {
+    ngx_string("-"),
+    ngx_string("0"),
+    ngx_string("1")
+};
+
+
+/* indexed by NGX_HTTP_MIR4GE_BAN_* */
+static ngx_str_t  ngx_http_mir4ge_ban_text[] = {
+    ngx_null_string,
+    ngx_string("none"),
+    ngx_string("new"),
+    ngx_string("active"),
+    ngx_string("unknown")
 };
 
 
@@ -500,13 +561,15 @@ ngx_http_mir4ge_post_read_handler(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_mir4ge_handler(ngx_http_request_t *r)
 {
+    u_char                       key[NGX_HTTP_MIR4GE_KEY_LEN];
+    size_t                       key_len;
     time_t                       now;
     ngx_int_t                    rc;
     ngx_str_t                   *rule;
     ngx_uint_t                   delta, score, banned;
     const char                  *event;
     ngx_http_mir4ge_ua_t        *ua;
-    ngx_http_mir4ge_sig_t       *sig;
+    ngx_http_mir4ge_sig_t       *sig, *canary;
     ngx_http_mir4ge_ctx_t       *ctx;
     ngx_http_mir4ge_trap_t      *trap;
     ngx_http_mir4ge_zone_t      *zone;
@@ -519,10 +582,55 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
      * cleanup.  Note that r->internal cannot be used to tell them apart:
      * nginx also sets it on every "rewrite", and skipping rewritten
      * requests would let banned clients through.
+     *
+     * The 403 of a banned client goes on to the site's error page, as does
+     * the 404 of a trap.  Were that page made by the application
+     * ("error_page 403 = @app", /index.php), or a static page to pull
+     * something from it (an SSI include), the request would reach the
+     * application after all: where it would be handed to a content handler
+     * (proxy_pass, fastcgi_pass and the like, also through the "if" blocks
+     * of their location), it gets nginx's bare page instead, whether or not
+     * mir4ge is on there.  Static pages still answer.
      */
 
-    if (r != r->main) {
-        return NGX_DECLINED;
+    ctx = NULL;
+
+    if (r != r->main || r->internal) {
+        ctx = ngx_http_mir4ge_get_ctx(r->main);
+
+        if (ctx && ctx->refuse && r->content_handler) {
+            /* nor another error page, should it loop back here */
+            r->error_page = 1;
+            return ctx->refuse;
+        }
+
+        if (r != r->main) {
+
+            /*
+             * Not judged, but a subrequest (an SSI include, auth_request,
+             * mirror) of a request judged in a dry run, with another zone
+             * or not at all does not take a client a zone banned to the
+             * content handler of a location enforcing that zone.
+             */
+
+            lcf = ngx_http_get_module_loc_conf(r, ngx_http_mir4ge_module);
+
+            if (ctx && r->content_handler && lcf->shm_zone && !lcf->dry_run
+                && (ctx->lcf == NULL || ctx->lcf->dry_run
+                    || ctx->lcf->shm_zone != lcf->shm_zone)
+                && ngx_http_mir4ge_banned_here(r, lcf, key, &key_len, &score))
+            {
+                ngx_http_mir4ge_log(r,
+                                (ctx->canary == NGX_HTTP_MIR4GE_CANARY_HIT)
+                                ? NGX_LOG_WARN : NGX_LOG_INFO,
+                                "blocked", lcf->shm_zone->data, key, key_len,
+                                score, NULL, 1, 0);
+                r->error_page = 1;
+                return NGX_HTTP_FORBIDDEN;
+            }
+
+            return NGX_DECLINED;
+        }
     }
 
     lcf = ngx_http_get_module_loc_conf(r, ngx_http_mir4ge_module);
@@ -531,7 +639,9 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    ctx = ngx_http_mir4ge_get_ctx(r);
+    if (ctx == NULL) {
+        ctx = ngx_http_mir4ge_get_ctx(r);
+    }
 
     if (ctx == NULL) {
         ctx = ngx_http_mir4ge_create_ctx(r);
@@ -541,6 +651,32 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     }
 
     if (ctx->status != NGX_HTTP_MIR4GE_ST_NONE) {
+
+        /*
+         * Judged already.  If that was in a dry run or with another zone,
+         * a location that enforces this zone still stops the clients this
+         * zone has banned: a "try_files ... /index.php" from a location
+         * under observation must not take them to the application.  Once
+         * refused, the way on to the error page is not judged again.
+         */
+
+        if (ctx->lcf && !lcf->dry_run && !ctx->refuse
+            && (ctx->lcf->dry_run || ctx->lcf->shm_zone != lcf->shm_zone)
+            && ngx_http_mir4ge_banned_here(r, lcf, key, &key_len, &score))
+        {
+            ngx_http_mir4ge_log(r, (ctx->canary == NGX_HTTP_MIR4GE_CANARY_HIT)
+                                   ? NGX_LOG_WARN : NGX_LOG_INFO,
+                                "blocked", lcf->shm_zone->data, key, key_len,
+                                score, NULL, 1, 0);
+
+            ctx->status = NGX_HTTP_MIR4GE_ST_BAN;
+            ctx->score = score;
+            ctx->ban = NGX_HTTP_MIR4GE_BAN_ACTIVE;
+            ctx->refuse = NGX_HTTP_FORBIDDEN;
+
+            return ngx_http_mir4ge_block(r, lcf);
+        }
+
         return NGX_DECLINED;
     }
 
@@ -578,10 +714,24 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     trap = ngx_http_mir4ge_match_trap(r, lcf->traps, &ctx->uri);
     ua = ngx_http_mir4ge_match_ua(r, lcf->uas);
-    sig = ngx_http_mir4ge_match_sig(r, lcf->sigs, &ctx->uri);
+    sig = ngx_http_mir4ge_match_sig(r, lcf->sigs, &ctx->uri, &ctx->args,
+                                    &ctx->canary, &canary);
+
+    /*
+     * A stolen decoy secret counts whatever else matched first: its points
+     * are added once, and it names the rule unless a trap matched.
+     * Otherwise a payload that comes first in the same request (an agent
+     * fuzzing parameters with the key it found) would keep it from banning.
+     */
 
     delta = (trap ? trap->score : 0) + (ua ? ua->score : 0)
-            + (sig ? sig->score : 0);
+            + (sig ? sig->score : 0)
+            + ((canary && canary != sig) ? canary->score : 0);
+
+    if (canary) {
+        sig = canary;
+    }
+
     now = ngx_time();
 
     ngx_shmtx_lock(&zone->shpool->mutex);
@@ -589,6 +739,8 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     rc = ngx_http_mir4ge_lookup(zone, ctx, delta, now, &score);
 
     ngx_http_mir4ge_unlock(r, zone, rc, now);
+
+    ctx->ban = ngx_http_mir4ge_ban_state(rc);
 
     if (rc == NGX_ERROR) {
         /* the zone is full: fail open, but traps still answer as traps */
@@ -600,8 +752,11 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     if (rc == NGX_HTTP_MIR4GE_BANNED) {
 
-        ngx_http_mir4ge_log(r, NGX_LOG_INFO, "blocked", zone, ctx->key,
-                            ctx->key_len, score, NULL, 1, lcf->dry_run);
+        /* a banned client using a stolen secret is worth a warning */
+
+        ngx_http_mir4ge_log(r, canary ? NGX_LOG_WARN : NGX_LOG_INFO,
+                            "blocked", zone, ctx->key, ctx->key_len, score,
+                            NULL, 1, lcf->dry_run);
 
         if (lcf->dry_run) {
             ctx->status = NGX_HTTP_MIR4GE_ST_DRY_BAN;
@@ -609,13 +764,14 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
         }
 
         ctx->status = NGX_HTTP_MIR4GE_ST_BAN;
+        ctx->refuse = NGX_HTTP_FORBIDDEN;
 
         return ngx_http_mir4ge_block(r, lcf);
     }
 
     if (trap) {
         event = "trap";
-        rule = &trap->pattern;
+        rule = trap->name.len ? &trap->name : &trap->pattern;
 
     } else if (sig) {
         event = "sig";
@@ -648,14 +804,33 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
         ctx->status = NGX_HTTP_MIR4GE_ST_TRAP;
 
         /*
+         * A trap answers like a missing page, through the site's error
+         * page.  But a payload that got its sender banned never reaches
+         * the application, trap or not: neither through its error page,
+         * nor in stealth mode.
+         */
+
+        if (banned && sig) {
+            ctx->refuse = NGX_HTTP_NOT_FOUND;
+        }
+
+        /*
          * Judged on the way to an error page: the location answered the
-         * request itself ("return 404", "deny"...), so the site's error
-         * page is the answer, as for any other such path.  A decoy with
-         * the error status, or a 404 of our own (nginx's bare page, the
-         * error page being used up), would make trap paths stand out.
+         * request itself ("return 404", "try_files ... =404"...), so the
+         * site's error page is the answer, as for any other such path.  A
+         * decoy with the error status, or a 404 of our own (nginx's bare
+         * page, the error page being used up), would make trap paths stand
+         * out.  A page the application would make is not made for a client
+         * this request banned: nginx's own, with the status it was for.
          */
 
         if (r->err_status) {
+
+            if (ctx->refuse && r->content_handler) {
+                r->error_page = 1;
+                return (ngx_int_t) r->err_status;     /* 4xx or 5xx */
+            }
+
             return NGX_DECLINED;
         }
 
@@ -684,7 +859,8 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
          * from the rest.  The price: a real file at a trap path is served.
          */
 
-        return lcf->stealth ? NGX_DECLINED : NGX_HTTP_NOT_FOUND;
+        return (lcf->stealth && !ctx->refuse) ? NGX_DECLINED
+                                              : NGX_HTTP_NOT_FOUND;
     }
 
     if (!banned) {
@@ -700,6 +876,7 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     /* an attack payload that got its sender banned never reaches the site */
 
     ctx->status = NGX_HTTP_MIR4GE_ST_BAN;
+    ctx->refuse = NGX_HTTP_FORBIDDEN;
 
     return ngx_http_mir4ge_block(r, lcf);
 }
@@ -709,9 +886,12 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
  * Banned clients get 403, a closed connection, or the tarpit: the request
  * is held for a random 50% to 100% of the tarpit delay and then the
  * connection is closed without an answer, like an overloaded server would.
- * A held request costs a timer and its memory, no CPU; each worker holds at
- * most "max" of them and closes the connection at once beyond that, so the
- * tarpit can never be used to exhaust nginx.
+ * A held request costs its memory and a timer, woken once a second.  Each
+ * worker holds at most "max" of them and answers beyond that as "overflow"
+ * says, so the tarpit itself holds at most workers x "max" requests; during
+ * a reload the old workers count theirs apart.  This bounds what the
+ * tarpit costs: it does not shield nginx from connection floods, which
+ * worker_connections and the limits in front of nginx are for.
  */
 
 static ngx_int_t
@@ -749,7 +929,7 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     ctx = ngx_http_mir4ge_get_ctx(r);
 
     if (ctx == NULL || ngx_http_mir4ge_tarpits >= mcf->tarpit_max) {
-        return NGX_HTTP_CLOSE;
+        return ngx_http_mir4ge_tarpit_full(r, mcf);
     }
 
     cln = ngx_pool_cleanup_add(r->pool, 0);
@@ -780,6 +960,122 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
     ngx_add_timer(wev, ngx_min(delay, NGX_HTTP_MIR4GE_TARPIT_STEP));
 
     return NGX_AGAIN;
+}
+
+
+/*
+ * Whether the zone of LCF holds an enforcement ban for this client: only
+ * looked up, nothing is scored or created.
+ */
+
+static ngx_uint_t
+ngx_http_mir4ge_banned_here(ngx_http_request_t *r,
+    ngx_http_mir4ge_loc_conf_t *lcf, u_char *key, size_t *len,
+    ngx_uint_t *score)
+{
+    uint32_t                 hash;
+    ngx_uint_t               banned;
+    ngx_http_mir4ge_node_t  *mn;
+    ngx_http_mir4ge_zone_t  *zone;
+
+    if (lcf->allow
+        && ngx_cidr_match(r->connection->sockaddr, lcf->allow) == NGX_OK)
+    {
+        return 0;
+    }
+
+    zone = lcf->shm_zone->data;
+
+    if (ngx_http_mir4ge_key(r->connection->sockaddr, zone->ipv6_prefix, key,
+                            len)
+        != NGX_OK)
+    {
+        return 0;
+    }
+
+    hash = ngx_crc32_short(key, *len);
+
+    ngx_shmtx_lock(&zone->shpool->mutex);
+
+    mn = ngx_http_mir4ge_find(zone, key, *len, hash);
+    banned = (mn && mn->ban_until > ngx_time());
+    *score = mn ? mn->score : 0;
+
+    ngx_shmtx_unlock(&zone->shpool->mutex);
+
+    return banned;
+}
+
+
+/* $mir4ge_ban_state of a lookup result: unknown when nothing was recorded */
+
+static ngx_uint_t
+ngx_http_mir4ge_ban_state(ngx_int_t rc)
+{
+    switch (rc) {
+
+    case NGX_ERROR:
+        return NGX_HTTP_MIR4GE_BAN_UNKNOWN;
+
+    case NGX_HTTP_MIR4GE_BANNED_NOW:
+        return NGX_HTTP_MIR4GE_BAN_NEW;
+
+    case NGX_HTTP_MIR4GE_BANNED:
+        return NGX_HTTP_MIR4GE_BAN_ACTIVE;
+
+    default:
+        return NGX_HTTP_MIR4GE_BAN_NONE;
+    }
+}
+
+
+/*
+ * The tarpit is full: the connection is dropped or, with overflow=deny, the
+ * request gets nginx's bare 403, which nobody may keep and which costs no
+ * more: not the site's error page.  Logged at most once a minute.
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_tarpit_full(ngx_http_request_t *r,
+    ngx_http_mir4ge_main_conf_t *mcf)
+{
+    time_t            now;
+    ngx_table_elt_t  *h;
+
+    now = ngx_time();
+
+    if (now - ngx_http_mir4ge_tarpit_logged >= NGX_HTTP_MIR4GE_NOMEM_LOG) {
+        ngx_http_mir4ge_tarpit_logged = now;
+
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "mir4ge: tarpit full, %ui held by this worker: %s",
+                      mcf->tarpit_max,
+                      (mcf->tarpit_overflow == NGX_HTTP_MIR4GE_DENY)
+                      ? "denying" : "dropping");
+    }
+
+    if (mcf->tarpit_overflow != NGX_HTTP_MIR4GE_DENY) {
+        return NGX_HTTP_CLOSE;
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return NGX_HTTP_CLOSE;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "Cache-Control");
+    ngx_str_set(&h->value, "no-store");
+
+#if (nginx_version >= 1023000)
+    /* before 1.23 an array; the header goes out from the list either way */
+    h->next = NULL;
+    r->headers_out.cache_control = h;
+#endif
+
+    r->error_page = 1;
+
+    return NGX_HTTP_FORBIDDEN;
 }
 
 
@@ -937,6 +1233,8 @@ ngx_http_mir4ge_get_ctx(ngx_http_request_t *r)
 static ngx_http_mir4ge_ctx_t *
 ngx_http_mir4ge_create_ctx(ngx_http_request_t *r)
 {
+    u_char                 *p, *last;
+    ngx_str_t               query;
     ngx_pool_cleanup_t     *cln;
     ngx_http_mir4ge_ctx_t  *ctx;
 
@@ -956,6 +1254,37 @@ ngx_http_mir4ge_create_ctx(ngx_http_request_t *r)
 
         ngx_memcpy(ctx->uri.data, r->uri.data, r->uri.len);
         ctx->uri.len = r->uri.len;
+    }
+
+    /*
+     * The query string as the client sent it: an error page given as a URI
+     * takes the place of r->args.  Whatever follows a raw "#" too: nginx
+     * stops the path and r->args there, a backend handed the request line
+     * as it came (proxy_pass without a URI, $request_uri) may not.
+     */
+
+    query = r->args;
+
+    if (r->unparsed_uri.len) {
+        last = r->unparsed_uri.data + r->unparsed_uri.len;
+
+        for (p = r->unparsed_uri.data; p < last; p++) {
+            if (*p == '?' || *p == '#') {
+                query.data = p + 1;
+                query.len = (size_t) (last - query.data);
+                break;
+            }
+        }
+    }
+
+    if (query.len) {
+        ctx->args.data = ngx_pnalloc(r->pool, query.len);
+        if (ctx->args.data == NULL) {
+            return NULL;
+        }
+
+        ngx_memcpy(ctx->args.data, query.data, query.len);
+        ctx->args.len = query.len;
     }
 
     cln->handler = ngx_http_mir4ge_cleanup;
@@ -1117,7 +1446,10 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
     ua = uas->elts;
 
     for (i = 0; i < uas->nelts; i++) {
-        if (ngx_http_mir4ge_exec(r, ua[i].regex, &s, &ua[i].pattern) > 0) {
+        if (ngx_http_mir4ge_exec(r, ua[i].regex, &s,
+                                 ua[i].name.len ? &ua[i].name : &ua[i].pattern)
+            > 0)
+        {
             return &ua[i];
         }
     }
@@ -1128,107 +1460,215 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
 
 
 /*
- * Signatures look at the decoded URI, the query string (decoded twice, with
- * "+" as a space) and the request headers, all of them: a payload must not
- * get through by coming after enough padding or enough headers.  nginx
+ * Signatures look at the decoded URI and the query string the client sent
+ * (decoded twice, with "+" as a space), and the request headers, all of
+ * them: a payload must not get through by coming after enough padding or
+ * enough headers.  nginx
  * bounds how large these can be (large_client_header_buffers), so the work
  * grows with the request.  A pattern that hits its match limits is not run
  * again on the same request, which bounds a costly pattern to one failed
  * match per request.
+ *
+ * Returns the first signature, in configuration order, that matches.
+ * Signatures named "canary" are still looked at after that first match
+ * (the others are not): *hit is the first canary that matched, if any,
+ * and *canary says whether one matched or was looked for.  Each signature
+ * runs at most once per input.
  */
 
 static ngx_http_mir4ge_sig_t *
 ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
-    ngx_str_t *uri)
+    ngx_str_t *uri, ngx_str_t *query, ngx_uint_t *canary,
+    ngx_http_mir4ge_sig_t **hit)
 {
 #if (NGX_PCRE)
-    ngx_int_t               rc;
-    ngx_str_t               args;
-    ngx_uint_t              i, j, decoded;
-    ngx_list_part_t        *part;
-    ngx_table_elt_t        *h;
-    ngx_http_mir4ge_sig_t  *sig;
+    ngx_str_t               args, basic;
+    ngx_uint_t              i, decoded;
+    ngx_http_mir4ge_sig_t  *sig, *first;
+#endif
+
+    *hit = NULL;
+
+#if (NGX_PCRE)
 
     if (sigs == NULL) {
         return NULL;
     }
 
     sig = sigs->elts;
+    first = NULL;
     decoded = 0;
     ngx_str_null(&args);
+    ngx_http_mir4ge_basic(r, &basic);
 
     for (i = 0; i < sigs->nelts; i++) {
 
-        if (sig[i].in & NGX_HTTP_MIR4GE_IN_URI) {
-            rc = ngx_http_mir4ge_exec(r, sig[i].regex, uri, &sig[i].pattern);
-
-            if (rc > 0) {
-                return &sig[i];
+        if (sig[i].canary) {
+            if (*canary == NGX_HTTP_MIR4GE_CANARY_NONE) {
+                *canary = NGX_HTTP_MIR4GE_CANARY_MISS;
             }
 
-            if (rc < 0) {
-                continue;
+        } else if (first) {
+            continue;
+        }
+
+        if (!ngx_http_mir4ge_match_one(r, &sig[i], uri, query, &args,
+                                       &decoded, &basic))
+        {
+            continue;
+        }
+
+        if (first == NULL) {
+            first = &sig[i];
+        }
+
+        if (sig[i].canary) {
+            *canary = NGX_HTTP_MIR4GE_CANARY_HIT;
+            *hit = &sig[i];
+            break;
+        }
+    }
+
+    return first;
+
+#else
+
+    return NULL;
+
+#endif
+}
+
+
+#if (NGX_PCRE)
+
+/*
+ * 1 if the signature matches the URI, the decoded query string (decoded
+ * once per request, on first need) or a header.  A failed match (the
+ * pattern at its limits) counts as none and ends the search for this
+ * signature.
+ */
+
+static ngx_uint_t
+ngx_http_mir4ge_match_one(ngx_http_request_t *r, ngx_http_mir4ge_sig_t *sig,
+    ngx_str_t *uri, ngx_str_t *query, ngx_str_t *args, ngx_uint_t *decoded,
+    ngx_str_t *basic)
+{
+    ngx_int_t         rc;
+    ngx_str_t        *label;
+    ngx_uint_t        j;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    /* a named rule is logged by its name: a canary pattern is secrets */
+    label = sig->name.len ? &sig->name : &sig->pattern;
+
+    if (sig->in & NGX_HTTP_MIR4GE_IN_URI) {
+        rc = ngx_http_mir4ge_exec(r, sig->regex, uri, label);
+
+        if (rc != 0) {
+            return (rc > 0) ? 1 : 0;
+        }
+    }
+
+    if ((sig->in & NGX_HTTP_MIR4GE_IN_ARGS) && query->len) {
+
+        if (!*decoded) {
+            *decoded = 1;
+
+            if (ngx_http_mir4ge_decode_args(r, query, args) != NGX_OK) {
+                ngx_str_null(args);
             }
         }
 
-        if ((sig[i].in & NGX_HTTP_MIR4GE_IN_ARGS) && r->args.len) {
+        if (args->len) {
+            rc = ngx_http_mir4ge_exec(r, sig->regex, args, label);
 
-            if (!decoded) {
-                decoded = 1;
-
-                if (ngx_http_mir4ge_decode_args(r, &args) != NGX_OK) {
-                    ngx_str_null(&args);
-                }
-            }
-
-            if (args.len) {
-                rc = ngx_http_mir4ge_exec(r, sig[i].regex, &args,
-                                          &sig[i].pattern);
-
-                if (rc > 0) {
-                    return &sig[i];
-                }
-
-                if (rc < 0) {
-                    continue;
-                }
-            }
-        }
-
-        if (sig[i].in & NGX_HTTP_MIR4GE_IN_HEADERS) {
-
-            part = &r->headers_in.headers.part;
-            h = part->elts;
-
-            for (j = 0; /* void */ ; j++) {
-
-                if (j >= part->nelts) {
-                    if (part->next == NULL) {
-                        break;
-                    }
-
-                    part = part->next;
-                    h = part->elts;
-                    j = 0;
-                }
-
-                rc = ngx_http_mir4ge_exec(r, sig[i].regex, &h[j].value,
-                                          &sig[i].pattern);
-
-                if (rc > 0) {
-                    return &sig[i];
-                }
-
-                if (rc < 0) {
-                    break;
-                }
+            if (rc != 0) {
+                return (rc > 0) ? 1 : 0;
             }
         }
     }
-#endif
 
-    return NULL;
+    if (sig->in & NGX_HTTP_MIR4GE_IN_HEADERS) {
+
+        part = &r->headers_in.headers.part;
+        h = part->elts;
+
+        for (j = 0; /* void */ ; j++) {
+
+            if (j >= part->nelts) {
+                if (part->next == NULL) {
+                    break;
+                }
+
+                part = part->next;
+                h = part->elts;
+                j = 0;
+            }
+
+            rc = ngx_http_mir4ge_exec(r, sig->regex, &h[j].value, label);
+
+            if (rc != 0) {
+                return (rc > 0) ? 1 : 0;
+            }
+        }
+
+        /* "curl -u user:password", the way to try a password from a decoy */
+
+        if (basic->len) {
+            rc = ngx_http_mir4ge_exec(r, sig->regex, basic, label);
+
+            if (rc != 0) {
+                return (rc > 0) ? 1 : 0;
+            }
+        }
+    }
+
+    return 0;
 }
+
+
+/* the "user:password" of an "Authorization: Basic" header, if any */
+
+static void
+ngx_http_mir4ge_basic(ngx_http_request_t *r, ngx_str_t *out)
+{
+    u_char     *p, *last;
+    ngx_str_t   enc;
+
+    ngx_str_null(out);
+
+    if (r->headers_in.authorization == NULL) {
+        return;
+    }
+
+    p = r->headers_in.authorization->value.data;
+    last = p + r->headers_in.authorization->value.len;
+
+    if (last - p < 6 || ngx_strncasecmp(p, (u_char *) "Basic ", 6) != 0) {
+        return;
+    }
+
+    for (p += 6; p < last && *p == ' '; p++) { /* void */ }
+
+    enc.data = p;
+    enc.len = (size_t) (last - p);
+
+    if (enc.len == 0 || enc.len > NGX_HTTP_MIR4GE_BASIC_MAX) {
+        return;
+    }
+
+    out->data = ngx_pnalloc(r->pool, ngx_base64_decoded_length(enc.len));
+    if (out->data == NULL) {
+        return;
+    }
+
+    if (ngx_decode_base64(out, &enc) != NGX_OK) {
+        ngx_str_null(out);
+    }
+}
+
+#endif
 
 
 #if (NGX_PCRE)
@@ -1242,7 +1682,7 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
 
 static ngx_int_t
 ngx_http_mir4ge_exec(ngx_http_request_t *r, ngx_regex_t *re, ngx_str_t *s,
-    ngx_str_t *pattern)
+    ngx_str_t *label)
 {
     time_t     now;
     ngx_int_t  rc;
@@ -1264,7 +1704,7 @@ ngx_http_mir4ge_exec(ngx_http_request_t *r, ngx_regex_t *re, ngx_str_t *s,
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "mir4ge: " ngx_regex_exec_n " failed: %i on \"%V\", "
                       "counted as no match; the pattern is probably too "
-                      "costly (logged once a minute)", rc, pattern);
+                      "costly (logged once a minute)", rc, label);
     }
 
     return NGX_ERROR;
@@ -1328,13 +1768,14 @@ ngx_http_mir4ge_unescape(u_char *dst, u_char *src, size_t len)
 
 
 static ngx_int_t
-ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
+ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *query,
+    ngx_str_t *out)
 {
     size_t       len, i;
     u_char      *buf, *src, *dst, *t;
     ngx_uint_t   pass;
 
-    len = r->args.len;
+    len = query->len;
 
     buf = ngx_pnalloc(r->pool, len * 2);
     if (buf == NULL) {
@@ -1342,7 +1783,7 @@ ngx_http_mir4ge_decode_args(ngx_http_request_t *r, ngx_str_t *out)
     }
 
     for (i = 0; i < len; i++) {
-        buf[i] = (r->args.data[i] == '+') ? ' ' : r->args.data[i];
+        buf[i] = (query->data[i] == '+') ? ' ' : query->data[i];
     }
 
     /* decoding twice defeats double encoding ("%2524" for "$") */
@@ -1827,11 +2268,15 @@ ngx_http_mir4ge_log(ngx_http_request_t *r, ngx_uint_t level,
         return;
     }
 
+    /* the canary mark before what the client wrote: no request fakes it */
+
     ngx_log_error(level, r->connection->log, 0,
-                  "mir4ge: %s key=%V score=%ui/%ui banned=%s%s rule=\"%V\" "
+                  "mir4ge: %s key=%V score=%ui/%ui banned=%s%s%s rule=\"%V\" "
                   "uri=\"%V\" ua=\"%V\"",
                   event, &text, score, zone->threshold,
                   banned ? "yes" : "no", dry_run ? " dry_run=on" : "",
+                  (ctx && ctx->canary == NGX_HTTP_MIR4GE_CANARY_HIT)
+                  ? " canary=yes" : "",
                   &erule, &euri, &eua);
 }
 
@@ -2077,6 +2522,61 @@ ngx_http_mir4ge_rule_variable(ngx_http_request_t *r,
 
 
 /*
+ * "1" when a signature named "canary" matched the request, "0" when such
+ * signatures were looked at and none matched (a pattern at its limits
+ * counts as no match), "-" when none applied: an allowed client, no canary
+ * in this location, a request mir4ge did not judge by its content.  In a
+ * dry run too: $mir4ge_status tells the modes apart.
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_canary_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_str_t              *text;
+    ngx_http_mir4ge_ctx_t  *ctx;
+
+    ctx = ngx_http_mir4ge_get_ctx(r->main);
+
+    if (ctx == NULL || ctx->status == NGX_HTTP_MIR4GE_ST_NONE) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    text = &ngx_http_mir4ge_canary_text[ctx->canary];
+    return ngx_http_mir4ge_set_variable(v, text->data, text->len);
+}
+
+
+/*
+ * What the scoreboard said about the client: "none", "new" (this request
+ * started the ban), "active" (an earlier one did), "unknown" (the zone was
+ * full, nothing was recorded).  In a dry run, what enforcement would have
+ * done.  Not found when the zone was not asked: allowed or non-IP clients.
+ * A ban started by a burst of 404s comes after the access log is written,
+ * so that line still says "none".
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_ban_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_str_t              *text;
+    ngx_http_mir4ge_ctx_t  *ctx;
+
+    ctx = ngx_http_mir4ge_get_ctx(r->main);
+
+    if (ctx == NULL || ctx->ban == NGX_HTTP_MIR4GE_BAN_UNSET) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    text = &ngx_http_mir4ge_ban_text[ctx->ban];
+    return ngx_http_mir4ge_set_variable(v, text->data, text->len);
+}
+
+
+/*
  * mir4ge_zone zone=name:size [threshold=N] [ban=time] [window=time]
  *             [ipv6_prefix=N];
  */
@@ -2216,6 +2716,13 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                            "\"%V\" must have \"zone\" parameter",
                            &cmd->name);
         return NGX_CONF_ERROR;
+    }
+
+    if (zone->threshold > NGX_HTTP_MIR4GE_SCORE_MAX) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "threshold of zone \"%V\" is above %d, the most "
+                           "one rule scores: no rule bans on its own",
+                           &name, NGX_HTTP_MIR4GE_SCORE_MAX);
     }
 
     shm_zone = ngx_shared_memory_add(cf, &name, (size_t) size,
@@ -2378,6 +2885,17 @@ ngx_http_mir4ge_trap(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
 
             trap->score = (ngx_uint_t) score;
+            continue;
+        }
+
+        if (ngx_strncmp(value[i].data, "name=", 5) == 0) {
+
+            if (ngx_http_mir4ge_parse_name(cf, &value[i], &trap->name)
+                != NGX_OK)
+            {
+                return NGX_CONF_ERROR;
+            }
+
             continue;
         }
 
@@ -2659,6 +3177,19 @@ ngx_http_mir4ge_sig(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return NGX_CONF_ERROR;
     }
 
+    /*
+     * A signature named "canary" stands for secrets that only a thief holds
+     * (mir4ge-init writes one from the decoys).  It scores like any other
+     * and is also looked for after another signature matched.  The name
+     * comes from the configuration, never from a request.
+     */
+
+    if (sig->name.len == sizeof("canary") - 1
+        && ngx_strncmp(sig->name.data, "canary", sig->name.len) == 0)
+    {
+        sig->canary = 1;
+    }
+
     /* signatures are matched case-insensitively */
 
     sig->regex = ngx_http_mir4ge_regex(cf, &sig->pattern, 1);
@@ -2771,7 +3302,7 @@ invalid:
 
 
 /*
- * mir4ge_tarpit [delay=time] [max=N];
+ * mir4ge_tarpit [delay=time] [max=N] [overflow=close|deny];
  */
 
 static char *
@@ -2784,7 +3315,8 @@ ngx_http_mir4ge_tarpit(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_uint_t   i;
 
     if (mcf->tarpit_delay != NGX_CONF_UNSET_MSEC
-        || mcf->tarpit_max != NGX_CONF_UNSET_UINT)
+        || mcf->tarpit_max != NGX_CONF_UNSET_UINT
+        || mcf->tarpit_overflow != NGX_CONF_UNSET_UINT)
     {
         return "is duplicate";
     }
@@ -2823,6 +3355,16 @@ ngx_http_mir4ge_tarpit(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
 
             mcf->tarpit_max = (ngx_uint_t) n;
+            continue;
+        }
+
+        if (ngx_strcmp(value[i].data, "overflow=close") == 0) {
+            mcf->tarpit_overflow = NGX_HTTP_MIR4GE_CLOSE;
+            continue;
+        }
+
+        if (ngx_strcmp(value[i].data, "overflow=deny") == 0) {
+            mcf->tarpit_overflow = NGX_HTTP_MIR4GE_DENY;
             continue;
         }
 
@@ -2893,8 +3435,6 @@ ngx_http_mir4ge_parse_score(ngx_str_t *value)
 }
 
 
-#if (NGX_PCRE)
-
 /* "name=" gives a rule a short name for logs: [A-Za-z0-9._-], 1 to 32 */
 
 static ngx_int_t
@@ -2930,9 +3470,6 @@ invalid:
                        "\".\", \"_\" or \"-\"", value);
     return NGX_ERROR;
 }
-
-
-#endif
 
 
 /*
@@ -3108,6 +3645,7 @@ ngx_http_mir4ge_create_main_conf(ngx_conf_t *cf)
 
     mcf->tarpit_delay = NGX_CONF_UNSET_MSEC;
     mcf->tarpit_max = NGX_CONF_UNSET_UINT;
+    mcf->tarpit_overflow = NGX_CONF_UNSET_UINT;
 
     return mcf;
 }
@@ -3120,6 +3658,7 @@ ngx_http_mir4ge_init_main_conf(ngx_conf_t *cf, void *conf)
 
     ngx_conf_init_msec_value(mcf->tarpit_delay, 30000);
     ngx_conf_init_uint_value(mcf->tarpit_max, 64);
+    ngx_conf_init_uint_value(mcf->tarpit_overflow, NGX_HTTP_MIR4GE_CLOSE);
 
     return NGX_CONF_OK;
 }
@@ -3159,11 +3698,31 @@ ngx_http_mir4ge_create_loc_conf(ngx_conf_t *cf)
  * level defines none of its own.
  */
 
+static ngx_uint_t
+ngx_http_mir4ge_has_canary(ngx_array_t *sigs)
+{
+    ngx_uint_t              i;
+    ngx_http_mir4ge_sig_t  *sig;
+
+    sig = sigs->elts;
+
+    for (i = 0; i < sigs->nelts; i++) {
+        if (sig[i].canary) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
 static char *
 ngx_http_mir4ge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
     ngx_http_mir4ge_loc_conf_t *prev = parent;
     ngx_http_mir4ge_loc_conf_t *conf = child;
+
+    ngx_http_core_loc_conf_t   *clcf;
 
     ngx_conf_merge_ptr_value(conf->shm_zone, prev->shm_zone, NULL);
 
@@ -3177,6 +3736,20 @@ ngx_http_mir4ge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     if (conf->sigs == NULL) {
         conf->sigs = prev->sigs;
+
+    } else if (prev->sigs && conf->sigs != prev->sigs
+               && ngx_http_mir4ge_has_canary(prev->sigs)
+               && !ngx_http_mir4ge_has_canary(conf->sigs))
+    {
+        /* merged at the end of "http": its line would say nothing */
+        clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                      "mir4ge_sig in %s%V%s replaces the signatures of the "
+                      "outer level, its canary among them: include the "
+                      "canary there too",
+                      clcf->name.len ? "location \"" : "a server",
+                      &clcf->name, clcf->name.len ? "\"" : "");
     }
 
     if (conf->notfound_n == NGX_CONF_UNSET_UINT) {

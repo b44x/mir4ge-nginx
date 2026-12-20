@@ -104,11 +104,15 @@ context: http
 ```
 
 Declares a shared memory zone for scores and bans. Defaults: `threshold=10`,
-`ban=1h`, `window=10m`, `ipv6_prefix=64`. A 10 MB zone holds about 80 000
+`ban=1h`, `window=10m`, `ipv6_prefix=64`. A rule scores at most 1000: with a
+`threshold` above that, no rule bans on its own, secret traps and canaries
+included, and nginx warns about it. One request still adds up the points
+of its trap, User-Agent rule and signatures. A 10 MB zone holds about 80 000
 entries on a typical 64-bit build. Each client can have one score entry
 and one entry per active 404 counter in each mode. When the zone fills up,
-nginx evicts older entries, preferring those without an active ban.
-Scores and bans survive `nginx -s reload`.
+nginx evicts older entries, preferring those without an active ban: many
+addresses getting 404s push out the partial scores of others sooner, so
+size the zone for your traffic. Scores and bans survive `nginx -s reload`.
 
 ### mir4ge
 
@@ -122,7 +126,7 @@ Turns the module on for this level, with the given zone.
 ### mir4ge_trap
 
 ```
-mir4ge_trap [= | ~ | ~*] pattern [score=N] [fake=file [type=mime]];
+mir4ge_trap [= | ~ | ~*] pattern [score=N] [name=name] [fake=file [type=mime]];
 context: http, server, location
 ```
 
@@ -130,6 +134,8 @@ context: http, server, location
   A trap on `/` alone is refused.
 - `~` and `~*` are regular expressions (case-sensitive and case-insensitive).
 - `score` is 1 to 1000, 10 by default (one hit bans with the default zone).
+- `name` is what `$mir4ge_rule` (`trap:name`) and the error log show
+  instead of the pattern: one name to alert on for many paths.
 - `fake` answers with this file instead of 404, exactly as nginx answers for
   a real static file: Content-Type from `types`/`default_type`,
   Last-Modified from the file, ETag, byte ranges, 304, and 405 for methods
@@ -159,14 +165,17 @@ mir4ge_sig regex [in=uri,args,headers] [score=N] [name=name];
 context: http, server, location
 ```
 
-A case-insensitive regular expression for attack payloads. `in` says where
+A case-insensitive regular expression for attack payloads (start it with
+`(?-i)` to tell case). `in` says where
 to look, everywhere by default:
 
 - `uri`: the decoded, normalized path;
-- `args`: the query string, decoded twice (double encoding does not hide
-  anything) with `+` as a space; an invalid escape stays as it is, the way
-  most applications read it;
-- `headers`: every request header.
+- `args`: the query string as the client sent it, and whatever follows a
+  raw `#` (nginx stops the path there, a backend may not), decoded twice (double encoding does not
+  hide anything) with `+` as a space; an invalid escape stays as it is, the
+  way most applications read it;
+- `headers`: every request header, and the user name and password of
+  `Authorization: Basic`, decoded.
 
 They are looked at whole, so padding or extra headers in front of a payload
 do not hide it; nginx already limits their size
@@ -177,6 +186,13 @@ The first matching rule counts. A request whose signature gets its client
 banned never reaches the site. `name` (letters, digits, `.`, `_`, `-`, up
 to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too.
 Request bodies are not inspected: that is a WAF's job.
+
+A signature named exactly `canary` (as `mir4ge-init` writes) is also looked
+for after another one matched: its points are added to the first match's,
+it names the rule (unless a trap matched too), and `$mir4ge_canary_hit`
+says whether it matched. A
+stolen secret bans its client even in a request whose payload a signature
+catches first.
 
 Write a backslash as `\x5c` in your patterns: nginx unescapes `\\`, `\t`,
 `\n` and `\r` inside quoted strings before the regex sees them.
@@ -212,6 +228,10 @@ context: http, server, location
 Clients that are never scored nor banned: your monitoring, your office, your
 own authorized pentests.
 
+There is no unban command. To let a banned client in at once, add it here
+and reload: its ban stays in the zone but is no longer looked at, and
+expires after `ban=`. Bans survive a reload; a restart clears them all.
+
 ### mir4ge_action
 
 ```
@@ -219,28 +239,43 @@ mir4ge_action deny | close | tarpit;     default: deny
 context: http, server, location
 ```
 
-`deny` answers banned clients with 403. `close` drops the connection without
-an answer (like `return 444`), which tells scanners nothing. `tarpit` holds
-the request for a while, then drops the connection: to the scanner the site
-just looks slow and broken, and it wastes its time.
+`deny` answers banned clients with 403. The site's `error_page 403` still
+answers if it is a static page; a location that would hand the request to
+the application instead (`error_page 403 = @app`, `/index.php`, an SSI
+include of it, an error page fetched from a CDN) gets nginx's own 403,
+even with `mir4ge off` there: a banned client's request never reaches the
+application. Set `server_tokens off` so that page does not show the nginx
+version. `close` drops the connection without an answer (like
+`return 444`), which tells scanners nothing. `tarpit` holds the request for
+a while, then drops the connection: to the scanner the site just looks
+slow and broken, and it wastes its time.
 
 Over HTTP/2, `close` and the end of the tarpit reset the request's stream,
 as `return 444` does, and leave the connection open: other clients on a
 shared connection, such as a CDN's or a proxy's, are not affected.
 
+Behind a proxy that caps its connections to nginx (HAProxy `maxconn`, nginx
+`max_conns`), a request in the tarpit holds one of those slots: use `deny`
+there, or the tarpit lets scanners take them. A proxy may also retry a
+request whose connection was dropped (`proxy_next_upstream`).
+
 ### mir4ge_tarpit
 
 ```
-mir4ge_tarpit [delay=time] [max=N];     default: delay=30s max=64
+mir4ge_tarpit [delay=time] [max=N] [overflow=close | deny];
+                                        default: delay=30s max=64 overflow=close
 context: http
 ```
 
 A request in the tarpit waits a random 50% to 100% of `delay` (1s to 10m),
-then its connection is dropped. nginx uses a timer while the request waits.
-Each worker process holds at most `max` such requests and drops the
-connection at once beyond that. Each pending request still uses memory
-and a connection or stream. On a reload or shutdown they are let go within
-a second.
+then its connection is dropped. nginx uses a timer while the request waits,
+woken once a second. Each worker process holds at most `max` such requests.
+Beyond that it drops the connection at once (`overflow=close`) or answers
+nginx's own 403 with `Cache-Control: no-store`, without the site's error
+page (`overflow=deny`, which tells a scanner it was caught: not for sites
+that want to stay quiet); it logs `tarpit full` at most once a minute. Each
+pending request still uses memory and a connection or stream. On a reload
+or shutdown they are let go within a second.
 
 ### mir4ge_stealth
 
@@ -252,7 +287,9 @@ context: http, server, location
 Traps without a decoy let the request through, so the site answers them as
 it answers any other URI (its 404 page, an SPA fallback, the backend...):
 trap paths cannot be told from the rest. The client is still scored and
-banned. The price: if a real file exists at a trap path, it is served.
+banned, and its next requests are refused; the one that banned it goes on
+to the site like any other, unless it also carried a payload a signature
+caught. The price: if a real file exists at a trap path, it is served.
 
 ### mir4ge_dry_run
 
@@ -265,13 +302,20 @@ Logs simulated scores and bans and lets requests through to the site,
 including requests for trap paths. Protect real files independently.
 
 Dry-run scores, 404 counters and bans are separate from enforcement, even
-when both modes share a zone. Switching dry run off and reloading nginx
+when both modes share a zone. A request judged in a dry run (or with
+another zone, or not at all) that an internal redirect or a subrequest (an
+SSI include, `auth_request`, `mirror`) takes to an enforcing location
+(`try_files ... /index.php`) is stopped there if that location's zone has
+banned its client. Switching dry run off and reloading nginx
 keeps unexpired enforcement bans and ignores simulated bans. Both modes
 use the same zone memory and eviction queue.
 
 Like `add_header` and `allow`, the list directives (`mir4ge_trap`,
-`mir4ge_ua`, `mir4ge_sig`, `mir4ge_allow`) are inherited from the outer level only if the
-inner level has none of its own.
+`mir4ge_ua`, `mir4ge_sig`, `mir4ge_allow`) are inherited from the outer
+level only if the inner level has none of its own: a location with a
+`mir4ge_sig` of its own no longer has the server's signatures, the canary
+of `local/canaries.conf` included. Include that file again there:
+`nginx -t` warns about a location that drops the canary.
 
 ## Variables
 
@@ -279,11 +323,51 @@ inner level has none of its own.
   `dry_ban`, or `-` in logs when the module did not look at the request.
 - `$mir4ge_score`: the client's score after this request.
 - `$mir4ge_rule`: what scored this request, such as `trap:/.env`,
-  `sig:rce` or `ua:scanner`. 404 bursts are counted after the access
-  log line is written: they show in the error log only.
+  `sig:rce` or `ua:scanner`: a rule's name, or its pattern if it has none.
+- `$mir4ge_ban_state`: `none`, `new` (this request started the ban),
+  `active` (an earlier one did) or `unknown` (the zone was full, nothing was
+  recorded). In a dry run, what enforcement would have done. `-` in logs
+  when the zone was not asked: allowed clients, requests not looked at.
+- `$mir4ge_canary_hit`: `1` when a signature named `canary` matched, even if
+  the client was already banned or the request also hit a trap or another
+  signature; `0` when one was looked for and did not match; `-` otherwise.
 
-`conf/http.conf` defines a `mir4ge` log format with all three. For a SIEM,
-use `log_format ... escape=json` with the same variables.
+404 bursts are counted after the access log line is written: the request
+that starts such a ban shows in the error log, and the client's next one
+shows `active`.
+
+`conf/http.conf` defines a `mir4ge` log format with all five. For a SIEM,
+a JSON line of fixed values only, nothing a client wrote:
+
+```nginx
+map $mir4ge_status $mir4ge_event {
+    ""      0;
+    pass    0;
+    allow   0;
+    default 1;
+}
+
+# 1 when nginx handed the request to an upstream, or tried to
+map $upstream_addr $mir4ge_upstream_seen {
+    ""      0;
+    default 1;
+}
+
+log_format mir4ge_json escape=json
+    '{"time":"$time_iso8601","ip":"$remote_addr","status":$status,'
+    '"mir4ge":"$mir4ge_status","score":"$mir4ge_score",'
+    '"ban":"$mir4ge_ban_state","canary":"$mir4ge_canary_hit",'
+    '"upstream":$mir4ge_upstream_seen}';
+
+access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
+```
+
+`upstream` tells the requests mir4ge let through to the application from
+those nginx answered itself. A failed connection counts as 1: it says
+nginx tried, not that the application ran.
+
+`$mir4ge_rule` holds the pattern of a rule without a name; the traps
+`mir4ge-init` writes are named `secret` and `breadcrumb`.
 
 ## Rule packs
 
@@ -292,13 +376,17 @@ use `log_format ... escape=json` with the same variables.
 | `rules/traps-common.conf` | every site: secrets, VCS, backups, logs, traversal |
 | `rules/traps-appliances.conf` | every site: router, camera and VPN gateway probes |
 | `rules/scanners-ua.conf` | every site: sqlmap, nikto, nuclei, ffuf, zgrab... |
-| `rules/sigs-common.conf` | every site: Log4Shell, Shellshock, SSTI, SQLi, XSS probes... |
+| `rules/sigs-common.conf` | every site: Log4Shell, Shellshock, SSTI, SQLi, XSS probes... (dry run first where visitors search for code) |
 | `rules/traps-wordpress.conf` | sites that do **not** run WordPress |
 | `rules/traps-php.conf` | sites that do **not** run PHP |
 | `rules/traps-frameworks.conf` | review line by line: Spring, Laravel, Exchange... |
 
 The first four are in `conf/server.conf`, together with
 `mir4ge_action tarpit` and `mir4ge_notfound 50/10s score=5`.
+
+A static site, one that runs no PHP, can count every `.php` request
+instead of missing pages: `examples/static-site.conf` (the sixth bans for
+five minutes).
 
 ## Staying invisible
 
@@ -308,28 +396,50 @@ look different from a real site:
 
 - **Unique decoys.** `mir4ge-init` writes decoys with random, plausible
   values (a Laravel, Node or Django `.env`, a matching `.git/config` and
-  `.git/HEAD`) and an old modification time. The Docker image runs it at the first start of each
-  container. The decoys in the repository are only a fallback.
+  `.git/HEAD`), keys in random order and an old modification time. The
+  Docker image runs it at the first start of each container. The decoys
+  in the repository are only a fallback.
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
-  three random paths that are in no public rule list, plus `robots.txt`
-  lines and hidden links that lead to them. Search engines respect
+  2 to 5 random paths of different shapes that are in no public rule list,
+  plus `robots.txt` lines and hidden links that lead to them (paste
+  `local/hidden-links.html` before `</body>`). Search engines respect
   `Disallow` and never go there; scanners and AI agents read `robots.txt`
-  precisely to go there. One hit bans (score 1000, the most a rule gives).
+  precisely to go there. One hit, with or without the final `/`, bans
+  (score 1000, the most a rule gives, so with any `threshold` up to 1000);
+  `$mir4ge_rule` says `trap:secret`.
+- **Breadcrumb.** The decoy `.env` names an admin path (`TELESCOPE_PATH`,
+  `ADMIN_PATH` or `DJANGO_ADMIN_URL`) that nothing else names, and
+  `local/breadcrumbs.conf` traps it (`trap:breadcrumb`, score 1000):
+  whoever asks for it read the decoy and acted on it, perhaps from another
+  address than the one that read it. Rewritten from `fake/env.txt` on every
+  run; the trap is that path and what is under it, not every path it
+  begins, and a value without a letter and a digit or shorter than 8
+  characters (`/v2`, `/admin`) gets no trap. Never put a real path there.
 
   Have a `robots.txt` already? `mir4ge-init --robots /var/www/robots.txt`
   puts the paths into **every** group of it (a crawler obeys only the most
   specific group naming it: a `User-agent: Googlebot` group without them
   would send Googlebot into a trap). Run it as often as you like: lines
   from earlier runs are replaced, nothing else changes, and nothing in the
-  file mentions mir4ge. With Docker, set `MIR4GE_ROBOTS=/path/robots.txt`.
+  file mentions mir4ge. Run as root, it touches only a `robots.txt` nobody
+  else can swap for a link or another file: in a directory, and below
+  directories, that only root can write to (or sticky ones, like `/tmp`,
+  with root's files in them). In a docroot the application can write to it
+  refuses: add the lines of `local/robots.txt` yourself. With Docker, set
+  `MIR4GE_ROBOTS=/path/robots.txt`.
   If your application generates `robots.txt` (WordPress, Django...), add the
   lines of `local/robots.txt` to every group in its settings.
 - **Canaries.** `mir4ge-init` also writes `local/canaries.conf`, a
   signature for the secrets in your `fake/env.txt`. Nobody has them but
   whoever read the decoy, so a request that carries one (an API key as a
-  bearer token, a password in the query string) bans its client at once.
-  An AI agent tries what it finds. Run `mir4ge-init` again after editing
-  `fake/env.txt`.
+  bearer token, `curl -u` with the decoy's user and password, a password in
+  the query string) bans its client at once
+  (score 1000, added to whatever else the request matched: a SQL injection
+  probe carrying the key is banned by the key). An AI agent tries what it
+  finds. `$mir4ge_canary_hit` shows it even for a client banned before,
+  whose score it no longer changes; the error log then says `blocked` at
+  `warn` level instead of `info`.
+  Run `mir4ge-init` again after editing `fake/env.txt`.
 - **Decoys answer like files.** Same headers as a static file, ranges, 304,
   405 for POST, and only for their exact path.
 - **Stealth traps.** With `mir4ge_stealth on`, traps without a decoy get the
@@ -339,6 +449,11 @@ look different from a real site:
 - **Behaviour, not lists.** A scanner can learn every public trap and still
   not avoid the 404 bucket and the payload signatures: guessing paths and
   sending payloads is what scanning is.
+
+To watch what a scanner does with what it read, raise the zone's
+`threshold` to 30: ordinary traps then need three hits, while secret
+traps, the breadcrumb and canaries still ban at once, so the log shows a
+key read from the decoy `.env` being tried, or its admin path visited.
 
 Canaries catch stolen secrets used against this server. To get warned when
 they are used anywhere else, put canary credentials (for example an AWS key
@@ -364,10 +479,19 @@ real_ip_recursive on;
 If `set_real_ip_from` trusts everybody, any client can claim any address:
 dodge bans, pose as an allowed address, or get somebody else banned.
 
+Behind a CDN or a load balancer:
+
+- `set_real_ip_from` lists the CDN's published ranges, kept up to date,
+  at http or server level;
+- `mir4ge_action deny`: the tarpit and `close` hold or drop the proxy's
+  connections, not the scanner's;
+- `mir4ge_allow` the proxy's own health checks if they ever ask for a
+  trap path.
+
 ## Logs
 
 One line per event, at `warn` level (requests of already banned clients at
-`info`):
+`info`, unless they carry a canary):
 
 ```
 mir4ge: trap key=203.0.113.5 score=10/10 banned=yes rule="/.env" uri="/.env" ua="curl/8.7.1"
@@ -375,10 +499,50 @@ mir4ge: sig key=198.51.100.9 score=10/10 banned=yes rule="rce" uri="/" ua="..."
 mir4ge: notfound key=2001:db8:1:2::/64 score=5/10 banned=no rule="notfound 50/10s" uri="/admin.bak" ua="..."
 ```
 
-The event is `trap`, `ua`, `sig`, `notfound` or `blocked`.
+The event is `trap`, `ua`, `sig`, `notfound` or `blocked`. A request that
+carried a canary has `canary=yes` after `banned=`, before the fields the
+client wrote.
 
 Everything taken from the request is escaped (`\xHH`) and cut at 256 bytes,
 so requests cannot forge log lines or send escape sequences to your terminal.
+
+## Upgrading
+
+From 0.1.3: replace the module (or the image) and run `mir4ge-init` again;
+the Docker image runs it at every start, so it needs `/etc/nginx/mir4ge`
+writable. A new module needs nginx restarted, not reloaded (a reload keeps
+the module it has loaded); put the file in place with `install` or `mv`,
+not by copying over the one in use. With Docker, keep `fake/` and `local/`
+in volumes: a new container without them gets new decoys, and secrets read
+from the old ones stop being canaries. A volume over the whole
+`/etc/nginx/mir4ge` keeps the old `conf/` and `rules/` too: the image's new
+ones never show. It keeps `fake/` (secrets already read from the decoys stay
+canaries) and the secret trap paths (they are in your `robots.txt`), names
+the secret traps `trap:secret`, makes the canaries tell case and writes
+`local/breadcrumbs.conf`: if your configuration includes `local/` files one
+by one rather than `local/*.conf`, include that one too. With the decoys
+kept from 0.1.3 that file usually holds no trap: the breadcrumb is the admin
+path that newer decoys name. `MIR4GE_FORCE=1` makes new decoys and secret
+trap paths, and secrets read from the old decoys then stop being canaries.
+
+The `mir4ge` log format ends with `ban=... canary=...` now, and the error
+log line of a request that carried a canary has `canary=yes` after
+`banned=`: check log parsers anchored at the end of the line or expecting
+`banned=yes rule=`.
+
+Going back to 0.1.3: it refuses `name=` on traps and the new variables, so
+nginx would not start. Before starting it, remove them from the files
+`mir4ge-init` wrote, in the mir4ge directory:
+
+```sh
+sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
+```
+
+and use 0.1.3's own `http.conf`, `server.conf` and `rules/` (the image
+brings them, unless the whole directory is a volume); take out
+`overflow=` from `mir4ge_tarpit` and any `include` of `static-site.conf`,
+which 0.1.3 does not have. Secret traps, canaries and the breadcrumb keep
+working.
 
 ## Memory and performance
 
@@ -406,11 +570,51 @@ so requests cannot forge log lines or send escape sequences to your terminal.
   such path. Without one, banned clients get those answers.
 - realip configured at location level runs after mir4ge: configure it at http
   or server level.
+- mir4ge keeps a banned client's request from content handlers (proxy,
+  FastCGI, uwsgi, gRPC, SCGI, memcached, njs, perl, Lua `content_by_lua`).
+  Code that talks to the application before that (`access_by_lua`,
+  `rewrite_by_lua`), or WebDAV methods in a named location an error page
+  leads to, is not stopped: keep those out of error page locations.
+- A trap's 404 goes through the site's `error_page 404` like any missing
+  page's: if the application makes that page, it sees the trap request (as
+  it would see any request for a missing page). The requests of a banned
+  client that follow never reach it.
 - Signatures do not look at request bodies: a payload in a POST body is not
-  seen.
+  seen. They stop the payloads scanners send, not an attacker set on getting
+  past them (SQL comments, other XSS vectors, other IP notations).
+- With `merge_slashes off`, `//.env` gets past exact and prefix traps (the
+  regular expression traps still count it): leave it on.
 - A scanner with many addresses (botnet, residential proxies) gets one ban per
-  address. mir4ge raises the cost of scanning, it does not replace a WAF,
+  address; an IPv6 client, one per /64, so one with a whole /48 has 65 536
+  of them. mir4ge raises the cost of scanning, it does not replace a WAF,
   patching, or a firewall.
+- A scanner slower than the 404 bucket (with the shipped 50/10s: under 5
+  missing pages a second, 50 at once) is caught only by traps and
+  signatures.
+- Anyone can make a visitor's browser ask for a trap, with an `<img>` on
+  another site: that visitor's address is banned for `ban=`. Secret trap
+  paths are in your public `robots.txt`. Whoever read the decoy can do the
+  same with a canary or the breadcrumb: a link or an `<img>` with a token in
+  its query string, a page that sends its full address as `Referer`
+  (`referrerpolicy="unsafe-url"`), a cookie set by a neighbouring subdomain
+  or reflected by the application (renewing the ban for as long as the
+  cookie lives); crawlers and link previews that follow such a link get
+  banned too. Not through a host name (`Referer` or `Origin` from
+  `https://<token>.example`): browsers write it in small letters, and the
+  canaries `mir4ge-init` writes tell case and have capitals. A canary of
+  your own should too: `(?-i)` and a capital. Keep `ban=` short where
+  visitors matter more than scanners, and watch for bans of clients with a
+  browser's `Referer` from another site.
+- Canaries catch secrets a client sends (keys, tokens, passwords), not
+  signing keys (`APP_KEY`, `JWT_SECRET`) used to forge tokens offline, nor
+  secrets in request bodies (login forms, JSON).
+- A ban stops new requests, not those under way (WebSocket, long polling,
+  slow uploads).
+- A scanner that knows mir4ge can tell its trap paths by their shape (the
+  word list of `mir4ge-init` is public) and its decoys by what is around
+  them (`/.git/HEAD` answers, `/.git/` is a 404; a decoy answers before
+  `location ~ /\. { deny all; }` does). Traps catch scanners that do not
+  look; the 404 bucket and signatures catch the ones that do.
 
 ## Development
 
