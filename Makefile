@@ -66,10 +66,10 @@ clean:
 	-docker rmi $(IMAGE) $(TEST_IMAGE) $(FUZZ_IMAGE)
 
 .PHONY: docs docs-check
-## regenerate or verify the GitHub Pages configuration reference
+## regenerate or verify the GitHub Pages reference and benchmarks
 docs:
-	./tools/build-docs
+	python3 -B tools/build-docs
 
 docs-check:
-	./tools/build-docs --check
+	python3 -B tools/build-docs --check
 	python3 tools/docs/check-site.py

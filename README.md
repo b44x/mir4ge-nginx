@@ -19,7 +19,7 @@ By Michell Hoduń ([b4x](https://github.com/b44x)).
 
 [![A scanner hits the /.env trap. Its next request waits 24.14 seconds. A visitor from another IP gets the page in 2.48 ms.](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo.gif)](https://b44x.github.io/mir4ge-nginx/#demo)
 
-[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
+[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
 
 The animation shows one local Docker run with two simulated clients.
 The wait plays at 4× speed in the GIF. A trap can also return a 404 and
@@ -572,11 +572,12 @@ Secret traps, canaries and the breadcrumb keep working on 0.1.3.
 - Each evaluated request looks up the score under the zone lock. With
   `mir4ge_notfound` enabled, a 404 also checks the ban and updates the
   appropriate bucket in the log phase. Add `pcre_jit on;` to the main
-  configuration. Measured on the bare static file benchmark (2 workers, a
-  browser-like request with 6 headers and a query string): about 0.4 µs of
-  CPU per request for traps and User-Agent rules, about 1.5 µs with the
-  signature pack. That is 20% of serving a tiny cached file, and nothing next
-  to any application behind nginx.
+  configuration.
+- In a [local v0.1.4 benchmark](https://b44x.github.io/mir4ge-nginx/benchmarks.html),
+  the full preset reduced median throughput by 8.6% for a 1 KiB static
+  file and 0.6% with a simulated 5 ms backend delay (two pinned workers).
+  Results varied between rounds. The benchmark includes both CPU layouts,
+  raw data and instructions to repeat the comparison.
 - The number of requests in the tarpit is capped per worker.
 - If no `mir4ge zone=...` appears in the configuration, the module registers
   nothing and costs nothing.

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Benchmarks · mir4ge v0.1.4</title>
+  <meta name="description" content="See which requests reached the backend and compare NGINX throughput, latency and CPU usage across 72 local runs. Download the data and repeat the benchmark.">
+  <link rel="icon" href="sun.svg">
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="benchmarks.css">
+  <script defer src="benchmarks.js"></script>
+</head>
+<body>
+{{header}}
+<main class="wrap">
+  <section class="intro" id="enforcement">
+    <div>
+      <div class="label"><i></i> Benchmarks · v0.1.4</div>
+      <h1>After two hits,<br><em>what gets through?</em></h1>
+      <p>100 simulated scanners each requested <code>/.env</code> and <code>/.git/config</code>. Both paths returned 404. We then sent 98 more requests per IP and counted how many reached the backend.</p>
+      <div class="actions">
+        <a class="primary" href="#performance">Compare performance ↓</a>
+        <a class="secondary" href="#reproduce">Get the data</a>
+      </div>
+    </div>
+    <div class="console outcome" data-mode="enforce">
+      <div class="bar"><h2><i></i> Follow-up requests</h2><span>9,800 total</span></div>
+      <div class="inside">
+        <div class="switch" hidden role="group" aria-label="Edge policy">
+          <button type="button" data-mode="exact" aria-pressed="false">NGINX alone</button>
+          <button type="button" data-mode="observe" aria-pressed="false">Observe</button>
+          <button type="button" data-mode="enforce" aria-pressed="true">Enforce</button>
+        </div>
+        <div class="dots" aria-hidden="true"></div>
+        <div role="status" aria-atomic="true">
+          <div class="counts"><div><strong id="blocked">9,800</strong>blocked at NGINX</div><div><strong id="forwarded">0</strong>reached the backend</div></div>
+          <p id="decision">Two hits triggered a five-minute ban. NGINX returned 403 on each follow-up.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+  <div class="context"><span>20 Dec 2026</span><span>NGINX 1.30.9</span><span>Apple M4 · ARM64</span><span>Docker Desktop</span><span>HTTP/1.1</span></div>
+  <section class="chapter policy">
+    <div class="label">01 &nbsp; / &nbsp; Enforcement</div>
+    <h2>Same requests, different outcomes.</h2>
+    <p>NGINX served both 404s locally. Each mir4ge trap added 10 points. At 20 points, enforce mode blocked subsequent requests from that IP. Both series gave the same results.</p>
+    <table aria-label="Results per policy">
+      <thead><tr><th scope="col">Policy</th><th scope="col">Trap 404s</th><th scope="col">Follow-ups at app</th><th scope="col">Edge 403s</th><th scope="col">Visitor 200s</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">NGINX alone</th><td data-label="Trap 404s">200</td><td data-label="Follow-ups at app">9,800</td><td data-label="Edge 403s">0</td><td data-label="Visitor 200s">1,000</td></tr>
+        <tr><th scope="row">mir4ge · observe</th><td data-label="Trap 404s">200</td><td data-label="Follow-ups at app">9,800</td><td data-label="Edge 403s">0</td><td data-label="Visitor 200s">1,000</td></tr>
+        <tr><th scope="row">mir4ge · enforce</th><td data-label="Trap 404s">200</td><td data-label="Follow-ups at app">0</td><td data-label="Edge 403s">9,800</td><td data-label="Visitor 200s">1,000</td></tr>
+      </tbody>
+    </table>
+    <p>Each follow-up requested <code>/sample-missing</code>. We interleaved 1,000 normal visits from 100 other IPs. A Go backend counted every call. Subtracting those verified visits gave the number of follow-ups that reached the app.</p>
+    <div class="bounds">
+      <div><h3>Shared address <code>403</code></h3><p>A normal visit from a banned IP was blocked too. Users behind the same NAT can share a ban.</p></div>
+      <div><h3>Fresh address <code>404</code></h3><p>The same missing page requested from a fresh IP reached the backend. The previous ban did not follow it.</p></div>
+    </div>
+    <p class="caution">Every simulated scanner hit both traps by design. This tests enforcement after a ban. It cannot tell us how often real scanners hit a trap or how many visitors would be blocked by mistake.</p>
+  </section>
+  <section class="chapter" id="performance">
+    <div class="label">02 &nbsp; / &nbsp; Performance</div>
+    <h2>What does a normal request cost?</h2>
+    <p>We measured {{total}} clean requests across 72 runs. Every response had status 200 and a 1 KiB body. The tables compare throughput, worker CPU time and latency across two workloads and two CPU layouts.</p>
+    <div class="console performance">
+      <div class="filters" hidden>
+        <div class="switch" role="group" aria-label="Workload">
+          <button type="button" data-work="proxy" aria-pressed="true">Reverse proxy</button>
+          <button type="button" data-work="static" aria-pressed="false">Static file</button>
+        </div>
+        <div class="switch" role="group" aria-label="CPU layout">
+          <button type="button" data-cpu="pinned" aria-pressed="true">Pinned CPUs</button>
+          <button type="button" data-cpu="default" aria-pressed="false">Default scheduling</button>
+        </div>
+      </div>
+      <div aria-live="polite">{{panels}}</div>
+    </div>
+    <p>Each cell shows the median of six runs. Δ compares median requests per second with NGINX alone. The bars compare individual rounds. A positive value means higher throughput in that round.</p>
+    <p>The proxy backend waited 5 ms per request. With pinned CPUs, the full preset used {{full_cpu}} µs of worker CPU per request versus {{bare_cpu}} µs for NGINX alone. With 16 clients waiting for responses, backend latency can mask that extra CPU work in throughput figures. Small differences within the observed variation are inconclusive.</p>
+    <details><summary>Profiles, timing and CPU accounting</summary>
+      <p><strong>NGINX alone</strong> ran without the module. <strong>Traps + UA</strong> enabled common, appliance, secret and breadcrumb traps, User-Agent rules and 404 scoring. <strong>Full preset</strong> used the bundled configuration, including payload signatures and canary rules.</p>
+      <p>Each series covered all six profile orders. Each run started fresh, warmed up for one second and measured for four seconds. The 16 HTTP/1.1 clients reused connections and waited for each response before sending another request. Requests carried six headers plus Host and a query string.</p>
+      <p>Latency covers the complete response. p95 is the time by which 95% of requests finished in a run. CPU time sums user and system ticks for both NGINX workers from <code>/proc</code> at 100 ticks per second, divided by completions. PCRE JIT was enabled and access logs were off.</p>
+      <p>After seeing variation with default scheduling, we repeated the test with workers on vCPUs 0 and 1 and the Go client and backend on 2–7. Both series used the same physical host with 10 Docker vCPUs. The first launcher reported a shell error after the container finished. We verified all 40 records and the final success marker. The ZIP includes the details. These loopback tests exclude TLS, CDNs, HTTP/2 and HTTP/3.</p>
+    </details>
+  </section>
+  <section class="chapter trial">
+    <div>
+      <div class="label">03 &nbsp; / &nbsp; Tarpit</div>
+      <h2>One client waits.</h2>
+      <p>In a separate trial, the default preset served a decoy with HTTP 200, then held the next request and closed the connection without an HTTP reply. A visitor from a different IP sent a request half a second into the wait.</p>
+    </div>
+    <div><table aria-label="Two individual tarpit trials">
+      <thead><tr><th scope="col">Series</th><th scope="col">Scanner</th><th scope="col">Visitor · 200</th></tr></thead>
+      <tbody>{{trials}}</tbody></table>
+      <p>One trial per series. These timings illustrate the delay. Tarpit capacity under load was outside this test.</p>
+    </div>
+  </section>
+  <section class="chapter" id="reproduce">
+    <div class="label">04 &nbsp; / &nbsp; Reproduce</div>
+    <h2>Run it yourself.</h2>
+    <p>The ZIP contains the Go benchmark, a Docker launcher, the pinned image digest and both raw datasets. Extract it and run <code>./run.sh</code> from the included folder. For the second series use <code>PIN=1 ./run.sh</code> with at least eight available vCPUs.</p>
+    <div class="actions">
+      <a class="primary" download href="mir4ge-v0.1.4-benchmark.zip">Code + results ↓</a>
+      <a class="secondary" download href="mir4ge-v0.1.4.csv">CSV · 72 runs ↓</a>
+      <button id="print" type="button" hidden>Print / Save PDF</button>
+    </div>
+    <p>Tested with Go 1.26.4 and Docker Desktop on ARM64. The first run may pull the release image. The test itself runs on loopback in an isolated container with external networking disabled.</p>
+    <a class="link" href="https://github.com/b44x/mir4ge-nginx/releases/tag/v0.1.4">View the tested release ↗</a>
+  </section>
+</main>
+{{footer}}

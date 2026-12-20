@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Build the static reference with Python 3 and Pandoc 3. Use --check to detect drift."""
+"""Build the reference and benchmarks with Python 3 and Pandoc 3. Use --check to detect drift."""
 import argparse
 import html
 from pathlib import Path
 import re
 import subprocess
+
+from docs.benchmarks import generate
 
 root = Path(__file__).resolve().parents[1]
 output = root / "docs/configuration.html"
@@ -80,11 +82,16 @@ def format_log_block(match):
             '<pre><code>' + "\n".join(entries) + '</code></pre></div>')
 
 
-def build():
+def chrome(current):
     index = read("docs/index.html")
     header = index[index.index('  <header'):index.index('  <main>')]
-    header = header.replace('href="#', 'href="./#').replace('href="configuration.html"', 'aria-current="page" href="configuration.html"')
-    footer = index[index.index('  <footer'):]
+    href = f'href="{current}"'
+    header = header.replace('href="#', 'href="./#').replace(href, 'aria-current="page" ' + href)
+    return header, index[index.index('  <footer'):]
+
+
+def build():
+    header, footer = chrome("configuration.html")
     groups = {"Configuration": [], "Directives": [], "Reference": [], "Examples": []}
     pages = []
     ids = set()
@@ -131,3 +138,4 @@ if __name__ == "__main__":
     else:
         output.write_text(page, encoding="utf-8")
     print(f"Configuration reference verified ({page.count('<article ')} topics)")
+    generate(*chrome("benchmarks.html"), check=check)

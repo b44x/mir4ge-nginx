@@ -4,3 +4,7 @@ fake/*.local.txt
 
 # Built from README.md and example configs by make docs
 /docs/configuration.html
+/docs/benchmarks.html
+/docs/mir4ge-v0.1.4-benchmark.zip
+/docs/mir4ge-v0.1.4.csv
+/tools/docs/bench/*/run.*/

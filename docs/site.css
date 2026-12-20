@@ -95,7 +95,7 @@ footer span{margin-right:auto}
   header{height:67px}
   .brand{font-size:26px;gap:8px}
   .brand img{width:26px;height:26px}
-  nav>a:first-child,nav>a:nth-child(2){display:none}
+  nav>a:first-child,nav>a:nth-child(2),nav>a:nth-child(3){display:none}
   .repo{padding:6px 10px;gap:7px}
   .hero .wrap{padding:47px 0 0}
   .hero{padding-bottom:clamp(250px,66vw,340px)}
@@ -138,6 +138,12 @@ footer span{margin-right:auto}
   .bar{padding:12px 9px}
   .switch button{padding:4px 6px}
 }
-@media(max-width:365px){nav>a:nth-child(3){display:none}}
 nav [aria-current=page]{color:var(--accent)}
-@media(max-width:455px){nav>a:nth-child(3){display:none}nav{gap:15px}}
+@media(max-width:525px){nav{gap:15px}.repo{display:none}}
+@media(max-width:355px){nav{font-size:13px;gap:11px}.brand{font-size:22px}}
+.bench-link{display:flex;align-items:center;gap:22px;padding:24px 28px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(110deg,#18171a,#121319);margin-top:14px;color:var(--dim);font-size:15px}
+.bench-link strong{display:block;color:var(--ink);font-size:18px;letter-spacing:-.03em}
+.bench-link b{margin-left:auto;white-space:nowrap;font-weight:550}
+.bench-link svg,.bench-link b{color:var(--accent);flex:none}
+.bench-link:hover{border-color:var(--accent)}
+@media(max-width:750px){.bench-link{display:block;padding:18px}.bench-link svg{display:none}.bench-link b{display:block;margin-top:8px}}

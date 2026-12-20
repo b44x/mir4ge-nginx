@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 SITE = Path(__file__).resolve().parents[2] / "docs"
 PUBLIC = {
+    "benchmarks.html", "benchmarks.css", "benchmarks.js",
+    "mir4ge-v0.1.4-benchmark.zip", "mir4ge-v0.1.4.csv",
     ".nojekyll", "index.html", "configuration.html", "site.css", "reference.css",
     "copy.js", "horizon.js", "reference.js", "replay.js", "replay.mp3", "sun.svg",
 }

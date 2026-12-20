@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/pages.yml'
+      - 'LICENSE'
       - 'Makefile'
       - 'README.md'
       - 'conf/**'
@@ -16,6 +17,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/pages.yml'
+      - 'LICENSE'
       - 'Makefile'
       - 'README.md'
       - 'conf/**'
