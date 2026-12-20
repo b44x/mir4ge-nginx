@@ -2468,10 +2468,17 @@ class Init(unittest.TestCase):
             os.path.join(d, "local/robots.txt")), re.M), shown)
         self.assertEqual(re.findall(r'href="([^"]+)"', slurp(
             os.path.join(d, "local/hidden-links.html"))), shown)
-        branch = re.search(r'\[branch "(\w+)"\]', slurp(
-            os.path.join(d, "fake/git-config.txt"))).group(1)
+        # every trap path shown is in the history --robots takes them out by
+        self.assertLessEqual(set(shown), set(slurp(
+            os.path.join(d, "local/robots-paths")).split()))
+        config = slurp(os.path.join(d, "fake/git-config.txt"))
+        branch = re.search(r'\[branch "(\w+)"\]', config).group(1)
         self.assertEqual(slurp(os.path.join(d, "fake/git-HEAD.txt")),
                          "ref: refs/heads/%s\n" % branch)
+        # the decoys name one application, on one domain
+        dom, app = re.search(r"^\turl = git@git\.(\w+):\w+/(\w+)\.git$",
+                             config, re.M).groups()
+        self.assertIn("%s.%s" % (app, dom), env)
 
         left = [f for sub in ("local", "fake")
                 for f in os.listdir(os.path.join(d, sub))
@@ -2590,14 +2597,15 @@ class Init(unittest.TestCase):
         self.assert_one_run(d)
 
     def test_modes_never_widen_when_copying_fails(self):
-        # cp -p fails where the owner cannot be kept; cp may fail as well
+        # cp -p fails where the owner cannot be kept; cp may fail as well:
+        # then the file is for its owner alone
         real = shutil.which("cp")
         modes = {"local/canaries.conf": 0o600, "local/secret-traps.conf": 0o640,
                  "fake/env.txt": 0o600, "local/robots.txt": 0o644}
-        for case, body, same in (
+        for case, body in (
                 ("cp -p fails", 'case $1 in -p) exit 1;; esac\n'
-                                'exec %s "$@"\n' % real, True),
-                ("cp fails", "exit 1\n", False)):
+                                'exec %s "$@"\n' % real),
+                ("cp fails", "exit 1\n")):
             with self.subTest(case=case):
                 prefix = make_prefix()
                 self.addCleanup(shutil.rmtree, prefix, True)
@@ -2611,41 +2619,164 @@ class Init(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 for name, mode in modes.items():
                     got = os.stat(os.path.join(d, name)).st_mode & 0o777
-                    if same:
-                        self.assertEqual(got, mode, name)
-                    self.assertEqual(got & ~mode, 0,
-                                     "%s: %o, wider than %o" % (name, got, mode))
+                    self.assertEqual(got, mode & 0o700, name)
                 self.assert_one_run(d)
 
+    def test_robots_history_survives_copy_failure(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        robots = os.path.join(prefix, "html/robots.txt")
+        with open(robots, "w") as f:
+            f.write("User-agent: *\nDisallow: /manual/\n")
+        self.init(d, robots=robots)
+        history = os.path.join(d, "local/robots-paths")
+        before = slurp(history).splitlines()
+        self.assertTrue(before)
+
+        tools = self.fake_tools(cp="exit 1\n")
+        p = self.init_with_path(d, tools + ":" + os.environ["PATH"], force=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        current = re.findall(r"^Disallow: (\S+)$", slurp(
+            os.path.join(d, "local/robots.txt")), re.M)
+        self.assertTrue(current)
+        self.assertEqual(slurp(history).splitlines(), before + current)
+
+        self.init(d, robots=robots)
+        self.assertCountEqual(re.findall(r"^Disallow: (\S+)$", slurp(robots),
+                                         re.M), ["/manual/"] + current)
+
     def test_a_failed_run_changes_nothing(self):
+        # new decoy secrets written, then a step before any of them is in
+        # place fails: the shuffle of the decoy, or the canaries made from it
+        names = ("fake/env.txt", "fake/git-config.txt", "local/robots.txt",
+                 "local/secret-traps.conf", "local/canaries.conf",
+                 "local/breadcrumbs.conf", "local/robots-paths")
+        for stage, scripts in (
+                ("shuffle", dict(cat='for a; do case $a in *.tmp.new) exit 1;;'
+                                     ' esac; done\nexec %s "$@"\n'
+                                     % shutil.which("cat"))),
+                ("canaries", dict(grep='case $1 in -oE) exit 2;; esac\n'
+                                       'exec %s "$@"\n'
+                                       % shutil.which("grep")))):
+            with self.subTest(stage=stage):
+                prefix = make_prefix()
+                self.addCleanup(shutil.rmtree, prefix, True)
+                d = os.path.join(prefix, "conf/mir4ge")
+                self.init(d)
+                before = {n: slurp(os.path.join(d, n)) for n in names}
+
+                tools = self.fake_tools(**scripts)
+                p = self.init_with_path(d, tools + ":" + os.environ["PATH"],
+                                        force=True)
+                self.assertNotEqual(p.returncode, 0)
+                for n in names:
+                    self.assertEqual(slurp(os.path.join(d, n)), before[n], n)
+
+                # what it left holds the new secrets: never for more readers
+                # than the files they were to replace
+                for sub in ("fake", "local"):
+                    for f in os.listdir(os.path.join(d, sub)):
+                        if f.endswith((".tmp", ".tmp.new")):
+                            mode = os.stat(os.path.join(d, sub, f)).st_mode
+                            dest = os.path.join(d, sub, f.split(".tmp")[0])
+                            wide = (os.stat(dest).st_mode & 0o077
+                                    if os.path.exists(dest) else 0)
+                            if f.endswith(".new"):
+                                wide = 0
+                            self.assertEqual(mode & 0o077 & ~wide, 0, f)
+
+                # the next start, not forced, is not bothered by it
+                self.init(d)
+                self.assert_one_run(d)
+
+    def test_a_run_cut_short_between_renames(self):
+        # a forced run stopped after any of its renames (killed, a full
+        # disk): the next start, not forced, leaves the files of one run
+        real = shutil.which("mv")
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
         d = os.path.join(prefix, "conf/mir4ge")
         self.init(d)
-        names = ("fake/env.txt", "fake/git-config.txt",
-                 "local/secret-traps.conf", "local/canaries.conf")
-        before = {n: slurp(os.path.join(d, n)) for n in names}
-
-        # new decoy secrets written, then the shuffle fails
-        tools = self.fake_tools(cat='for a; do case $a in *.tmp.new) exit 1;;'
-                                    ' esac; done\nexec %s "$@"\n'
-                                    % shutil.which("cat"))
+        os.unlink(os.path.join(d, "fake/git-HEAD.txt"))
+        tools = self.fake_tools(mv='echo x >> "$(dirname "$0")/calls"\n'
+                                   'exec %s "$@"\n' % real)
         p = self.init_with_path(d, tools + ":" + os.environ["PATH"], force=True)
-        self.assertNotEqual(p.returncode, 0)
-        for n in names:
-            self.assertEqual(slurp(os.path.join(d, n)), before[n], n)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        renames = len(slurp(os.path.join(tools, "calls")).split())
+        self.assertEqual(renames, 9)
 
-        # what it left holds the new secrets: for the owner alone
-        left = [f for f in os.listdir(os.path.join(d, "fake"))
-                if f.endswith(".tmp.new")]
-        self.assertTrue(left)
-        for f in left:
-            self.assertEqual(os.stat(os.path.join(d, "fake", f)).st_mode
-                             & 0o077, 0, f)
+        for k in range(1, renames + 1):
+            with self.subTest(stopped_after=k - 1):
+                prefix = make_prefix()
+                self.addCleanup(shutil.rmtree, prefix, True)
+                d = os.path.join(prefix, "conf/mir4ge")
+                self.init(d)
+                os.unlink(os.path.join(d, "fake/git-HEAD.txt"))
+                tools = self.fake_tools(mv='c="$(dirname "$0")/calls"\n'
+                                           'echo x >> "$c"\n'
+                                           '[ $(wc -l < "$c") -ne %d ] || exit 1\n'
+                                           'exec %s "$@"\n' % (k, real))
+                p = self.init_with_path(d, tools + ":" + os.environ["PATH"],
+                                        force=True)
+                self.assertNotEqual(p.returncode, 0)
+                self.init(d)
+                self.assert_one_run(d)
 
-        # the next run is not bothered by it
-        self.init(d, force=True)
-        self.assert_one_run(d)
+    def test_owner_and_group_kept_or_for_the_owner_alone(self):
+        # the mode bits alone do not say who may read a file: its owner and
+        # group do too
+        if os.geteuid() != 0 or not shutil.which("setpriv"):
+            self.skipTest("needs root and setpriv")
+        modes = {"local/canaries.conf": 0o640, "local/secret-traps.conf": 0o640,
+                 "fake/env.txt": 0o640, "local/robots.txt": 0o644}
+
+        def setup():
+            prefix = make_prefix()
+            self.addCleanup(shutil.rmtree, prefix, True)
+            os.chmod(prefix, 0o755)
+            d = os.path.join(prefix, "conf/mir4ge")
+            self.init(d)
+            for top, dirs, files in os.walk(d):
+                for f in [top] + [os.path.join(top, f) for f in files]:
+                    os.chown(f, 4242, 4243)
+            for name, mode in modes.items():
+                os.chmod(os.path.join(d, name), mode)
+            return d
+
+        def check(d, uid, gid, owner_only):
+            for name, mode in modes.items():
+                st = os.stat(os.path.join(d, name))
+                self.assertEqual((st.st_uid, st.st_gid), (uid, gid), name)
+                self.assertEqual(st.st_mode & 0o777,
+                                 mode & 0o700 if owner_only else mode, name)
+            self.assert_one_run(d)
+
+        with self.subTest(case="root, cp -p keeps them"):
+            d = setup()
+            self.init(d, force=True)
+            check(d, 4242, 4243, False)
+
+        with self.subTest(case="root, cp -p fails"):
+            d = setup()
+            tools = self.fake_tools(cp='case $1 in -p) exit 1;; esac\n'
+                                       'exec %s "$@"\n' % shutil.which("cp"))
+            p = self.init_with_path(d, tools + ":" + os.environ["PATH"],
+                                    force=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            check(d, 0, 0, True)
+
+        # the owner, no longer in the group of the files: cp -p keeps the
+        # owner, cannot keep the group and says nothing
+        with self.subTest(case="owner out of the group"):
+            d = setup()
+            p = subprocess.run(
+                ["setpriv", "--reuid=4242", "--regid=4244", "--clear-groups",
+                 "sh", os.path.join(ROOT, "tools", "mir4ge-init"), d],
+                capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, MIR4GE_FORCE="1"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            check(d, 4242, 4244, True)
 
     def run_init(self, d, robots):
         return subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"),

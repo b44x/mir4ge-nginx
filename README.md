@@ -406,15 +406,20 @@ look different from a real site:
   Docker image runs it at every start. Once `local/.initialized` exists,
   the script reuses the decoys unless you set `MIR4GE_FORCE=1`.
   The repository includes fallback decoys.
-- **Shared volumes.** Concurrent runs of `mir4ge-init` take turns when
-  they share the mir4ge directory, or only its `fake/` and `local/`
-  directories, and the filesystem supports `flock` on directories. If
-  `flock` is missing or a lock fails, the script warns and does not keep
-  runs apart: run one initializer at a time.
-  The script replaces generated files individually, never readable by
-  more users than the files they replace. Hard links keep pointing to
-  the old files. Wait for initialization to finish before reloading
-  nginx so the decoys and their canaries match.
+- **Shared volumes.** Share the whole mir4ge directory, or both `fake/`
+  and `local/`, never just one of them: the canaries and secret traps in
+  `local/` are made from the decoys in `fake/`. Concurrent runs of
+  `mir4ge-init` then take turns, if the filesystem supports `flock` on
+  directories. If `flock` is missing or a lock fails, the script warns
+  and does not keep runs apart: run one initializer at a time.
+  The script writes every file first and then renames them into place
+  one after the other. A run that fails leaves the previous files; one
+  cut short between two renames leaves no `local/.initialized`, so the
+  next run generates everything again. A new file keeps the owner, group,
+  mode and ACL of the file it replaces; where it cannot, only its owner
+  may read it. Hard links keep pointing to the old files. Wait for
+  initialization to finish before reloading nginx so the decoys and
+  their canaries match.
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
   2 to 5 random paths of different shapes that are in no public rule list,
   plus `robots.txt` lines and hidden links that lead to them (paste
