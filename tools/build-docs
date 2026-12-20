@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Build the static reference with Python 3 and Pandoc 3. Use --check to detect drift."""
+import argparse
+import html
+from pathlib import Path
+import re
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+output = root / "docs/configuration.html"
+files = ("examples/nginx.conf", "conf/http.conf", "conf/server.conf", "examples/static-site.conf")
+escape = html.escape
+
+
+def read(path):
+    return (root / path).read_text(encoding="utf-8")
+
+
+def registrations(table):
+    source = read("src/ngx_http_mir4ge_module.c")
+    marker = "ngx_http_mir4ge_" + table + "[] = {"
+    _, found, rest = source.partition(marker)
+    block, closed, _ = rest.partition("\n};")
+    if not found or not closed:
+        raise SystemExit(f"Could not locate the {table} table in the C module")
+    names = set(re.findall(r'ngx_string\("(mir4ge\w*)"\)', block))
+    if not names:
+        raise SystemExit(f"Could not read the {table} table in the C module")
+    return names
+
+
+def check_entries(kind, entries, table):
+    names = registrations(table)
+    if names != entries:
+        raise SystemExit(f"{kind} in C and README.md differ: {sorted(names ^ entries)}")
+
+
+def reference():
+    doc = read("README.md")
+    start = doc.index("\n## Directives\n")
+    markdown = doc[start:doc.index("\n## Development\n", start)]
+    variables = markdown.split("\n## Variables\n")[1].split("\n## ", 1)[0]
+    check_entries("Variables", set(re.findall(r"^- `\$(mir4ge\w*)`", variables, re.M)), "vars")
+    body = subprocess.run(
+        ["pandoc", "-f", "gfm-raw_html", "-t", "html5", "--wrap=none",
+         "--syntax-highlighting=none", "--sandbox"],
+        input=markdown, text=True, capture_output=True, check=True
+    ).stdout
+    # Split rendered headings so examples containing Markdown headings stay intact.
+    parts = re.split(r'^<h[23] id="([\w-]+)">([^<]+)</h[23]>$', body, flags=re.M)
+    sections = list(zip(parts[1::3], parts[2::3], parts[3::3]))
+    check_entries("Directives", {key for key, _, _ in sections if key.startswith("mir4ge")}, "commands")
+    return sections
+
+
+def build():
+    index = read("docs/index.html")
+    header = index[index.index('  <header'):index.index('  <main>')]
+    header = header.replace('href="#', 'href="./#').replace('href="configuration.html"', 'aria-current="page" href="configuration.html"')
+    footer = index[index.index('  <footer'):]
+    groups = {"Configuration": [], "Directives": [], "Reference": [], "Examples": []}
+    pages = []
+    ids = set()
+
+    def add(group, key, label, content):
+        if key in ids:
+            raise SystemExit(f"Duplicate topic: {key}")
+        ids.add(key)
+        groups[group].append(f'<a href="#{key}">{escape(label)}</a>')
+        pages.append(f'<article id="{key}"><div class="label"><i></i>{group}</div>'
+                     f'<h2><a href="#{key}">{escape(label)}</a></h2>\n{content.strip()}\n</article>')
+
+    add("Configuration", "overview", "Getting started", read("tools/docs/overview.html"))
+    for key, label, body in reference():
+        if key == "directives" and not body.strip():
+            continue
+        if key.startswith("mir4ge"):
+            # Align metadata under the syntax even on narrow screens.
+            body = re.sub(r"\s+default: ", "\nDefault: ", body, count=1)
+            body = body.replace("\ncontext: ", "\nContext: ", 1)
+            add("Directives", key, label, body)
+        else:
+            add("Reference", key, label, body)
+    for path in files:
+        key = path.split("/")[1].split(".")[0] + "-conf"
+        add("Examples", key, path, '<div class="cmd"><pre><code>' + escape(read(path)) +
+            '</code></pre><button type="button">Copy</button></div>')
+    toc = "\n".join(f'<div><h2>{name}</h2>{"".join(links)}</div>' for name, links in groups.items())
+    template = read("tools/docs/layout.html")
+    return (template.replace("{{header}}", header).replace("{{footer}}", footer)
+            .replace("{{toc}}", toc).replace("{{articles}}", "\n".join(pages)))
+
+
+if __name__ == "__main__":
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--check", action="store_true")
+    check = args.parse_args().check
+    page = build()
+    if check:
+        if not output.exists() or read(output) != page:
+            raise SystemExit("Configuration reference is stale. Run ./tools/build-docs")
+    else:
+        output.write_text(page, encoding="utf-8")
+    print(f"Configuration reference verified ({page.count('<article ')} topics)")
