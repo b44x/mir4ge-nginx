@@ -19,10 +19,14 @@ By Michell Hoduń ([b4x](https://github.com/b44x)).
 
 ## Quick start
 
-Try it with Docker (amd64 and arm64):
+Start the example on localhost (amd64 or arm64). Run the curl commands
+in a second terminal.
 
 ```sh
-docker run --rm -p 8080:80 ghcr.io/b44x/mir4ge-nginx:edge
+docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:edge
+```
+
+```sh
 curl -i http://127.0.0.1:8080/        # 200
 curl -i http://127.0.0.1:8080/.env    # a decoy, and you are banned
 curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
@@ -530,19 +534,27 @@ log line of a request that carried a canary has `canary=yes` after
 `banned=`: check log parsers anchored at the end of the line or expecting
 `banned=yes rule=`.
 
-Going back to 0.1.3: it refuses `name=` on traps and the new variables, so
-nginx would not start. Before starting it, remove them from the files
-`mir4ge-init` wrote, in the mir4ge directory:
+### Rolling back to 0.1.3
 
-```sh
-sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
-```
+Prepare the configuration **before restarting nginx with 0.1.3**. The old
+module rejects the new trap names, variables and tarpit overflow option.
 
-and use 0.1.3's own `http.conf`, `server.conf` and `rules/` (the image
-brings them, unless the whole directory is a volume); take out
-`overflow=` from `mir4ge_tarpit` and any `include` of `static-site.conf`,
-which 0.1.3 does not have. Secret traps, canaries and the breadcrumb keep
-working.
+1. In the mir4ge directory, remove trap names from the generated files.
+
+   ```sh
+   sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
+   ```
+
+2. Restore `http.conf`, `server.conf` and `rules/` from 0.1.3. The old
+   image provides them unless a volume covers the whole directory.
+3. In custom configuration files, remove `name=` from `mir4ge_trap`,
+   `overflow=` from `mir4ge_tarpit` and any include of `static-site.conf`.
+   Remove `$mir4ge_ban_state` and `$mir4ge_canary_hit` from your own
+   `log_format` directives and any other references to these variables.
+4. Check the prepared configuration with `nginx -t` using the 0.1.3 module
+   or image before starting the service.
+
+Secret traps, canaries and the breadcrumb keep working on 0.1.3.
 
 ## Memory and performance
 
