@@ -653,15 +653,19 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     if (ctx->status != NGX_HTTP_MIR4GE_ST_NONE) {
 
         /*
-         * Judged already.  If that was in a dry run or with another zone,
-         * a location that enforces this zone still stops the clients this
-         * zone has banned: a "try_files ... /index.php" from a location
-         * under observation must not take them to the application.  Once
+         * Judged already.  If that was in a dry run, with another zone or
+         * by a location that let the client in (mir4ge_allow), a location
+         * that enforces this zone still stops the clients this zone has
+         * banned, unless its own mir4ge_allow lets them in: a "try_files
+         * ... /index.php" from a location under observation, or trusting
+         * its client, must not take them to the application.  Once
          * refused, the way on to the error page is not judged again.
+         * Without ctx->lcf the client was let in or has no IP address.
          */
 
-        if (ctx->lcf && !lcf->dry_run && !ctx->refuse
-            && (ctx->lcf->dry_run || ctx->lcf->shm_zone != lcf->shm_zone)
+        if (!lcf->dry_run && !ctx->refuse
+            && (ctx->lcf == NULL || ctx->lcf->dry_run
+                || ctx->lcf->shm_zone != lcf->shm_zone)
             && ngx_http_mir4ge_banned_here(r, lcf, key, &key_len, &score))
         {
             ngx_http_mir4ge_log(r, (ctx->canary == NGX_HTTP_MIR4GE_CANARY_HIT)

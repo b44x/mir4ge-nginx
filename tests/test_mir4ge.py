@@ -1351,6 +1351,27 @@ class ErrorPages(unittest.TestCase):
         for path in ("/observe/zzz", "/zone2/zzz"):
             self.assertEqual(request(ERRPAGE, path, ip)[::2], (200, b"app\n"))
 
+    def test_trusted_on_the_way_only(self):
+        # mir4ge_allow of the location asked for does not reach the one an
+        # internal redirect takes the request to: its own list decides, as
+        # when the client asks for it
+        ip = self.banned()
+        self.assertEqual(request(ERRPAGE, "/trusted/zzz", ip)[0], 403)
+        states = [state_of(l) for l in log_lines("state.log", ip)]
+        self.assertEqual(states[-1][:4], ["403", "ban", "10", "active"])
+        self.app_quiet_for(ip)
+
+        # trusted there too: let in
+        self.assertEqual(request(ERRPAGE, "/trusted2/zzz", ip)[::2],
+                         (200, b"app\n"))
+
+        # clients this zone did not ban go on, unscored
+        ip = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/trusted/zzz", ip)[::2],
+                         (200, b"app\n"))
+        self.assertEqual(state_of(log_lines("state.log", ip)[-1])[:4],
+                         ["200", "allow", "0", "-"])
+
     def test_refused_there_once_with_the_sites_error_page(self):
         ip = self.banned()
         for path in ("/observe2/zzz", "/observe3/zzz"):
@@ -2419,6 +2440,212 @@ class Init(unittest.TestCase):
                 self.assertEqual(traps, [] if trap is None else [
                     "mir4ge_trap = %s score=1000 name=breadcrumb;" % trap,
                     "mir4ge_trap %s/ score=1000 name=breadcrumb;" % trap])
+
+    def assert_one_run(self, d):
+        """The decoy, its canaries and breadcrumb, the secret traps and the
+        robots.txt and links that show them come from one and the same run,
+        with nothing half written or left over."""
+        env = slurp(os.path.join(d, "fake/env.txt"))
+        self.assertNotEqual(env.encode(), fake("env.txt"))
+        secrets = {t for t in re.findall(r"[A-Za-z0-9]{16,}", env)
+                   if re.search(r"\d", t) and re.search(r"[A-Za-z]", t)}
+        canary = re.search(r'^mir4ge_sig "\(\?-i\)([^"]+)" name=canary '
+                           r'score=1000;$',
+                           slurp(os.path.join(d, "local/canaries.conf")), re.M)
+        self.assertEqual(set(canary.group(1).split("|")), secrets)
+
+        crumb = re.search(r"^(?:TELESCOPE_PATH=|ADMIN_PATH=/|DJANGO_ADMIN_URL=)"
+                          r"([a-z]+-[a-z0-9]{5,9})/?$", env, re.M).group(1)
+        self.assertIn("mir4ge_trap = /%s score=1000 name=breadcrumb;" % crumb,
+                      slurp(os.path.join(d, "local/breadcrumbs.conf")))
+
+        traps = re.findall(r"^mir4ge_trap (\S+) score=1000 name=secret;$",
+                           slurp(os.path.join(d, "local/secret-traps.conf")),
+                           re.M)
+        self.assertTrue(traps)
+        shown = [t + "/" for t in traps]
+        self.assertEqual(re.findall(r"^Disallow: (\S+)$", slurp(
+            os.path.join(d, "local/robots.txt")), re.M), shown)
+        self.assertEqual(re.findall(r'href="([^"]+)"', slurp(
+            os.path.join(d, "local/hidden-links.html"))), shown)
+        branch = re.search(r'\[branch "(\w+)"\]', slurp(
+            os.path.join(d, "fake/git-config.txt"))).group(1)
+        self.assertEqual(slurp(os.path.join(d, "fake/git-HEAD.txt")),
+                         "ref: refs/heads/%s\n" % branch)
+
+        left = [f for sub in ("local", "fake")
+                for f in os.listdir(os.path.join(d, sub))
+                if f.endswith((".tmp", ".new", ".merged"))]
+        self.assertEqual(left, [])
+
+    def test_runs_at_once_agree(self):
+        # containers sharing the directory may start at the same time
+        script = os.path.join(ROOT, "tools", "mir4ge-init")
+        env = dict(os.environ, MIR4GE_FORCE="0")
+        for attempt in range(8):
+            prefix = make_prefix()
+            self.addCleanup(shutil.rmtree, prefix, True)
+            d = os.path.join(prefix, "conf/mir4ge")
+            runs = [subprocess.Popen(["sh", script, d], env=env,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, text=True)
+                    for _ in range(6)]
+            for p in runs:
+                err = p.communicate(timeout=60)[1]
+                self.assertEqual(p.returncode, 0, err)
+            with self.subTest(attempt=attempt):
+                self.assert_one_run(d)
+                # one run made trap paths, the others found them
+                shown = re.findall(r"^Disallow: (\S+)$", slurp(
+                    os.path.join(d, "local/robots.txt")), re.M)
+                self.assertEqual(slurp(os.path.join(
+                    d, "local/robots-paths")).split(), shown)
+
+    def test_files_keep_their_mode(self):
+        # canaries.conf and the decoys hold the secrets: a mode given to
+        # keep them from other local users stays, rewritten or made anew
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+        names = ("local/canaries.conf", "local/breadcrumbs.conf",
+                 "local/secret-traps.conf", "fake/env.txt",
+                 "fake/git-config.txt")
+        for name in names:
+            self.assertEqual(os.stat(os.path.join(d, name)).st_mode & 0o777,
+                             0o644)
+            os.chmod(os.path.join(d, name), 0o600)
+        for force in (False, True):
+            self.init(d, force=force)
+            for name in names:
+                with self.subTest(force=force, name=name):
+                    self.assertEqual(
+                        os.stat(os.path.join(d, name)).st_mode & 0o777, 0o600)
+        self.assert_one_run(d)
+
+    def test_runs_sharing_fake_and_local_only_agree(self):
+        # two volumes, fake/ and local/, shared by containers that each have
+        # a mir4ge directory of their own
+        script = os.path.join(ROOT, "tools", "mir4ge-init")
+        env = dict(os.environ, MIR4GE_FORCE="0")
+        for attempt in range(8):
+            prefix = make_prefix()
+            self.addCleanup(shutil.rmtree, prefix, True)
+            shared = os.path.join(prefix, "shared")
+            os.makedirs(os.path.join(shared, "local"))
+            shutil.move(os.path.join(prefix, "conf/mir4ge/fake"),
+                        os.path.join(shared, "fake"))
+            dirs = []
+            for i in range(3):
+                d = os.path.join(prefix, "container%d" % i)
+                os.makedirs(d)
+                for sub in ("fake", "local"):
+                    os.symlink(os.path.join(shared, sub), os.path.join(d, sub))
+                dirs.append(d)
+            runs = [subprocess.Popen(["sh", script, d], env=env,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, text=True)
+                    for d in dirs for _ in range(2)]
+            for p in runs:
+                err = p.communicate(timeout=60)[1]
+                self.assertEqual(p.returncode, 0, err)
+            with self.subTest(attempt=attempt):
+                self.assert_one_run(dirs[0])
+                shown = re.findall(r"^Disallow: (\S+)$", slurp(
+                    os.path.join(shared, "local/robots.txt")), re.M)
+                self.assertEqual(slurp(os.path.join(
+                    shared, "local/robots-paths")).split(), shown)
+
+    def fake_tools(self, **scripts):
+        """A directory to put first on PATH, holding these commands."""
+        d = tempfile.mkdtemp(prefix="mir4ge-bin-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, body in scripts.items():
+            with open(os.path.join(d, name), "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(os.path.join(d, name), 0o755)
+        return d
+
+    def init_with_path(self, d, path, force=False):
+        env = dict(os.environ, MIR4GE_FORCE="1" if force else "0", PATH=path)
+        return subprocess.run(["/bin/sh", os.path.join(ROOT, "tools",
+                                                       "mir4ge-init"), d],
+                              capture_output=True, text=True, env=env,
+                              timeout=60)
+
+    def test_warns_without_flock(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        bare = tempfile.mkdtemp(prefix="mir4ge-path-")
+        self.addCleanup(shutil.rmtree, bare, True)
+        for src in ("/usr/local/bin", "/usr/bin", "/bin"):
+            for name in os.listdir(src) if os.path.isdir(src) else ():
+                link = os.path.join(bare, name)
+                if name != "flock" and not os.path.lexists(link):
+                    os.symlink(os.path.join(src, name), link)
+        p = self.init_with_path(d, bare)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("mir4ge-init: flock not found", p.stderr)
+        self.assert_one_run(d)
+
+    def test_modes_never_widen_when_copying_fails(self):
+        # cp -p fails where the owner cannot be kept; cp may fail as well
+        real = shutil.which("cp")
+        modes = {"local/canaries.conf": 0o600, "local/secret-traps.conf": 0o640,
+                 "fake/env.txt": 0o600, "local/robots.txt": 0o644}
+        for case, body, same in (
+                ("cp -p fails", 'case $1 in -p) exit 1;; esac\n'
+                                'exec %s "$@"\n' % real, True),
+                ("cp fails", "exit 1\n", False)):
+            with self.subTest(case=case):
+                prefix = make_prefix()
+                self.addCleanup(shutil.rmtree, prefix, True)
+                d = os.path.join(prefix, "conf/mir4ge")
+                self.init(d)
+                for name, mode in modes.items():
+                    os.chmod(os.path.join(d, name), mode)
+                tools = self.fake_tools(cp=body)
+                p = self.init_with_path(d, tools + ":" + os.environ["PATH"],
+                                        force=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                for name, mode in modes.items():
+                    got = os.stat(os.path.join(d, name)).st_mode & 0o777
+                    if same:
+                        self.assertEqual(got, mode, name)
+                    self.assertEqual(got & ~mode, 0,
+                                     "%s: %o, wider than %o" % (name, got, mode))
+                self.assert_one_run(d)
+
+    def test_a_failed_run_changes_nothing(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+        names = ("fake/env.txt", "fake/git-config.txt",
+                 "local/secret-traps.conf", "local/canaries.conf")
+        before = {n: slurp(os.path.join(d, n)) for n in names}
+
+        # new decoy secrets written, then the shuffle fails
+        tools = self.fake_tools(cat='for a; do case $a in *.tmp.new) exit 1;;'
+                                    ' esac; done\nexec %s "$@"\n'
+                                    % shutil.which("cat"))
+        p = self.init_with_path(d, tools + ":" + os.environ["PATH"], force=True)
+        self.assertNotEqual(p.returncode, 0)
+        for n in names:
+            self.assertEqual(slurp(os.path.join(d, n)), before[n], n)
+
+        # what it left holds the new secrets: for the owner alone
+        left = [f for f in os.listdir(os.path.join(d, "fake"))
+                if f.endswith(".tmp.new")]
+        self.assertTrue(left)
+        for f in left:
+            self.assertEqual(os.stat(os.path.join(d, "fake", f)).st_mode
+                             & 0o077, 0, f)
+
+        # the next run is not bothered by it
+        self.init(d, force=True)
+        self.assert_one_run(d)
 
     def run_init(self, d, robots):
         return subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"),
