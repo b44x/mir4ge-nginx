@@ -237,12 +237,18 @@ mir4ge_allow address | CIDR;
 context: http, server, location
 ```
 
-Clients that are never scored nor banned: your monitoring, your office, your
-own authorized pentests.
+Use this list to exempt trusted clients from scoring and ban enforcement
+in this location. Examples include monitoring systems and authorized testers.
 
-There is no unban command. To let a banned client in at once, add it here
-and reload: its ban stays in the zone but is no longer looked at, and
-expires after `ban=`. Bans survive a reload; a restart clears them all.
+If `try_files` internally redirects an exempt client to `@app`, the
+allowlist in effect at `@app` determines whether an existing ban applies.
+If `@app` enforces the ban and the client is absent from its list, nginx
+applies the target's `mir4ge_action` (403 with the default `deny`).
+The redirect does not score the request again.
+
+There is no unban command. To restore access, allow the client in each
+relevant location and reload nginx. The ban stays in the zone until it
+expires after `ban=`. A restart clears all bans.
 
 ### mir4ge_action
 
@@ -409,8 +415,25 @@ look different from a real site:
 - **Unique decoys.** `mir4ge-init` writes decoys with random, plausible
   values (a Laravel, Node or Django `.env`, a matching `.git/config` and
   `.git/HEAD`), keys in random order and an old modification time. The
-  Docker image runs it at the first start of each container. The decoys
-  in the repository are only a fallback.
+  Docker image runs it at every start. Once `local/.initialized` exists,
+  the script reuses the decoys unless you set `MIR4GE_FORCE=1`.
+  The repository includes fallback decoys.
+- **Shared volumes.** Share the whole mir4ge directory, or both `fake/`
+  and `local/`, never just one of them: the canaries and secret traps in
+  `local/` are made from the decoys in `fake/`. Concurrent runs of
+  `mir4ge-init` then take turns, if the filesystem supports `flock` on
+  directories. If `flock` is missing or a lock fails, the script warns
+  and does not keep runs apart: run one initializer at a time.
+  The script writes every file first and then renames them into place
+  one after the other. Each rename is atomic; replacing the whole set is
+  not. A run that fails before the renames leaves the previous files. A
+  failure during the renames can leave a partly replaced set and no
+  `local/.initialized`; the next run then generates everything again and
+  repairs it. After any error, run `mir4ge-init` again until it finishes
+  without one, then `nginx -t`, and only then reload nginx. A new file
+  keeps the owner, group, mode and ACL of the file it replaces; where it
+  cannot, only its owner may read it. Hard links keep pointing to the
+  old files.
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
   2 to 5 random paths of different shapes that are in no public rule list,
   plus `robots.txt` lines and hidden links that lead to them (paste

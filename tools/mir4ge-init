@@ -118,7 +118,84 @@ if [ -n "$ROBOTS" ]; then
 fi
 
 umask 022
-mkdir -p "$LOCAL"
+
+# Runs on the same files take turns: containers sharing them may start at
+# once, and two runs together would fail, or mix the decoy of one with the
+# canaries and trap paths of the other.  flock (util-linux, BusyBox) locks
+# fake/, then local/: the directories themselves, the same for every run
+# whether the mir4ge directory is shared or only these two (a lock file two
+# runs make at once is not one lock on every file system).  local/ is made
+# under the lock of fake/.  The locks go with the process, however it ends.
+if command -v flock >/dev/null 2>&1; then
+    exec 8<"$DIR/fake"
+    flock 8 || echo "mir4ge-init: no lock on $DIR/fake, runs at the same" \
+                    "time are not kept apart" >&2
+    mkdir -p "$LOCAL"
+    exec 9<"$LOCAL"
+    flock 9 || echo "mir4ge-init: no lock on $LOCAL, runs at the same time" \
+                    "are not kept apart" >&2
+else
+    echo "mir4ge-init: flock not found, runs at the same time are not" \
+         "kept apart" >&2
+    mkdir -p "$LOCAL"
+fi
+
+# Files are written next to where they go and renamed into place: nginx,
+# reloaded meanwhile, reads the old file or the new one, never half of one.
+# A file is never readable by more than the one it replaces (canaries.conf
+# and the decoys hold the secrets).  The mode alone does not say who that
+# is: the owner, the group and an ACL do too.  So a new file keeps all of
+# them (cp -p), and where it does not, as cp -p may fail, or keep the mode
+# but not the owner, group or ACL without a word (BusyBox), it is for its
+# owner alone.  ACLs are compared with getfacl, which comes with setfacl,
+# and are otherwise seen where ls marks them with "+" (GNU, BSD).  Callers
+# write the whole file.  Ending in .tmp, none is taken by "include
+# local/*.conf".
+access() {  # access FILE: its owner, group and ACL, as far as we can tell
+    ls -ldn -- "$1" | awk '{ print $3, $4, substr($1, 11, 1) == "+" }'
+    ! command -v getfacl >/dev/null 2>&1 || getfacl -cn -- "$1" 2>/dev/null || :
+}
+
+tmp() {     # tmp FILE: prints FILE.tmp
+    rm -f "$1.tmp"
+    if [ -f "$1" ]; then
+        if ! cp -p "$1" "$1.tmp" 2>/dev/null \
+                || [ "$(access "$1")" != "$(access "$1.tmp")" ]; then
+            rm -f "$1.tmp"
+            (umask 077; : > "$1.tmp")
+            chmod go= "$1.tmp"
+        fi
+    fi
+    printf '%s.tmp\n' "$1"
+}
+
+put() {     # put FILE: FILE.tmp in its place
+    mv -f "$1.tmp" "$1"
+}
+
+# What a run writes, in the order it goes in place (commit).  A run puts
+# nothing in place before it has written everything; then the renames come
+# one after the other, with no local/.initialized meanwhile: a run cut short
+# between two of them leaves none, and the next run makes everything again.
+FILES="local/robots-paths local/secret-traps.conf local/robots.txt
+       local/hidden-links.html fake/env.txt fake/git-config.txt
+       fake/git-HEAD.txt local/canaries.conf local/breadcrumbs.conf"
+
+commit() {  # what this run wrote, in its place
+    for _f in $FILES; do
+        [ ! -e "$DIR/$_f.tmp" ] || put "$DIR/$_f"
+    done
+}
+
+# What a run cut short left behind, never in place (some of it with new
+# decoy secrets): no run puts it in place.  Only what is there is touched,
+# so a fake/ mounted read-only is fine.
+for _f in $FILES; do
+    for _l in "$DIR/$_f.tmp" "$DIR/$_f.tmp.new"; do
+        [ ! -e "$_l" ] || rm -f "$_l"
+    done
+done
+[ ! -e "$LOCAL/robots.merged" ] || rm -f "$LOCAL/robots.merged"
 
 GENERATE=1
 if [ -e "$LOCAL/.initialized" ] && [ "${MIR4GE_FORCE:-0}" != 1 ]; then
@@ -163,8 +240,11 @@ crumb() {
 }
 
 # Keys in random order: blocks after the first one, or the lines after the
-# first one of a file without blocks.
+# first one of a file without blocks.  In place: FILE is one of tmp's.  The
+# working copy holds the secrets too: it is for its owner alone.
 shuffle() { # shuffle FILE
+    rm -f "$1.new"
+    (umask 077
     awk -v seed="$(num 1 2147483646)" '
         BEGIN { srand(seed); RS = "" }
         { b[++n] = $0 }
@@ -181,8 +261,9 @@ shuffle() { # shuffle FILE
                 }
                 for (i = 1; i <= n; i++) { print b[i]; if (i < n) print "" }
             }
-        }' "$1" > "$1.new"
-    mv "$1.new" "$1"
+        }' "$1" > "$1.new")
+    cat "$1.new" > "$1"
+    rm -f "$1.new"
 }
 
 WORDS="admin staging internal backup private panel dbadmin legacy reports
@@ -214,7 +295,7 @@ crumb=$(crumb)
 case $(pick laravel node django) in
 
 laravel)
-    cat > "$DIR/fake/env.txt" <<EOF
+    cat > "$(tmp "$DIR/fake/env.txt")" <<EOF
 APP_NAME=$app
 APP_ENV=production
 APP_KEY=base64:$(head -c 32 /dev/urandom | base64 | tr -d '\n')
@@ -250,7 +331,7 @@ EOF
     ;;
 
 node)
-    cat > "$DIR/fake/env.txt" <<EOF
+    cat > "$(tmp "$DIR/fake/env.txt")" <<EOF
 NODE_ENV=production
 PORT=$(pick 3000 4000 5000 8080)
 DATABASE_URL=postgres://${app}:$db_pass@$db_host:5432/${app}_prod
@@ -268,7 +349,7 @@ EOF
     ;;
 
 django)
-    cat > "$DIR/fake/env.txt" <<EOF
+    cat > "$(tmp "$DIR/fake/env.txt")" <<EOF
 DJANGO_SETTINGS_MODULE=$app.settings.production
 DJANGO_SECRET_KEY=$(rand 50 'A-Za-z0-9!@#%^&*(_=+)-')
 DJANGO_DEBUG=False
@@ -284,11 +365,12 @@ DJANGO_ADMIN_URL=$crumb/
 EOF
     ;;
 esac
-shuffle "$DIR/fake/env.txt"
+shuffle "$DIR/fake/env.txt.tmp"
+stamp "$DIR/fake/env.txt.tmp"
 
 branch=$(pick main master)
 
-cat > "$DIR/fake/git-config.txt" <<EOF
+cat > "$(tmp "$DIR/fake/git-config.txt")" <<EOF
 [core]
 	repositoryformatversion = 0
 	filemode = true
@@ -302,8 +384,7 @@ cat > "$DIR/fake/git-config.txt" <<EOF
 	merge = refs/heads/$branch
 EOF
 
-stamp "$DIR/fake/env.txt"
-stamp "$DIR/fake/git-config.txt"
+stamp "$DIR/fake/git-config.txt.tmp"
 
 
 # --- secret traps -------------------------------------------------------------
@@ -330,27 +411,31 @@ done
     for p in $paths; do
         echo "mir4ge_trap ${p%/} score=1000 name=secret;"
     done
-} > "$LOCAL/secret-traps.conf"
+} > "$(tmp "$LOCAL/secret-traps.conf")"
 
 {
     echo "User-agent: *"
     for p in $paths; do
         echo "Disallow: $p"
     done
-} > "$LOCAL/robots.txt"
+} > "$(tmp "$LOCAL/robots.txt")"
 
 {
     for p in $paths; do
         echo "<a href=\"$p\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"display:none\">admin</a>"
     done
-} > "$LOCAL/hidden-links.html"
+} > "$(tmp "$LOCAL/hidden-links.html")"
 
 # every trap path ever written, so --robots can take old ones out again
-for p in $paths; do
-    echo "$p"
-done >> "$LOCAL/robots-paths"
-
-: > "$LOCAL/.initialized"
+# (written whole, from the file it replaces, like every file tmp gives)
+{
+    if [ -f "$LOCAL/robots-paths" ]; then
+        cat "$LOCAL/robots-paths" || exit 1
+    fi
+    for p in $paths; do
+        echo "$p"
+    done
+} > "$(tmp "$LOCAL/robots-paths")"
 }
 
 
@@ -441,20 +526,17 @@ upgrade_secret_traps() {
     _old='^mir4ge_trap \(/[^ ;]*[^/ ;]\)/\{0,1\}\( score=1000\)\{0,1\};$'
     grep -q "$_old" "$LOCAL/secret-traps.conf" || return 0
     sed "s|$_old|mir4ge_trap \\1 score=1000 name=secret;|" \
-        "$LOCAL/secret-traps.conf" > "$LOCAL/secret-traps.new"
-    cat "$LOCAL/secret-traps.new" > "$LOCAL/secret-traps.conf"
-    rm -f "$LOCAL/secret-traps.new"
+        "$LOCAL/secret-traps.conf" > "$(tmp "$LOCAL/secret-traps.conf")"
     echo "mir4ge-init: secret traps now ban at once, named trap:secret"
 }
 
 # .git/HEAD names the branch .git/config does
-git_head() {
-    _b=$(sed -n 's/^\[branch "\(.*\)"\]$/\1/p' "$DIR/fake/git-config.txt" \
-             | head -1)
+git_head() {    # git_head CONFIG
+    _b=$(sed -n 's/^\[branch "\(.*\)"\]$/\1/p' "$1" | head -1)
     _h="ref: refs/heads/${_b:-main}"
     [ "$(cat "$DIR/fake/git-HEAD.txt" 2>/dev/null)" = "$_h" ] && return 0
-    printf '%s\n' "$_h" > "$DIR/fake/git-HEAD.txt"
-    touch -r "$DIR/fake/git-config.txt" "$DIR/fake/git-HEAD.txt"
+    printf '%s\n' "$_h" > "$(tmp "$DIR/fake/git-HEAD.txt")"
+    touch -r "$1" "$DIR/fake/git-HEAD.txt.tmp"
 }
 
 # The random secrets of the decoy: runs of 16 or more letters and digits,
@@ -462,9 +544,15 @@ git_head() {
 # every header, so an API key sent as a bearer token or a password in a
 # query string gives the thief away; as they are written, since whoever
 # uses a key copies it exactly ("(?-i)": see secret()).
-canaries() {
-    _t=$(grep -oE '[A-Za-z0-9]{16,}' "$DIR/fake/env.txt" \
-             | grep '[0-9]' | grep '[A-Za-z]' | sort -u | tr '\n' '|')
+# A decoy that cannot be read stops the run (grep: 2): canaries.conf
+# without a signature would let every thief in, and nobody would know.
+canaries() {    # canaries ENV
+    _t=$(grep -oE '[A-Za-z0-9]{16,}' "$1") || [ $? -eq 1 ] || {
+        echo "mir4ge-init: cannot read $1, nothing changed" >&2
+        exit 1
+    }
+    _t=$(printf '%s\n' "$_t" | grep '[0-9]' | grep '[A-Za-z]' | sort -u \
+             | tr '\n' '|')
     _t=${_t%|}
     [ -e "$LOCAL/canaries.conf" ] || _new=1
     {
@@ -474,7 +562,7 @@ canaries() {
         if [ -n "$_t" ]; then
             echo "mir4ge_sig \"(?-i)$_t\" name=canary score=1000;"
         fi
-    } > "$LOCAL/canaries.conf"
+    } > "$(tmp "$LOCAL/canaries.conf")"
     if [ -n "${_new:-}" ] && [ "$GENERATE" = 0 ]; then
         echo "mir4ge-init: wrote $LOCAL/canaries.conf"
     fi
@@ -484,13 +572,13 @@ canaries() {
 # every path it begins.  Only a value of 8 to 64 characters with a letter
 # and a digit that nginx can take as it is, as mir4ge-init writes them:
 # a short hand-edited value (/v2, /admin) gets no trap.
-breadcrumbs() {
+breadcrumbs() { # breadcrumbs ENV
     _c=$(awk -F= '
         $1 ~ /^(TELESCOPE_PATH|ADMIN_PATH|DJANGO_ADMIN_URL)$/ && NF == 2 {
             v = $2; sub(/^\/+/, "", v); sub(/\/+$/, "", v)
             if (v ~ /^[A-Za-z0-9][A-Za-z0-9_-]+$/ && length(v) >= 8 \
                 && length(v) <= 64 && v ~ /[0-9]/ && v ~ /[A-Za-z]/) print v
-        }' "$DIR/fake/env.txt" | head -1)
+        }' "$1" | head -1)
     {
         echo "# Written by mir4ge-init from fake/env.txt: keep this file private."
         echo "# A path only the decoy names: asking for it bans at once."
@@ -498,24 +586,31 @@ breadcrumbs() {
             echo "mir4ge_trap = /$_c score=1000 name=breadcrumb;"
             echo "mir4ge_trap /$_c/ score=1000 name=breadcrumb;"
         fi
-    } > "$LOCAL/breadcrumbs.conf"
+    } > "$(tmp "$LOCAL/breadcrumbs.conf")"
 }
 
 
 if [ "$GENERATE" = 1 ]; then
     generate
+    git_head "$DIR/fake/git-config.txt.tmp"
+    canaries "$DIR/fake/env.txt.tmp"
+    breadcrumbs "$DIR/fake/env.txt.tmp"
+    rm -f "$LOCAL/.initialized"
+    commit
+    : > "$LOCAL/.initialized"
 else
     # as robots.txt shows them: with the final "/"
     paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*[^/ ;]\)\/\{0,1\}[ ;].*$/\1\//p' \
                 "$LOCAL/secret-traps.conf" | tr '\n' ' ')
-    [ -e "$LOCAL/robots-paths" ] || for p in $paths; do echo "$p"; done \
-        > "$LOCAL/robots-paths"
+    if [ ! -e "$LOCAL/robots-paths" ]; then
+        for p in $paths; do echo "$p"; done > "$(tmp "$LOCAL/robots-paths")"
+    fi
     upgrade_secret_traps
+    git_head "$DIR/fake/git-config.txt"
+    canaries "$DIR/fake/env.txt"
+    breadcrumbs "$DIR/fake/env.txt"
+    commit
 fi
-
-git_head
-canaries
-breadcrumbs
 
 if [ -n "$ROBOTS" ]; then
     merge_robots
