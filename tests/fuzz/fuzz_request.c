@@ -33,8 +33,16 @@
 #define FZ_PAD_VALUE   2
 #define FZ_PAD_HEADERS 3
 
+/* a decoy secret, last as mir4ge-init's local/canaries.conf comes */
+#define FZ_CANARY      "Cnry7Tok3nAbcdEfgh9Zq"
+#define FZ_CANARY2     "Zx9Second7CanaryTokQ"
 
-static ngx_http_mir4ge_loc_conf_t  *fz_lcf[2];      /* interpreted, JIT */
+
+/*
+ * 0: the shipped rules and a canary, 1: the same with JIT, 2: canaries
+ * first and last, and a pattern that hits its limits, 3: no rules at all
+ */
+static ngx_http_mir4ge_loc_conf_t  *fz_lcf[4];
 
 
 /*
@@ -97,6 +105,30 @@ fz_jit(ngx_http_mir4ge_loc_conf_t *lcf)
 }
 
 
+static void
+fz_add_sig(ngx_http_mir4ge_loc_conf_t *lcf, const char *directive)
+{
+    ngx_conf_t  cf;
+
+    ngx_memzero(&cf, sizeof(ngx_conf_t));
+    cf.pool = fz_conf_pool;
+    cf.temp_pool = fz_conf_pool;
+    cf.log = &fz_log;
+    cf.args = fz_tokenize(fz_conf_pool, directive);
+
+    FZ_CHECK(ngx_http_mir4ge_sig(&cf, NULL, lcf) == NGX_CONF_OK);
+}
+
+
+static void
+fz_add_canary(ngx_http_mir4ge_loc_conf_t *lcf)
+{
+    fz_add_sig(lcf, "mir4ge_sig \"" FZ_CANARY "\" name=canary score=1000;");
+    FZ_CHECK(((ngx_http_mir4ge_sig_t *) lcf->sigs->elts)
+             [lcf->sigs->nelts - 1].canary);
+}
+
+
 int
 LLVMFuzzerInitialize(int *argc, char ***argv)
 {
@@ -111,10 +143,21 @@ LLVMFuzzerInitialize(int *argc, char ***argv)
 
     fz_lcf[0] = fz_loc_conf();
     fz_load_rules(fz_lcf[0], dir);
+    fz_add_canary(fz_lcf[0]);
 
     fz_lcf[1] = fz_loc_conf();
     fz_load_rules(fz_lcf[1], dir);
+    fz_add_canary(fz_lcf[1]);
     fz_jit(fz_lcf[1]);
+
+    fz_lcf[2] = fz_loc_conf();
+    fz_add_sig(fz_lcf[2], "mir4ge_sig \"" FZ_CANARY2 "\" name=canary;");
+    fz_load_rules(fz_lcf[2], dir);
+    fz_add_sig(fz_lcf[2], "mir4ge_sig \"^(x+x+)+y$\" in=args,headers "
+                          "name=redos;");
+    fz_add_canary(fz_lcf[2]);
+
+    fz_lcf[3] = fz_loc_conf();
 
     return 0;
 }
@@ -215,6 +258,132 @@ fz_check_limits(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf,
 }
 
 
+/*
+ * What match_sig must return, worked out the slow way: every signature on
+ * every input it looks at.  Shipped patterns never fail (checked above),
+ * so a match is a match.
+ */
+
+/* 1: matched, 0: no match, -1: failed, which ends the search */
+
+static ngx_int_t
+fz_exec(ngx_http_mir4ge_sig_t *sig, ngx_str_t *s)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_regex_exec(sig->regex, s, NULL, 0);
+
+    return (rc >= 0) ? 1 : (rc == NGX_REGEX_NO_MATCHED) ? 0 : -1;
+}
+
+
+static ngx_uint_t
+fz_sig_matches(ngx_http_request_t *r, ngx_http_mir4ge_sig_t *sig,
+    ngx_str_t *uri, ngx_str_t *args)
+{
+    ngx_int_t         rc;
+    ngx_str_t         enc, dec;
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    if (sig->in & NGX_HTTP_MIR4GE_IN_URI) {
+        rc = fz_exec(sig, uri);
+        if (rc != 0) {
+            return rc > 0;
+        }
+    }
+
+    if ((sig->in & NGX_HTTP_MIR4GE_IN_ARGS) && args->len) {
+        rc = fz_exec(sig, args);
+        if (rc != 0) {
+            return rc > 0;
+        }
+    }
+
+    if (!(sig->in & NGX_HTTP_MIR4GE_IN_HEADERS)) {
+        return 0;
+    }
+
+    for (part = &r->headers_in.headers.part; part; part = part->next) {
+        h = part->elts;
+
+        for (i = 0; i < part->nelts; i++) {
+            rc = fz_exec(sig, &h[i].value);
+            if (rc != 0) {
+                return rc > 0;
+            }
+        }
+    }
+
+    /* and the credentials of "Authorization: Basic", decoded */
+
+    h = r->headers_in.authorization;
+
+    if (h && h->value.len > 6
+        && ngx_strncasecmp(h->value.data, (u_char *) "basic ", 6) == 0)
+    {
+        enc.data = h->value.data + 6;
+        enc.len = h->value.len - 6;
+
+        while (enc.len && enc.data[0] == ' ') {
+            enc.data++;
+            enc.len--;
+        }
+
+        if (enc.len && enc.len <= 4096) {
+            dec.data = ngx_pnalloc(r->pool, ngx_base64_decoded_length(enc.len));
+            FZ_CHECK(dec.data != NULL);
+
+            if (ngx_decode_base64(&dec, &enc) == NGX_OK && dec.len) {
+                return fz_exec(sig, &dec) > 0;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+static void
+fz_check_sig_order(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf,
+    ngx_str_t *uri, ngx_str_t *args, ngx_http_mir4ge_sig_t *got,
+    ngx_uint_t canary, ngx_http_mir4ge_sig_t *got_canary)
+{
+    ngx_uint_t              i, n, looked;
+    ngx_http_mir4ge_sig_t  *sig, *first, *hit;
+
+    sig = lcf->sigs ? lcf->sigs->elts : NULL;
+    n = lcf->sigs ? lcf->sigs->nelts : 0;
+    first = NULL;
+    hit = NULL;
+    looked = 0;
+
+    for (i = 0; i < n; i++) {
+        looked = looked || sig[i].canary;
+
+        if (fz_sig_matches(r, &sig[i], uri, args)) {
+            if (first == NULL) {
+                first = &sig[i];
+            }
+
+            if (hit == NULL && sig[i].canary) {
+                hit = &sig[i];
+            }
+        }
+    }
+
+    /* the first match, and the first canary that matched, whatever came
+     * before it */
+
+    FZ_CHECK(got == first);
+    FZ_CHECK(got_canary == hit);
+    FZ_CHECK(canary == (hit ? NGX_HTTP_MIR4GE_CANARY_HIT
+                        : looked ? NGX_HTTP_MIR4GE_CANARY_MISS
+                        : NGX_HTTP_MIR4GE_CANARY_NONE));
+}
+
+
 static void
 fz_check_escape(ngx_pool_t *pool, ngx_str_t *src)
 {
@@ -303,9 +472,10 @@ fz_check_key(const uint8_t *data, size_t size)
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+    u_char                       *hash;
     const uint8_t                *p, *last, *next;
     void                         *ctxs[1];
-    ngx_str_t                     fields[FZ_FIELDS_MAX], args;
+    ngx_str_t                     fields[FZ_FIELDS_MAX], args, sent;
     ngx_uint_t                    nfields, i, j, flags, pad;
     ngx_pool_t                   *pool;
     ngx_table_elt_t              *h;
@@ -315,7 +485,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ngx_http_mir4ge_zone_t        zone;
     ngx_uint_t                    lookup;
     ngx_http_variable_value_t     v;
-    ngx_http_mir4ge_sig_t        *sig;
+    ngx_http_mir4ge_sig_t        *sig, *canary;
     ngx_http_mir4ge_loc_conf_t   *lcf;
 
     if (size < 1) {
@@ -373,9 +543,32 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ctxs[0] = NULL;
     ngx_http_mir4ge_module.ctx_index = 0;
 
+    /*
+     * The query string as sent comes after the first "?" or "#" of the
+     * request line; nginx stops r.args at a "#", which the module must not.
+     */
+
     r.uri = fields[0];
+    ngx_str_null(&sent);
+    ngx_str_set(&r.unparsed_uri, "/u");
+
     if (nfields > 1) {
-        r.args = fields[1];
+        sent = fields[1];
+
+        r.unparsed_uri.len = 3 + sent.len;
+        r.unparsed_uri.data = ngx_pnalloc(pool, r.unparsed_uri.len);
+        FZ_CHECK(r.unparsed_uri.data != NULL);
+        ngx_memcpy(r.unparsed_uri.data, (flags & 2) ? "/u#" : "/u?", 3);
+        ngx_memcpy(r.unparsed_uri.data + 3, sent.data, sent.len);
+
+        r.args = sent;
+        hash = ngx_strlchr(sent.data, sent.data + sent.len, '#');
+        if (hash) {
+            r.args.len = (size_t) (hash - sent.data);
+        }
+        if (flags & 2) {
+            ngx_str_null(&r.args);
+        }
     }
 
     FZ_CHECK(ngx_list_init(&r.headers_in.headers, pool, 4,
@@ -395,6 +588,11 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             r.headers_in.user_agent = h;
         }
 
+        if (i == 3) {
+            ngx_str_set(&h->key, "Authorization");
+            r.headers_in.authorization = h;
+        }
+
         for (j = 0; i == 2 && pad == FZ_PAD_HEADERS && j < 100; j++) {
             h = ngx_list_push(&r.headers_in.headers);
             FZ_CHECK(h != NULL);
@@ -405,7 +603,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
     }
 
-    lcf = fz_lcf[flags & 1];
+    lcf = fz_lcf[(flags & 1) | ((flags >> 6) & 2)];
 
     ctx = ngx_http_mir4ge_create_ctx(&r);
     FZ_CHECK(ctx != NULL);
@@ -415,21 +613,27 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     (void) ngx_http_mir4ge_match_trap(&r, lcf->traps, &ctx->uri);
     (void) ngx_http_mir4ge_match_ua(&r, lcf->uas);
-    sig = ngx_http_mir4ge_match_sig(&r, lcf->sigs, &ctx->uri);
+    FZ_CHECK(ctx->args.len == sent.len
+             && (sent.len == 0
+                 || ngx_memcmp(ctx->args.data, sent.data, sent.len) == 0));
+
+    sig = ngx_http_mir4ge_match_sig(&r, lcf->sigs, &ctx->uri, &ctx->args,
+                                    &ctx->canary, &canary);
 
     ngx_str_null(&args);
 
-    if (r.args.len) {
-        FZ_CHECK(ngx_http_mir4ge_decode_args(&r, &args) == NGX_OK);
-        FZ_CHECK(args.len <= r.args.len);
+    if (sent.len) {
+        FZ_CHECK(ngx_http_mir4ge_decode_args(&r, &ctx->args, &args)
+                 == NGX_OK);
+        FZ_CHECK(args.len <= sent.len);
 
         /* nothing to decode: the query string comes out as it went in */
 
-        if (ngx_strlchr(r.args.data, r.args.data + r.args.len, '%') == NULL
-            && ngx_strlchr(r.args.data, r.args.data + r.args.len, '+') == NULL)
+        if (ngx_strlchr(sent.data, sent.data + sent.len, '%') == NULL
+            && ngx_strlchr(sent.data, sent.data + sent.len, '+') == NULL)
         {
-            FZ_CHECK(args.len == r.args.len
-                     && ngx_memcmp(args.data, r.args.data, args.len) == 0);
+            FZ_CHECK(args.len == sent.len
+                     && ngx_memcmp(args.data, sent.data, args.len) == 0);
         }
     }
 
@@ -441,17 +645,27 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      */
 
     lookup = fz_has(&ctx->uri, "${jndi") || fz_has(&args, "${jndi")
-             || fz_has(&r.args, "${jndi");
+             || fz_has(&sent, "${jndi");
 
     for (i = 2; i < nfields; i++) {
         lookup = lookup || fz_has(&fields[i], "${jndi");
     }
 
-    if (lookup) {
+    if (lookup && lcf->sigs) {
         FZ_CHECK(sig != NULL);
     }
 
-    fz_check_limits(&r, lcf, &ctx->uri, &args, fields, nfields);
+    /* the shipped patterns never fail; the third configuration's may */
+    if (lcf == fz_lcf[0] || lcf == fz_lcf[1]) {
+        fz_check_limits(&r, lcf, &ctx->uri, &args, fields, nfields);
+    }
+    fz_check_sig_order(&r, lcf, &ctx->uri, &args, sig, ctx->canary, canary);
+
+    if (lcf->sigs
+        && (fz_has(&ctx->uri, FZ_CANARY) || fz_has(&args, FZ_CANARY)))
+    {
+        FZ_CHECK(ctx->canary == NGX_HTTP_MIR4GE_CANARY_HIT);
+    }
 
     for (i = 0; i < nfields; i++) {
         fz_check_escape(pool, &fields[i]);
@@ -479,6 +693,15 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     FZ_CHECK(ngx_http_mir4ge_score_variable(&r, &v, 0) == NGX_OK);
     FZ_CHECK(ngx_http_mir4ge_rule_variable(&r, &v, 0) == NGX_OK);
     FZ_CHECK(v.len == sizeof("trap:") - 1 + ctx->rule->len);
+
+    ctx->canary = (flags >> 3) % 3;
+    FZ_CHECK(ngx_http_mir4ge_canary_variable(&r, &v, 0) == NGX_OK);
+    FZ_CHECK(!v.not_found && v.len == 1);
+
+    ctx->ban = (flags >> 4) % 5;
+    v.not_found = 0;
+    FZ_CHECK(ngx_http_mir4ge_ban_variable(&r, &v, 0) == NGX_OK);
+    FZ_CHECK(v.not_found == (ctx->ban == NGX_HTTP_MIR4GE_BAN_UNSET));
 
     ngx_destroy_pool(pool);
 

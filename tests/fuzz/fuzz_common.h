@@ -10,7 +10,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+/* the zone's allocations go through fz_slab_alloc_locked(), which can fail */
+#define ngx_slab_alloc_locked  fz_slab_alloc_locked
 #include "../../src/ngx_http_mir4ge_module.c"
+#undef ngx_slab_alloc_locked
+
+/* the macro renamed nginx's own declaration too */
+void *ngx_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size);
+
+static ngx_uint_t  fz_alloc_fail;
+
+void *
+fz_slab_alloc_locked(ngx_slab_pool_t *pool, size_t size)
+{
+    return fz_alloc_fail ? NULL : ngx_slab_alloc_locked(pool, size);
+}
 
 #include <ctype.h>
 #include <glob.h>

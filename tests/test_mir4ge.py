@@ -11,7 +11,9 @@ Environment:
   MIR4GE_ROOT     repository root (with rules/, fake/, tests/)
 """
 
+import contextlib
 import http.client
+import json
 import itertools
 import os
 import re
@@ -38,8 +40,11 @@ MODULE = os.environ.get("MIR4GE_MODULE",
 ROOT = os.environ.get("MIR4GE_ROOT",
                       os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE = range(18080, 18087)
-PORTS = (MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE)
+MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE, PACKS, ERRPAGE, APP = \
+    range(18080, 18090)
+STATIC = 18091                  # 18090: the Reload test starts its own
+PORTS = (MAIN, DRY, SHORT, REWRITE, TINY, RULES, BEHAVE, PACKS, ERRPAGE, APP,
+         STATIC)
 
 CLOSED = "closed"          # the server dropped the connection (444)
 RESET = "reset"            # the server reset the HTTP/2 stream
@@ -232,6 +237,12 @@ def access_lines(ip):
     return log_lines("access.log", ip)
 
 
+def state_of(line):
+    """status, $mir4ge_status, score, ban state, canary hit and rule of a
+    line of state.log"""
+    return line.split('" ', 1)[1].split()
+
+
 def wait_error_log(pattern, timeout=5):
     """Events counted in the log phase come after the answer too."""
     deadline = time.time() + timeout
@@ -244,9 +255,9 @@ def wait_error_log(pattern, timeout=5):
 
 def log_problems(logs):
     """Sanitizer reports, crashes, alerts and emergencies in nginx logs.
-    UBSan also reports a few harmless spots in the nginx core
-    (memcpy(dst, NULL, 0) in ngx_pstrdup): only reports naming mir4ge
-    count."""
+    UBSan also reports memcpy(dst, NULL, 0) in the nginx core (ngx_pstrdup
+    of an empty -g at startup), with or without mir4ge loaded: only reports
+    naming mir4ge count."""
     problems = [bad for bad in ("AddressSanitizer", "exited on signal",
                                 "[alert]", "[emerg]") if bad in logs]
     for report in re.split(r"\n(?=\S+: runtime error: )", logs)[1:]:
@@ -269,7 +280,7 @@ def fake(name):
 def make_prefix():
     prefix = tempfile.mkdtemp(prefix="mir4ge-")
     os.chmod(prefix, 0o755)      # workers run as an unprivileged user
-    for d in ("conf", "logs", "html/off", "html/deny"):
+    for d in ("conf", "logs", "html/off", "html/deny", "html/ssi"):
         os.makedirs(os.path.join(prefix, d))
 
     shutil.copytree(os.path.join(ROOT, "fake"),
@@ -279,13 +290,21 @@ def make_prefix():
     for name in ("http.conf", "server.conf"):
         shutil.copy(os.path.join(ROOT, "conf", name),
                     os.path.join(prefix, "conf/mir4ge", name))
+    shutil.copy(os.path.join(ROOT, "examples", "static-site.conf"),
+                os.path.join(prefix, "conf/mir4ge", "static-site.conf"))
     open(os.path.join(prefix, "conf/mir4ge/fake/empty.txt"), "wb").close()
 
     for path, text in (("html/index.html", "ok\n"),
                        ("html/404.html", "custom 404\n"),
                        ("html/off/index.html", "off\n"),
                        ("html/deny/index.html", "deny\n"),
-                       ("html/plainfile", "a real file\n")):
+                       ("html/plainfile", "a real file\n"),
+                       ("html/403.html", "custom 403\n"),
+                       ("html/403ssi.html",
+                        'before<!--# include virtual="/app/ssi" -->after\n'),
+                       ("html/ssi/page.html",
+                        'before<!--# include virtual="/app/ssi-page" -->'
+                        'after\n')):
         with open(os.path.join(prefix, path), "w") as f:
             f.write(text)
 
@@ -760,7 +779,9 @@ class ShippedRules(unittest.TestCase):
                    "scanner)",
                    "Mozilla/5.0 zgrab/0.x",
                    "Mozilla/5.0 (compatible; Nmap Scripting Engine; "
-                   "https://nmap.org/book/nse.html)"):
+                   "https://nmap.org/book/nse.html)",
+                   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, "
+                   "like Gecko) Chrome/136.0.0.0 Safari/537.36 Kestrel/2.0"):
             with self.subTest(ua=ua):
                 self.assertEqual(self.verdict(ua=ua), "dry_ban")
 
@@ -771,7 +792,8 @@ class ShippedRules(unittest.TestCase):
                    "Firefox/133.0",
                    "Mozilla/5.0 (compatible; Googlebot/2.1; "
                    "+http://www.google.com/bot.html)",
-                   "curl/8.7.1", "python-requests/2.32.3"):
+                   "curl/8.7.1", "python-requests/2.32.3",
+                   "Mozilla/5.0 (Kestrel Browser) Gecko/20100101"):
             with self.subTest(ua=ua):
                 self.assertEqual(self.verdict(ua=ua), "pass")
 
@@ -783,7 +805,11 @@ class ShippedRules(unittest.TestCase):
                      "/.aws/credentials", "/wp-config.php",
                      "/wp-config.php.bak", "/config.php~", "/settings.yml.old",
                      "/docker-compose.yml", "/.docker/config.json",
-                     "/terraform.tfstate", "/id_rsa", "/storage/logs/laravel.log",
+                     "/docker-compose.prod.yml", "/wp-config.old",
+                     "/.git;/config", "/.ssh;/id_rsa", "/.aws;/credentials",
+                     "/app/.ssh/id_rsa", "/.docker;/config.json",
+                     "/terraform.tfstate", "/id_rsa", "/ID_RSA.bak",
+                     "/id_ed25519.pub", "/storage/logs/laravel.log",
                      "/etc/passwd", "/proc/self/environ", "/debug.log",
                      "/.vscode/sftp.json", "/.npmrc", "/.bash_history",
                      # appliances
@@ -842,9 +868,33 @@ class ShippedRules(unittest.TestCase):
                      "/manifest.json", "/package.json", "/shells",
                      "/remote-work", "/global-protection", "/onvif-guide",
                      "/settings", "/login", "/admin", "/wp-json-guide",
-                     "/data.json", "/old/", "/env", "/.well-known/"):
+                     "/data.json", "/old/", "/env", "/.well-known/",
+                     "/wp-config-security/", "/docker-compose-tips",
+                     "/id_rsa-explained", "/id_rsa/"):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict(path), "pass")
+
+    def test_packs_for_chosen_sites(self):
+        def verdict(path):
+            ip = fresh_ip()
+            request(PACKS, path, ip)
+            return access_lines(ip)[-1].split()[-2]
+
+        for path in ("/actuator", "/actuator/env", "/actuator;x=y/env",
+                     "/JENKINS/script", "/hudson", "/jolokia/list",
+                     "/jmx-console/", "/web-console.war", "/solr/admin/",
+                     "/phpmyadmin", "/phpMyAdmin/", "/phpmyadmin2/",
+                     "/phpMyAdmin-5.2.1-all-languages/index.php",
+                     "/pma/", "/wp-admin", "/wp-admin/install.php",
+                     "/wp-login.php", "/index.php"):
+            with self.subTest(path=path):
+                self.assertEqual(verdict(path), "dry_trap")
+
+        # articles about them are not probes
+        for path in ("/jenkins-pipeline", "/actuators", "/jolokia-intro/",
+                     "/phpmyadmin-guide/", "/wp-admin-tips", "/"):
+            with self.subTest(path=path):
+                self.assertEqual(verdict(path), "pass")
 
 
 class NotFound(unittest.TestCase):
@@ -991,8 +1041,11 @@ class Signatures(unittest.TestCase):
             took.append(time.monotonic() - start)
         self.assertLess(min(took), 0.08, took)
 
-        # logged once a minute per worker, never as an alert
-        self.assertTrue(wait_error_log(r"counted as no match"))
+        # logged once a minute per worker, never as an alert, and by the
+        # rule's name: a pattern can be secrets (a canary's is)
+        self.assertTrue(wait_error_log(r'failed: -?\d+ on "redos", counted '
+                                       r'as no match'))
+        self.assertNotIn("(x+x+)+y", read("error.log"))
         log = read("error.log")
         self.assertLessEqual(log.count("counted as no match"), 2)
         self.assertNotRegex(log, r"\[alert\].*mir4ge")
@@ -1002,6 +1055,514 @@ class Signatures(unittest.TestCase):
                      "/?q=%24%7Bname%7D", "/?" + "a=b&" * 2000):
             with self.subTest(path=path[:40]):
                 self.check(path, 200, headers={"Cookie": "a=b; c=d"})
+
+
+class Canaries(unittest.TestCase):
+    """A signature named "canary" (score 1000) and a trap at /cnry-trap/ on
+    the BEHAVE server; $mir4ge_ban_state and $mir4ge_canary_hit in state.log.
+
+    Whatever else a request matched, and whether the client was banned
+    before, a canary that matched shows: the first matching signature
+    alone still scores, and an active ban is neither scored nor extended.
+    """
+
+    TOKEN = "Cnry7Tok3nAbcdEfgh9Zq"
+
+    def bearer(self, token=TOKEN):
+        return {"Authorization": "Bearer " + token}
+
+    def state(self, ip, n=-1):
+        return state_of(log_lines("state.log", ip)[n])
+
+    def test_seen_for_new_banned_and_trapped_clients(self):
+        # a new client using the secret is banned by it
+        ip = fresh_ip()
+        self.assertEqual(request(BEHAVE, "/", ip, headers=self.bearer())[0],
+                         403)
+        self.assertEqual(self.state(ip),
+                         ["403", "ban", "1000", "new", "1", "sig:canary"])
+
+        # a client banned before, here by a payload, still shows it; its
+        # score and ban stay as they were
+        ip = fresh_ip()
+        self.assertEqual(request(BEHAVE, "/?q=${jndi:x}", ip)[0], 403)
+        self.assertEqual(self.state(ip)[:5], ["403", "ban", "10", "new", "0"])
+        self.assertEqual(request(BEHAVE, "/", ip, headers=self.bearer())[0],
+                         403)
+        self.assertEqual(self.state(ip),
+                         ["403", "ban", "10", "active", "1", "-"])
+
+        # on a trap path, the trap answers and is the rule; both score
+        ip = fresh_ip()
+        status, _, body = request(BEHAVE, "/cnry-trap/", ip,
+                                  headers=self.bearer())
+        self.assertEqual((status, body), (404, b"custom 404\n"))
+        self.assertEqual(self.state(ip), ["404", "trap", "1010", "new", "1",
+                                          "trap:/cnry-trap/"])
+
+    def test_canary_adds_to_an_earlier_signature(self):
+        # an agent fuzzing a parameter with the key it found: the payload
+        # matches first, the canary still counts and names the rule
+        for query, score in (("?q=${jndi:x}", "1010"), ("?x=lowsig", "1004")):
+            with self.subTest(query=query):
+                ip = fresh_ip()
+                request(BEHAVE, "/" + query, ip, headers=self.bearer())
+                self.assertEqual(self.state(ip), ["403", "ban", score, "new",
+                                                  "1", "sig:canary"])
+
+        # alone, it counts once
+        ip = fresh_ip()
+        request(BEHAVE, "/", ip, headers=self.bearer())
+        self.assertEqual(self.state(ip)[2], "1000")
+
+    def test_in_http_basic_credentials(self):
+        import base64
+        for creds in ("admin:" + self.TOKEN, self.TOKEN + ":"):
+            for send in ("http1", "http2"):
+                with self.subTest(creds=creds[:6], send=send):
+                    ip = fresh_ip()
+                    auth = {"Authorization": "Basic "
+                            + base64.b64encode(creds.encode()).decode()}
+                    if send == "http1":
+                        status = request(BEHAVE, "/", ip, headers=auth)[0]
+                    else:
+                        with H2(BEHAVE) as c:
+                            status = c.get("/", ip, headers=[
+                                (k.lower(), v) for k, v in auth.items()])[0]
+                    self.assertEqual(status, 403)
+                    self.assertEqual(self.state(ip)[1:], ["ban", "1000", "new",
+                                                          "1", "sig:canary"])
+
+        # other payloads too; a password that is no secret passes
+        ip = fresh_ip()
+        request(BEHAVE, "/", ip, headers={"Authorization": "Basic " +
+                base64.b64encode(b"${jndi:ldap://x/a}:pw").decode()})
+        self.assertEqual(self.state(ip)[1], "ban")
+        ip = fresh_ip()
+        self.assertEqual(request(BEHAVE, "/", ip, headers={
+            "Authorization": "Basic " + base64.b64encode(b"me:pw").decode()})
+            [0], 200)
+
+    def test_named_trap_shows_its_name_not_its_path(self):
+        ip = fresh_ip()
+        request(BEHAVE, "/hidden-7Xq/sub", ip)
+        self.assertEqual(self.state(ip)[:6],
+                         ["404", "trap", "10", "new", "0", "trap:hidden"])
+        self.assertTrue(wait_error_log(
+            r'mir4ge: trap key=%s .* rule="hidden" uri="/hidden-7Xq/sub"'
+            % re.escape(ip)))
+
+    def test_banned_client_using_a_canary_is_a_warning(self):
+        ip = fresh_ip()
+        request(BEHAVE, "/?q=${jndi:x}", ip)
+        request(BEHAVE, "/", ip, headers=self.bearer())
+        self.assertTrue(wait_error_log(
+            r"\[warn\] .*mir4ge: blocked key=%s score=\S+ banned=yes "
+            r"canary=yes rule=" % re.escape(ip)))
+        request(BEHAVE, "/", ip)
+        self.assertTrue(wait_error_log(
+            r'\[info\] [^\n]*mir4ge: blocked key=%s [^\n]*ua="[^"\n]*", '
+            r'client' % re.escape(ip)))
+        self.assertNotIn(self.TOKEN, read("error.log"))
+
+    def test_everywhere_a_signature_looks(self):
+        for path, headers in (("/", {"X-Api-Key": self.TOKEN}),
+                              ("/?api_key=" + self.TOKEN.lower(), None),
+                              ("/files/" + self.TOKEN, None)):
+            with self.subTest(path=path, headers=headers):
+                ip = fresh_ip()
+                self.assertEqual(request(BEHAVE, path, ip,
+                                         headers=headers)[0], 403)
+                self.assertEqual(self.state(ip)[3:6],
+                                 ["new", "1", "sig:canary"])
+
+    def test_a_stranger_and_no_carry_over_on_keepalive(self):
+        ip = fresh_ip()
+        self.assertEqual(request(BEHAVE, "/", ip,
+                                 headers=self.bearer("a1" * 20))[0], 200)
+        self.assertEqual(self.state(ip), ["200", "pass", "0", "none", "0",
+                                          "-"])
+
+        # dry run: the secret is seen and the connection stays open
+        ip = fresh_ip()
+        conn = http.client.HTTPConnection("127.0.0.1", BEHAVE, timeout=10)
+        self.addCleanup(conn.close)
+        request(BEHAVE, "/observe/", ip, headers=self.bearer(), conn=conn)
+        request(BEHAVE, "/observe/", ip, headers=self.bearer("a1" * 20),
+                conn=conn)
+        first, second = log_lines("state.log", ip)
+        self.assertEqual(state_of(first)[1:6],
+                         ["dry_ban", "1000", "new", "1", "sig:canary"])
+        self.assertEqual(state_of(second)[1:6],
+                         ["dry_ban", "1000", "active", "0", "-"])
+
+    def test_verdict_survives_the_error_page(self):
+        # judged once, before the internal redirect to /404.html
+        ip = fresh_ip()
+        status, _, body = request(BEHAVE, "/observe/nope", ip,
+                                  headers=self.bearer())
+        self.assertEqual((status, body), (404, b"custom 404\n"))
+        self.assertEqual(self.state(ip), ["404", "dry_ban", "1000", "new",
+                                          "1", "sig:canary"])
+
+    def test_allowed_clients_are_not_looked_at(self):
+        ip = "198.51.100.8"
+        self.assertEqual(request(BEHAVE, "/", ip, headers=self.bearer())[0],
+                         200)
+        self.assertEqual(self.state(ip)[1:6], ["allow", "0", "-", "-", "-"])
+
+    def test_http2_streams_apart(self):
+        ips = fresh_ip(), fresh_ip()
+        with H2(BEHAVE) as c:
+            sids = [c.send("/observe/", ips[0],
+                           headers=[("authorization", "Bearer " + self.TOKEN)]),
+                    c.send("/observe/", ips[1],
+                           headers=[("authorization", "Bearer " + "a1" * 20)])]
+            c.wait(sids)
+        self.assertEqual(self.state(ips[0])[3:6], ["new", "1", "sig:canary"])
+        self.assertEqual(self.state(ips[1])[3:6], ["none", "0", "-"])
+
+    def test_only_the_name_canary_makes_one(self):
+        ip = fresh_ip()
+        request(BEHAVE, "/?q=nearcanary", ip)
+        self.assertEqual(self.state(ip)[1:6],
+                         ["scored", "1", "none", "0", "sig:canaryx"])
+
+    def test_ban_states(self):
+        ip = fresh_ip()
+        request(BEHAVE, "/", ip)
+        self.assertEqual(self.state(ip)[1:5], ["pass", "0", "none", "0"])
+
+        # scored, not banned
+        request(BEHAVE, "/?x=lowsig", ip)
+        self.assertEqual(self.state(ip)[1:5], ["scored", "4", "none", "0"])
+
+    def test_404_burst_ban_shows_from_the_next_request(self):
+        # 404s are counted after the access log line is written: the line
+        # of the 404 that started the ban cannot say so, the next one does
+        ip = fresh_ip()
+        for i in range(6):
+            request(BEHAVE, "/nope-%d" % i, ip)
+        self.assertTrue(wait_error_log(
+            r"mir4ge: notfound key=%s score=10/10 banned=yes" % re.escape(ip)))
+        self.assertEqual(self.state(ip)[1:4], ["pass", "0", "none"])
+        self.assertEqual(request(BEHAVE, "/", ip)[0], 403)
+        self.assertEqual(self.state(ip)[1:4], ["ban", "10", "active"])
+
+
+class ErrorPages(unittest.TestCase):
+    """ERRPAGE denies banned clients; its error pages are made by the
+    application on APP, which logs every request it gets."""
+
+    def app_lines(self, ip):
+        return [l for l in read("app.log").splitlines()
+                if l.startswith(ip + " ")]
+
+    def app_quiet_for(self, ip):
+        # a clean request through the application, sent after the others:
+        # once it is logged, any earlier call would have been too
+        marker = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/app/marker", marker)[0], 200)
+        self.assertTrue(log_lines("app.log", marker))
+        self.assertEqual(self.app_lines(ip), [])
+
+    def banned(self):
+        ip = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/.env", ip)[0], 404)
+        return ip
+
+    def test_banned_requests_never_reach_the_application(self):
+        ip = self.banned()
+        for path in ("/admin/delete?id=1", "/uri403/x", "/off403/x",
+                     "/loop403/x", "/app/x", "/if403/x"):
+            with self.subTest(path=path):
+                status, _, body = request(ERRPAGE, path, ip, headers={
+                    "Origin": "http://elsewhere.example"})
+                self.assertEqual(status, 403)
+                self.assertIn(b"403 Forbidden", body)
+                self.assertNotIn(b"app", body)
+        self.assertEqual(request(ERRPAGE, "/x", ip, method="HEAD")[0], 403)
+        with H2(ERRPAGE) as c:
+            self.assertEqual(c.get("/x", ip)[0], 403)
+        self.app_quiet_for(ip)
+
+    def test_static_error_pages_still_answer(self):
+        ip = self.banned()
+        self.assertEqual(request(ERRPAGE, "/static403/x", ip)[::2],
+                         (403, b"custom 403\n"))
+
+        # what such a page includes from the application is refused
+        status, _, body = request(ERRPAGE, "/ssi403/x", ip)
+        self.assertEqual(status, 403)
+        self.assertTrue(body.startswith(b"before"), body)
+        self.assertNotIn(b"app\n", body)
+        self.app_quiet_for(ip)
+
+    def test_trap_payload_that_bans_never_reaches_it(self):
+        # the application makes the 404 page, takes trap paths in stealth
+        # mode, or makes the page of a location that answers 404 itself
+        alone = {"/e404/trap.php": (200, b"app\n"),
+                 "/stealth/trap.php": (200, b"app\n"),
+                 "/reterr/trap.php": (404, b"app\n"),
+                 "/ret404/trap.php": None}
+        for path in alone:
+            with self.subTest(path=path):
+                for headers in ({}, {"Authorization":
+                                     "Bearer Cnry7Tok3nAbcdEfgh9Zq"}):
+                    ip = fresh_ip()
+                    query = "" if headers else "?q=lowsig"
+                    status, _, body = request(ERRPAGE, path + query, ip,
+                                              headers=headers)
+                    self.assertEqual(status, 404)
+                    self.assertIn(b"404 Not Found", body)
+                    self.app_quiet_for(ip)
+
+                    # judged on the query string the client sent, even
+                    # where the error page brings its own
+                    self.assertTrue(wait_error_log(
+                        r'mir4ge: trap key=%s score=1\d{3}/10 banned=yes '
+                        % re.escape(ip) if headers else
+                        r'mir4ge: trap key=%s score=14/10 banned=yes '
+                        % re.escape(ip)))
+
+                # a trap hit alone is a missing page like any other: the
+                # application sees it, the client's next requests it does
+                # not.  Judged on the way to "error_page 404 = @app" (which
+                # clears the status), a trap gets nginx's 404, as before.
+                ip = fresh_ip()
+                if alone[path] is None:
+                    self.assertEqual(request(ERRPAGE, path, ip)[0], 404)
+                    self.app_quiet_for(ip)
+                else:
+                    self.assertEqual(request(ERRPAGE, path, ip)[::2],
+                                     alone[path])
+                    self.assertEqual(len(log_lines("app.log", ip)), 1)
+                self.assertEqual(request(ERRPAGE, "/app/x", ip)[0], 403)
+
+    def test_judged_in_a_dry_run_or_another_zone_first(self):
+        ip = self.banned()
+        for path in ("/observe/zzz", "/zone2/zzz"):
+            with self.subTest(path=path):
+                self.assertEqual(request(ERRPAGE, path, ip)[0], 403)
+        self.app_quiet_for(ip)
+
+        # clients this zone did not ban go on
+        ip = fresh_ip()
+        for path in ("/observe/zzz", "/zone2/zzz"):
+            self.assertEqual(request(ERRPAGE, path, ip)[::2], (200, b"app\n"))
+
+    def test_refused_there_once_with_the_sites_error_page(self):
+        ip = self.banned()
+        for path in ("/observe2/zzz", "/observe3/zzz"):
+            with self.subTest(path=path):
+                self.assertEqual(request(ERRPAGE, path, ip)[::2],
+                                 (403, b"custom 403\n"))
+                blocked = [l for l in read("error.log").splitlines()
+                           if "mir4ge: blocked key=%s " % ip in l
+                           and 'uri="%s"' % path in l]
+                self.assertEqual(len(blocked), 1, blocked)
+                self.assertIn("[info]", blocked[0])
+        # with the score the zone has for it
+        states = [state_of(l) for l in log_lines("state.log", ip)]
+        self.assertEqual(states[-1][:4], ["403", "ban", "10", "active"])
+        self.app_quiet_for(ip)
+
+        # carrying a canary, it is a warning
+        request(ERRPAGE, "/observe/zzz", ip, headers={
+            "Authorization": "Bearer Cnry7Tok3nAbcdEfgh9Zq"})
+        self.assertRegex(read("error.log"),
+                         r"\[warn\] [^\n]*mir4ge: blocked key=%s [^\n]*"
+                         r"canary=yes" % re.escape(ip))
+
+    def test_subrequests_answer_to_the_zone_they_reach(self):
+        # pages judged in a dry run, with another zone or not at all, whose
+        # SSI includes or mirrored requests go to the application
+        ip = self.banned()
+        for path in ("/observe-ssi/page.html", "/zone2-ssi/page.html",
+                     "/off-ssi/page.html", "/observe-mirror/page.html"):
+            with self.subTest(path=path):
+                status, _, body = request(ERRPAGE, path, ip)
+                self.assertEqual(status, 200)
+                self.assertTrue(body.startswith(b"before"), body)
+                self.assertNotIn(b"app\n", body)
+        self.app_quiet_for(ip)
+
+        # a client nobody banned gets the page as it is
+        ip = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/observe-ssi/page.html", ip)[::2],
+                         (200, b"beforeapp\nafter\n"))
+
+    def test_query_after_a_raw_hash(self):
+        # nginx stops the path and query string at "#", proxy_pass sends it
+        # all on
+        for send, path in itertools.product(
+                ("http1", "http2"),
+                ("/app/x?a=1#&key=Cnry7Tok3nAbcdEfgh9Zq",
+                 "/app/x#/Cnry7Tok3nAbcdEfgh9Zq",
+                 "/app/x#%3Fk=Cnry7Tok3nAbcdEfgh9Zq")):
+            with self.subTest(send=send, path=path[:12]):
+                ip = fresh_ip()
+                if send == "http1":
+                    status = request(ERRPAGE, path, ip)[0]
+                else:
+                    with H2(ERRPAGE) as c:
+                        status = c.get(path, ip)[0]
+                self.assertEqual(status, 403)
+                self.app_quiet_for(ip)
+
+    def test_a_location_answering_403_keeps_its_status(self):
+        # "return 403" with the application's error page: a request that
+        # bans gets nginx's own page, still a 403
+        ip = fresh_ip()
+        status, _, body = request(ERRPAGE, "/ret403/trap.php?q=lowsig", ip)
+        self.assertEqual(status, 403)
+        self.assertNotIn(b"app", body)
+        self.app_quiet_for(ip)
+        # a trap alone gets the site's page, like any other path there
+        ip = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/ret403/trap.php", ip)[::2],
+                         (403, b"app\n"))
+
+    def test_clean_clients_reach_it(self):
+        ip = fresh_ip()
+        self.assertEqual(request(ERRPAGE, "/app/x?q=lowsig", ip)[::2],
+                         (200, b"app\n"))
+        self.assertEqual(len(log_lines("app.log", ip)), 1)
+
+        # a stolen key in the same request as a low payload: never sent on
+        self.assertEqual(request(ERRPAGE, "/app/x?q=lowsig", ip, headers={
+            "Authorization": "Bearer Cnry7Tok3nAbcdEfgh9Zq"})[0], 403)
+        marker = fresh_ip()
+        request(ERRPAGE, "/app/marker", marker)
+        self.assertTrue(log_lines("app.log", marker))
+        self.assertEqual(len(self.app_lines(ip)), 1)
+
+
+class StaticSite(unittest.TestCase):
+    """examples/static-site.conf: .php files score on a site without PHP,
+    missing pages do not."""
+
+    def states(self, ip):
+        return [state_of(l) for l in log_lines("state.log", ip)]
+
+    def test_sixth_php_probe_bans(self):
+        ip = fresh_ip()
+        paths = ["/p%d.php" % i for i in range(1, 71)] + ["/wp-admin/",
+                                                          "/p72.php"]
+        conn = http.client.HTTPConnection("127.0.0.1", STATIC, timeout=10)
+        self.addCleanup(conn.close)
+        answers = [request(STATIC, p, ip, conn=conn) for p in paths]
+        self.assertEqual([a[0] for a in answers], [404] * 6 + [403] * 66)
+        states = self.states(ip)
+        self.assertEqual(states[4][1:4], ["trap", "25", "none"])
+        self.assertEqual(states[5][1:4], ["trap", "30", "new"])
+        self.assertEqual(states[6][1:4], ["ban", "30", "active"])
+
+        # the site's own 404 page; nobody keeps it, nor the 403
+        self.assertEqual(answers[0][2], b"custom 404\n")
+        for status, headers, _ in (answers[0], answers[5], answers[6]):
+            self.assertEqual(headers.get("cache-control"), "no-store", status)
+
+        # another client is not concerned
+        self.assertEqual(request(STATIC, "/", fresh_ip())[0], 200)
+
+    def test_missing_pages_never_ban(self):
+        ip = fresh_ip()
+        for i in range(72):
+            self.assertEqual(request(STATIC, "/missing%d" % i, ip)[0], 404)
+        self.assertEqual(request(STATIC, "/", ip)[0], 200)
+        self.assertEqual(self.states(ip)[-1][1:4], ["pass", "0", "none"])
+        self.assertIsNone(request(STATIC, "/", ip)[1].get("cache-control"))
+
+    def test_what_counts(self):
+        for path, method, status, score, rule in (
+                ("/page?f=a.php", "GET", 404, "0", "-"),
+                ("/a.php", "HEAD", 404, "5", "trap:\\x5C.php[0-9]?$"),
+                ("/A.PHP", "GET", 404, "5", "trap:\\x5C.php[0-9]?$"),
+                ("/a.php7", "GET", 404, "5", "trap:\\x5C.php[0-9]?$"),
+                ("/a.php.txt", "GET", 404, "0", "-"),
+                ("/shell.php", "GET", 404, "10", "trap:/shell.php"),
+                # answered in the rewrite phase, before mir4ge looks
+                ("/a.php", "POST", 405, "-", "-")):
+            with self.subTest(path=path, method=method):
+                ip = fresh_ip()
+                self.assertEqual(request(STATIC, path, ip, method=method)[0],
+                                 status)
+                state = self.states(ip)[-1]
+                self.assertEqual(state[2], score, state)
+                self.assertEqual(state[5], rule, state)
+                if method == "POST":
+                    self.assertEqual(state[1], "-")
+
+    def test_dry_run(self):
+        ip = fresh_ip()
+        for i in range(8):
+            self.assertEqual(request(STATIC, "/dry/p%d.php" % i, ip)[0], 404)
+        self.assertEqual([s[1:4] for s in self.states(ip)][4:7],
+                         [["dry_trap", "25", "none"], ["dry_trap", "30", "new"],
+                          ["dry_ban", "30", "active"]])
+        self.assertEqual(request(STATIC, "/", ip)[0], 200)
+
+
+class JsonLog(unittest.TestCase):
+    """The JSON log of the README: fixed fields, nothing a client wrote,
+    and whether the request went to the application."""
+
+    FIELDS = ["time", "ip", "status", "mir4ge", "score", "ban", "canary",
+              "upstream"]
+
+    def records(self, name, ip, count):
+        """Records of log NAME for client IP, once COUNT of them are in."""
+        deadline = time.time() + 5
+        while True:
+            out = []
+            for line in read(name).splitlines():
+                record = json.loads(line)
+                self.assertEqual(list(record), self.FIELDS, line)
+                if record["ip"] == ip:
+                    out.append(record)
+            if len(out) >= count or time.time() > deadline:
+                return out
+            time.sleep(0.02)
+
+    @staticmethod
+    def brief(records, *keys):
+        return [tuple(r[k] for k in keys) for r in records]
+
+    def test_fields_and_upstream(self):
+        ip = fresh_ip()
+        for path, status in (("/nothing", 404), ("/app/x", 200),
+                             ("/app/s404", 404), ("/app/s500", 500)):
+            with self.subTest(path=path):
+                self.assertEqual(request(ERRPAGE, path, ip, ua='x"},"u":1')[0],
+                                 status)
+        self.assertEqual(
+            self.brief(self.records("all.json", ip, 4),
+                       "status", "mir4ge", "upstream"),
+            [(404, "pass", 0), (200, "pass", 1), (404, "pass", 1),
+             (500, "pass", 1)])
+        self.assertNotIn('"u":1', read("all.json"))
+
+        # banned, then denied on the way to the application
+        request(ERRPAGE, "/.env", ip)
+        self.assertEqual(request(ERRPAGE, "/app/x", ip)[0], 403)
+        self.assertEqual(
+            self.brief(self.records("all.json", ip, 6)[4:],
+                       "status", "mir4ge", "ban", "upstream"),
+            [(404, "trap", "new", 0), (403, "ban", "active", 0)])
+
+        # the README's filter keeps the events only
+        self.assertEqual(self.brief(self.records("events.json", ip, 2),
+                                    "mir4ge"), [("trap",), ("ban",)])
+
+        # a request mir4ge never saw: empty values, still valid JSON
+        ip = fresh_ip()
+        self.assertEqual(request(STATIC, "/a.php", ip, method="POST")[0], 405)
+        self.assertEqual(
+            self.brief(self.records("all.json", ip, 1), "status", "mir4ge",
+                       "score", "ban", "canary", "upstream"),
+            [(405, "", "", "", "", 0)])
+        self.assertEqual(self.records("events.json", ip, 0), [])
 
 
 class Tarpit(unittest.TestCase):
@@ -1038,6 +1599,9 @@ class Tarpit(unittest.TestCase):
         quick = sum(1 for _, took in results if took < 0.8)
         # 2 workers x 3 held at most: the rest is dropped at once
         self.assertGreaterEqual(quick, 10, results)
+        self.assertTrue(wait_error_log(
+            r"\[warn\] .*mir4ge: tarpit full, 3 held by this worker: "
+            r"dropping"))
         # and nginx keeps serving everybody else meanwhile
         self.assertEqual(request(BEHAVE, "/", fresh_ip())[0], 200)
 
@@ -1204,6 +1768,96 @@ class Http2(unittest.TestCase):
                 r"mir4ge: notfound key=%s score=10/10 banned=yes "
                 % re.escape(ip)))
             self.assertEqual(c.get("/", ip)[0], 403)
+
+
+class TarpitOverflow(unittest.TestCase):
+    """overflow=deny: beyond the cap, nginx's bare 403 that nobody keeps.
+    An nginx of its own with one worker holding one request."""
+
+    PORT = 18090
+    CONF = """
+daemon off;
+master_process on;
+worker_processes 1;
+error_log logs/error.log info;
+pid logs/overflow.pid;
+events { worker_connections 64; }
+http {
+    access_log off;
+    http2 on;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;
+    mir4ge_zone zone=overflow:1m;
+    mir4ge_tarpit delay=6s max=1 overflow=deny;
+    server {
+        listen 127.0.0.1:%d;
+        root html;
+        error_page 403 /403.html;
+        mir4ge zone=overflow;
+        mir4ge_action tarpit;
+        mir4ge_trap /trap;
+        location / { }
+    }
+}
+"""
+
+    def test_deny_beyond_the_cap(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        with open(os.path.join(prefix, "conf", "nginx.conf"), "w") as f:
+            f.write("load_module %s;\n%s" % (MODULE, self.CONF % self.PORT))
+        with open(os.path.join(prefix, "logs", "stderr.log"), "wb") as err:
+            proc = subprocess.Popen([NGINX, "-p", prefix,
+                                     "-c", "conf/nginx.conf"],
+                                    stdout=err, stderr=err)
+        try:
+            deadline = time.time() + 30
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", self.PORT),
+                                             1).close()
+                    break
+                except OSError:
+                    self.assertTrue(time.time() < deadline
+                                    and proc.poll() is None)
+                    time.sleep(0.1)
+
+            ip = fresh_ip()
+            self.assertEqual(request(self.PORT, "/trap", ip)[0], 404)
+
+            held = {}
+            t = threading.Thread(target=lambda: held.update(
+                status=request(self.PORT, "/", ip)[0]))
+            t.start()
+            time.sleep(0.5)
+
+            for method in ("GET", "GET", "HEAD"):
+                start = time.monotonic()
+                status, headers, body = request(self.PORT, "/", ip,
+                                                method=method)
+                self.assertLess(time.monotonic() - start, 1)
+                self.assertEqual(status, 403)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+                if method == "GET":
+                    self.assertIn(b"403 Forbidden", body)
+                    self.assertNotIn(b"custom 403", body)
+            with H2(self.PORT) as c:
+                self.assertEqual(c.get("/", ip)[0], 403)
+
+            t.join(10)
+            self.assertEqual(held.get("status"), CLOSED)
+        finally:
+            proc.send_signal(signal.SIGQUIT)
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        logs = slurp(os.path.join(prefix, "logs/error.log"))
+        self.assertEqual(len(re.findall(
+            r"mir4ge: tarpit full, 1 held by this worker: denying", logs)), 1)
+        self.assertEqual(log_problems(logs), [])
 
 
 class Reload(unittest.TestCase):
@@ -1416,6 +2070,15 @@ class Config(unittest.TestCase):
         rc, err = self.nginx_t(server="mir4ge_trap /.env;")
         self.assertEqual(rc, 0, err)
 
+    def test_threshold_above_one_rule_warns(self):
+        for threshold in (1000, 1001, 100000):
+            with self.subTest(threshold=threshold):
+                rc, err = self.nginx_t(
+                    http="mir4ge_zone zone=w:1m threshold=%d;" % threshold)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual("no rule bans on its own" in err,
+                                 threshold > 1000, err)
+
     def test_shipped_rules_load(self):
         rc, err = self.nginx_t(server="""
             include mir4ge/rules/traps-common.conf;
@@ -1528,6 +2191,36 @@ class Config(unittest.TestCase):
         self.refused("invalid name", server='mir4ge_ua "x" name=;')
         self.refused("invalid parameter", server='mir4ge_ua "x" bogus=1;')
 
+        # the tarpit's overflow
+        for good in ("overflow=close", "overflow=deny max=2",
+                     "delay=5s max=2 overflow=deny"):
+            rc, err = self.nginx_t(http="mir4ge_tarpit %s;" % good)
+            self.assertEqual(rc, 0, err)
+        self.refused("invalid parameter",
+                     http="mir4ge_tarpit overflow=403;")
+        self.refused("is duplicate", http="mir4ge_tarpit overflow=deny;"
+                                          "mir4ge_tarpit max=2;")
+
+        # a location with signatures of its own and without the canary
+        canary = 'mir4ge_sig "Cnry7Tok3nAbcdEfgh9Zq" name=canary;'
+        rc, err = self.nginx_t(server=canary + 'location /api/ '
+                                              '{ mir4ge_sig "x"; }')
+        self.assertEqual(rc, 0, err)
+        self.assertIn("its canary among them", err)
+        self.assertIn('mir4ge_sig in location "/api/" replaces', err)
+        rc, err = self.nginx_t(server=canary + 'location /api/ '
+                                              '{ mir4ge_sig "x"; %s }' % canary)
+        self.assertNotIn("its canary among them", err)
+
+        # traps too, with or without PCRE
+        rc, err = self.nginx_t(server="mir4ge_trap /a-7x name=secret;"
+                                      "mir4ge_trap = /b score=1000 name=b;")
+        self.assertEqual(rc, 0, err)
+        for bad in ("", "a/b", "x" * 33):
+            with self.subTest(trap_name=bad):
+                self.refused("invalid name",
+                             server='mir4ge_trap /a "name=%s";' % bad)
+
     def test_notfound(self):
         rc, err = self.nginx_t(server="mir4ge_notfound 50/10s score=5;"
                                       "location /a { mir4ge_notfound off; }")
@@ -1597,9 +2290,29 @@ class Init(unittest.TestCase):
         age = time.time() - os.stat(os.path.join(d, "fake/env.txt")).st_mtime
         self.assertGreater(age, 19 * 86400)
 
-        traps = re.findall(r"mir4ge_trap (/[a-z-]+-[a-z0-9]{6}/) score=1000;",
-                           second[2])
-        self.assertEqual(len(traps), 3)
+        # 2 to 5 secret traps; robots.txt and the links show them with a
+        # final "/", the traps catch them with or without it
+        traps = re.findall(
+            r"^mir4ge_trap (/[a-z0-9_-]+(?:/[a-z0-9]+)?) score=1000 name=secret;$",
+            second[2], re.M)
+        self.assertEqual(len(traps),
+                         len(re.findall("^mir4ge_trap", second[2], re.M)))
+        self.assertTrue(2 <= len(traps) <= 5, second[2])
+        links = slurp(os.path.join(d, "local/hidden-links.html"))
+        for t in traps:
+            self.assertIn('href="%s/"' % t, links)
+        self.assertNotIn("mir4ge", links)
+
+        # a breadcrumb: a path only the decoy names
+        crumb = re.search(r"^(?:TELESCOPE_PATH=|ADMIN_PATH=/|DJANGO_ADMIN_URL=)"
+                          r"([a-z]+-[a-z0-9]{5,9})/?$", second[0], re.M).group(1)
+        self.assertEqual(
+            slurp(os.path.join(d, "local/breadcrumbs.conf")).splitlines()[-2:],
+            ["mir4ge_trap = /%s score=1000 name=breadcrumb;" % crumb,
+             "mir4ge_trap /%s/ score=1000 name=breadcrumb;" % crumb])
+        for f in ("local/robots.txt", "local/hidden-links.html",
+                  "local/secret-traps.conf", "local/canaries.conf"):
+            self.assertNotIn(crumb, slurp(os.path.join(d, f)))
 
         # .git/HEAD names the branch of .git/config
         branch = re.search(r'\[branch "(\w+)"\]', second[1]).group(1)
@@ -1608,15 +2321,15 @@ class Init(unittest.TestCase):
 
         # every random secret of the decoy is a canary, nothing else is
         canaries = slurp(os.path.join(d, "local/canaries.conf"))
-        pattern = re.search(r'mir4ge_sig "([^"]+)" name=canary score=1000;',
-                            canaries).group(1)
+        pattern = re.search(r'mir4ge_sig "\(\?-i\)([^"]+)" name=canary '
+                            r'score=1000;', canaries).group(1)
         secrets = {t for t in re.findall(r"[A-Za-z0-9]{16,}", second[0])
                    if re.search(r"\d", t) and re.search(r"[A-Za-z]", t)}
         self.assertGreaterEqual(len(secrets), 4)
         self.assertEqual(set(pattern.split("|")), secrets)
         robots = slurp(os.path.join(d, "local/robots.txt"))
         for t in traps:
-            self.assertIn("Disallow: %s\n" % t, robots)
+            self.assertIn("Disallow: %s/\n" % t, robots)
 
         conf = ("load_module %s;\nerror_log stderr;\npid logs/t.pid;\n"
                 "events {}\nhttp {\ninclude mir4ge/http.conf;\n"
@@ -1638,19 +2351,25 @@ class Init(unittest.TestCase):
             f.write("User-agent: *\nDisallow: /admin/\n")
         self.init(d, robots=robots)
 
-        # what an older mir4ge-init left behind
+        # what older versions of mir4ge-init left behind
         traps_file = os.path.join(d, "local/secret-traps.conf")
-        old = slurp(traps_file).replace(" score=1000;", ";")
+        paths = re.findall(r"^mir4ge_trap (/\S+) ", slurp(traps_file), re.M)
+        old = "# old\n" + "".join(
+            "mir4ge_trap %s/%s;\n" % (p, " score=1000" if i % 2 else "")
+            for i, p in enumerate(paths))
         with open(traps_file, "w") as f:
             f.write(old)
-        for f in ("local/canaries.conf", "fake/git-HEAD.txt"):
+        for f in ("local/canaries.conf", "local/breadcrumbs.conf",
+                  "fake/git-HEAD.txt"):
             os.remove(os.path.join(d, f))
         env, robots_before = slurp(os.path.join(d, "fake/env.txt")), slurp(robots)
 
         out = self.init(d, robots=robots)
-        self.assertIn("secret traps now ban at once", out)
-        self.assertEqual(slurp(traps_file),
-                         old.replace(";\n", " score=1000;\n"))
+        self.assertIn("secret traps now ban at once, named trap:secret", out)
+        self.assertEqual(slurp(traps_file), "# old\n" + "".join(
+            "mir4ge_trap %s score=1000 name=secret;\n" % p for p in paths))
+        self.assertIn("name=breadcrumb",
+                      slurp(os.path.join(d, "local/breadcrumbs.conf")))
         self.assertTrue(os.path.exists(os.path.join(d, "fake/git-HEAD.txt")))
         self.assertIn("name=canary", slurp(os.path.join(d, "local/canaries.conf")))
         # same decoys, same trap paths, robots.txt untouched
@@ -1658,24 +2377,160 @@ class Init(unittest.TestCase):
         self.assertEqual(slurp(robots), robots_before)
         self.assertIn("already initialized", self.init(d))
 
-    def test_secret_traps_and_canaries_ban_whatever_the_threshold(self):
+    def test_refuses_links_and_short_breadcrumbs(self):
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
         d = os.path.join(prefix, "conf/mir4ge")
         self.init(d)
 
-        # a threshold no ordinary trap reaches alone
+        # a robots.txt that is a link (or has another name) is not written
+        victim = os.path.join(prefix, "victim.conf")
+        with open(victim, "w") as f:
+            f.write("secret = 1\n")
+        for make in (os.symlink, os.link):
+            with self.subTest(link=make.__name__):
+                robots = os.path.join(prefix, "html/robots-%s.txt"
+                                      % make.__name__)
+                make(victim, robots)
+                env = dict(os.environ, MIR4GE_FORCE="0")
+                p = subprocess.run(["sh", os.path.join(ROOT, "tools",
+                                                       "mir4ge-init"),
+                                    "--robots", robots, d],
+                                   capture_output=True, text=True, env=env,
+                                   timeout=60)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn("not a plain file", p.stderr)
+                self.assertEqual(slurp(victim), "secret = 1\n")
+
+        # a short admin path put into the decoy by hand gets no trap
+        env_file = os.path.join(d, "fake/env.txt")
+        lines = [l for l in slurp(env_file).splitlines()
+                 if not re.match(r"(TELESCOPE_PATH|ADMIN_PATH|"
+                                 r"DJANGO_ADMIN_URL)=", l)]
+        for value, trap in (("ADMIN_PATH=/v2", None),
+                            ("ADMIN_PATH=/admin", None),
+                            ("ADMIN_PATH=/ops-2x7k9q/", "/ops-2x7k9q")):
+            with self.subTest(value=value):
+                with open(env_file, "w") as f:
+                    f.write("\n".join(lines + [value]) + "\n")
+                self.init(d)
+                conf = slurp(os.path.join(d, "local/breadcrumbs.conf"))
+                traps = re.findall(r"^mir4ge_trap .*$", conf, re.M)
+                self.assertEqual(traps, [] if trap is None else [
+                    "mir4ge_trap = %s score=1000 name=breadcrumb;" % trap,
+                    "mir4ge_trap %s/ score=1000 name=breadcrumb;" % trap])
+
+    def run_init(self, d, robots):
+        return subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"),
+                               "--robots", robots, d], capture_output=True,
+                              text=True, env=dict(os.environ, MIR4GE_FORCE="0"),
+                              timeout=60)
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to give files away")
+    def test_robots_only_where_nobody_else_can_swap_it(self):
+        # run as root on a robots.txt the application could swap for a link
+        # between a check and the write: it would write where that points
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+
+        def place(*dirs, owner=0, file_owner=0):
+            path = prefix
+            for name, mode in dirs:
+                path = os.path.join(path, name)
+                os.makedirs(path, exist_ok=True)
+                os.chown(path, owner, owner)
+                os.chmod(path, mode)
+            robots = os.path.join(path, "robots.txt")
+            with open(robots, "w") as f:
+                f.write("User-agent: *\n")
+            os.chown(robots, file_owner, file_owner)
+            return robots
+
+        refused = {
+            "writable by all": place(("a", 0o777)),
+            "writable by its group": place(("b", 0o775)),
+            "the application's": place(("c", 0o755), owner=33),
+            "below one writable by all": place(("d", 0o777), ("in", 0o755)),
+            "sticky, the application's file": place(("e", 0o1777),
+                                                    file_owner=33),
+        }
+        for why, robots in refused.items():
+            with self.subTest(why=why):
+                p = self.run_init(d, robots)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("others than root can change", p.stderr)
+                self.assertEqual(slurp(robots), "User-agent: *\n")
+
+        # only root can swap these: written
+        for robots in (place(("f", 0o755)), place(("g", 0o1777)),
+                       place(("h", 0o755), file_owner=33)):
+            with self.subTest(robots=robots):
+                p = self.run_init(d, robots)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("Disallow: ", slurp(robots))
+
+    def test_way_back_to_0_1_3_and_up_again(self):
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        robots = os.path.join(prefix, "html/robots.txt")
+        with open(robots, "w") as f:
+            f.write("User-agent: *\nDisallow: /admin/\n")
+        self.init(d, robots=robots)
+        traps = os.path.join(d, "local/secret-traps.conf")
+        paths = re.findall(r"^mir4ge_trap (/\S+) score=1000 name=secret;$",
+                           slurp(traps), re.M)
+        self.assertTrue(paths)
+
+        # the way back the README gives, then what 0.1.3 writes there
+        subprocess.run(["sed", "-i", "s/ name=[A-Za-z0-9._-]*;/;/",
+                        traps, os.path.join(d, "local/breadcrumbs.conf")],
+                       check=True)
+        text = slurp(robots)
+        for path in paths:
+            text = text.replace("Disallow: %s/\n" % path,
+                                "Disallow: %s\n" % path)
+        with open(robots, "w") as f:
+            f.write(text)
+
+        # and up again: named once more, each path once
+        self.init(d, robots=robots)
+        self.assertEqual(
+            re.findall(r"^mir4ge_trap (/\S+) score=1000 name=secret;$",
+                       slurp(traps), re.M), paths)
+        lines = slurp(robots).splitlines()
+        for path in paths:
+            self.assertEqual([l for l in lines
+                              if l.rstrip("/") == "Disallow: " + path],
+                             ["Disallow: %s/" % path])
+        self.assertIn("Disallow: /admin/", lines)
+
+    @contextlib.contextmanager
+    def serve(self, threshold):
+        """nginx on a fresh mir4ge-init configuration with THRESHOLD, the
+        site denying; yields its prefix, port, token and a secret trap"""
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+
         http_conf = os.path.join(d, "http.conf")
         conf = slurp(http_conf)
         self.assertIn("threshold=10 ", conf)
         with open(http_conf, "w") as f:
-            f.write(conf.replace("threshold=10 ", "threshold=500 "))
+            f.write(conf.replace("threshold=10 ", "threshold=%d " % threshold))
 
         port = 18998
         with open(os.path.join(prefix, "conf", "i.conf"), "w") as f:
             f.write("load_module %s;\ndaemon off;\nworker_processes 1;\n"
                     "error_log logs/error.log info;\npid logs/i.pid;\n"
                     "events {}\nhttp {\ninclude mir4ge/http.conf;\n"
+                    "log_format state '$remote_addr \"$request\" $status "
+                    "$mir4ge_status $mir4ge_score $mir4ge_ban_state "
+                    "$mir4ge_canary_hit $mir4ge_rule';\n"
+                    "access_log logs/state.log state;\n"
                     "set_real_ip_from 127.0.0.1;\n"
                     "real_ip_header X-Forwarded-For;\n"
                     "server {\nlisten 127.0.0.1:%d;\nroot html;\n"
@@ -1698,35 +2553,9 @@ class Init(unittest.TestCase):
 
             env = slurp(os.path.join(d, "fake/env.txt"))
             token = re.search(r"INTERNAL_API_(?:TOKEN|KEY)=(\w+)", env).group(1)
-            secret = re.findall(r"mir4ge_trap (/\S+/) ",
-                                slurp(os.path.join(d, "local/secret-traps.conf")))[0]
-            branch = re.search(r'\[branch "(\w+)"\]', slurp(
-                os.path.join(d, "fake/git-config.txt"))).group(1)
-
-            # the decoy HEAD; an ordinary trap does not ban at 500
-            ip = fresh_ip()
-            self.assertEqual(request(port, "/.git/HEAD", ip)[::2],
-                             (200, ("ref: refs/heads/%s\n" % branch).encode()))
-            self.assertEqual(request(port, "/", ip)[0], 200)
-
-            # one hit on a secret trap bans
-            ip = fresh_ip()
-            request(port, secret, ip)
-            self.assertEqual(request(port, "/", ip)[0], 403)
-
-            # so does a stolen secret, in a header or in the query string
-            ip = fresh_ip()
-            self.assertEqual(request(port, "/api/me", ip, headers={
-                "Authorization": "Bearer " + token})[0], 403)
-            self.assertEqual(request(port, "/", ip)[0], 403)
-            ip = fresh_ip()
-            self.assertEqual(request(port, "/?api_key=" + token.lower(), ip)[0],
-                             403)
-
-            # an unknown token is nobody's business
-            ip = fresh_ip()
-            self.assertEqual(request(port, "/", ip, headers={
-                "Authorization": "Bearer " + "a1" * 20})[0], 200)
+            secret = re.findall(r"mir4ge_trap (/\S+) ", slurp(
+                os.path.join(d, "local/secret-traps.conf")))[0] + "/"
+            yield prefix, port, token, secret
         finally:
             proc.send_signal(signal.SIGQUIT)
             try:
@@ -1736,8 +2565,139 @@ class Init(unittest.TestCase):
                 proc.wait()
 
         logs = slurp(os.path.join(prefix, "logs/error.log"))
-        self.assertIn('rule="canary"', logs)
         self.assertEqual(log_problems(logs), [])
+
+    def test_secret_traps_and_canaries_ban_whatever_the_threshold(self):
+        # a threshold no ordinary trap reaches alone
+        with self.serve(500) as (prefix, port, token, secret):
+            d = os.path.join(prefix, "conf/mir4ge")
+            branch = re.search(r'\[branch "(\w+)"\]', slurp(
+                os.path.join(d, "fake/git-config.txt"))).group(1)
+            bearer = {"Authorization": "Bearer " + token}
+
+            def state(ip):
+                with open(os.path.join(prefix, "logs/state.log")) as f:
+                    return [state_of(l) for l in f if l.startswith(ip + " ")]
+
+            # the decoy HEAD; an ordinary trap does not ban at 500
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/.git/HEAD", ip)[::2],
+                             (200, ("ref: refs/heads/%s\n" % branch).encode()))
+            self.assertEqual(request(port, "/", ip)[0], 200)
+
+            # one hit on a secret trap bans, with or without the final "/";
+            # it is named, whatever the path
+            for path in (secret, secret.rstrip("/"), secret.upper() + "x"):
+                with self.subTest(path=path):
+                    ip = fresh_ip()
+                    request(port, path, ip)
+                    self.assertEqual(request(port, "/", ip)[0], 403)
+                    self.assertEqual(state(ip)[0][1:6],
+                                     ["trap", "1000", "new", "0", "trap:secret"])
+
+            # so does the admin path the decoy names, and nothing else
+            crumb = re.search(r"^mir4ge_trap = (/\S+) ", slurp(os.path.join(
+                d, "local/breadcrumbs.conf")), re.M).group(1)
+            ip = fresh_ip()
+            request(port, crumb + "/", ip)
+            self.assertEqual(request(port, "/", ip)[0], 403)
+            self.assertEqual(state(ip)[0][1:6],
+                             ["trap", "1000", "new", "0", "trap:breadcrumb"])
+
+            # so does a stolen secret, in a header or in the query string
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/api/me", ip, headers=bearer)[0],
+                             403)
+            self.assertEqual(request(port, "/", ip)[0], 403)
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/?api_key=" + token, ip)[0], 403)
+            # as it was written: a key in other letters opens nothing anyway
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/?api_key=" + token.lower(), ip)[0],
+                             200)
+
+            # a client banned by a secret trap shows the secret it uses next
+            ip = fresh_ip()
+            request(port, secret, ip)
+            self.assertEqual(request(port, "/", ip, headers=bearer)[0], 403)
+            self.assertEqual(state(ip)[-1][1:6],
+                             ["ban", "1000", "active", "1", "-"])
+
+            # the secret on the decoy it came from: the decoy answers
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/.env", ip, headers=bearer)[0], 200)
+            self.assertEqual(state(ip)[-1][1:6],
+                             ["trap", "1010", "new", "1", "trap:/.env"])
+
+            # a SQL injection probe carrying the stolen key: banned by the key
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/?id=1+union+select+1", ip,
+                                     headers=bearer)[0], 403)
+            self.assertEqual(state(ip)[-1][1:6],
+                             ["ban", "1005", "new", "1", "sig:canary"])
+
+            # an unknown token is nobody's business
+            ip = fresh_ip()
+            self.assertEqual(request(port, "/", ip, headers={
+                "Authorization": "Bearer " + "a1" * 20})[0], 200)
+            self.assertEqual(state(ip)[-1][1:6], ["pass", "0", "none", "0", "-"])
+
+            # a page on https://<token>.example cannot ban its visitors:
+            # browsers send host names in small letters, canaries tell case
+            tokens = re.search(r'"\(\?-i\)([^"]+)"', slurp(os.path.join(
+                d, "local/canaries.conf"))).group(1).split("|")
+            self.assertIn(token, tokens)
+            for t in tokens:
+                self.assertRegex(t, "[A-Z]")
+                self.assertRegex(t, "[a-z]")
+                for name in ("Referer", "Origin"):
+                    ip = fresh_ip()
+                    self.assertEqual(request(port, "/", ip, headers={
+                        name: "https://%s.example" % t.lower()})[0], 200)
+                    self.assertEqual(state(ip)[-1][1:6],
+                                     ["pass", "0", "none", "0", "-"])
+                # the key as it was written still bans, in any header
+                ip = fresh_ip()
+                self.assertEqual(request(port, "/", ip, headers={
+                    "X-Api-Key": t})[0], 403)
+
+        logs = slurp(os.path.join(prefix, "logs/error.log"))
+        self.assertIn('rule="canary"', logs)
+        # what mir4ge writes; nginx adds the request line the client sent
+        own = [l.split(", client: ")[0] for l in logs.splitlines()
+               if "mir4ge:" in l]
+        self.assertTrue(own)
+        for line in own:
+            self.assertNotIn(token, line)
+
+    def test_no_rule_bans_on_its_own_above_1000(self):
+        for threshold, banned in ((1000, True), (1001, False),
+                                  (100000, False)):
+            with self.subTest(threshold=threshold):
+                with self.serve(threshold) as (prefix, port, token, secret):
+                    ip = fresh_ip()
+                    request(port, secret, ip)
+                    self.assertEqual(request(port, "/", ip)[0],
+                                     403 if banned else 200)
+                    ip = fresh_ip()
+                    request(port, "/api/me", ip, headers={
+                        "Authorization": "Bearer " + token})
+                    self.assertEqual(request(port, "/", ip)[0],
+                                     403 if banned else 200)
+
+                    # one request adds up its trap and signature points
+                    ip = fresh_ip()
+                    status = request(port, "/.svn/entries", ip, headers={
+                        "Authorization": "Bearer " + token})[0]
+                    self.assertEqual(status, 404)
+                    self.assertEqual(request(port, "/", ip)[0],
+                                     403 if threshold <= 1010 else 200)
+                # nginx -c reports configuration warnings on stderr
+                # until it has opened the configured error log
+                logs = (slurp(os.path.join(prefix, "logs/stderr.log"))
+                        + slurp(os.path.join(prefix, "logs/error.log")))
+                self.assertEqual("no rule bans on its own" in logs,
+                                 not banned)
 
     def test_robots_merge(self):
         prefix = make_prefix()
@@ -1752,7 +2712,7 @@ class Init(unittest.TestCase):
 
         def traps():
             conf = slurp(os.path.join(d, "local/secret-traps.conf"))
-            return re.findall(r"mir4ge_trap (/\S+/)[ ;]", conf)
+            return [p + "/" for p in re.findall(r"mir4ge_trap (/\S+) ", conf)]
 
         def expected(paths):
             lines = "".join("Disallow: %s\n" % p for p in paths)
