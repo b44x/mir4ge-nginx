@@ -413,13 +413,15 @@ look different from a real site:
   directories. If `flock` is missing or a lock fails, the script warns
   and does not keep runs apart: run one initializer at a time.
   The script writes every file first and then renames them into place
-  one after the other. A run that fails leaves the previous files; one
-  cut short between two renames leaves no `local/.initialized`, so the
-  next run generates everything again. A new file keeps the owner, group,
-  mode and ACL of the file it replaces; where it cannot, only its owner
-  may read it. Hard links keep pointing to the old files. Wait for
-  initialization to finish before reloading nginx so the decoys and
-  their canaries match.
+  one after the other. Each rename is atomic; replacing the whole set is
+  not. A run that fails before the renames leaves the previous files. A
+  failure during the renames can leave a partly replaced set and no
+  `local/.initialized`; the next run then generates everything again and
+  repairs it. After any error, run `mir4ge-init` again until it finishes
+  without one, then `nginx -t`, and only then reload nginx. A new file
+  keeps the owner, group, mode and ACL of the file it replaces; where it
+  cannot, only its owner may read it. Hard links keep pointing to the
+  old files.
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
   2 to 5 random paths of different shapes that are in no public rule list,
   plus `robots.txt` lines and hidden links that lead to them (paste
