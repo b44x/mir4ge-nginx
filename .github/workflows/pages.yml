@@ -1,0 +1,76 @@
+name: Pages
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pages.yml'
+      - 'Makefile'
+      - 'README.md'
+      - 'conf/**'
+      - 'docs/**'
+      - 'examples/**'
+      - 'src/ngx_http_mir4ge_module.c'
+      - 'tools/build-docs'
+      - 'tools/docs/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pages.yml'
+      - 'Makefile'
+      - 'README.md'
+      - 'conf/**'
+      - 'docs/**'
+      - 'examples/**'
+      - 'src/ngx_http_mir4ge_module.c'
+      - 'tools/build-docs'
+      - 'tools/docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Pandoc 3.8.2.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o pandoc.tar.gz https://github.com/jgm/pandoc/releases/download/3.8.2.1/pandoc-3.8.2.1-linux-amd64.tar.gz
+          echo 'b362815e21d8ad3629c124aa92baf54558da086ad72374b4f6fdd97b9f3275b0  pandoc.tar.gz' | sha256sum --check
+          tar -xzf pandoc.tar.gz pandoc-3.8.2.1/bin/pandoc
+          echo "$RUNNER_TEMP/pandoc-3.8.2.1/bin" >> "$GITHUB_PATH"
+      - name: Build and verify the site
+        run: |
+          make docs
+          make docs-check
+          for script in docs/*.js; do node --check "$script"; done
+      - name: Upload the checked public files
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: docs
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -17,12 +17,24 @@ can be held in a tarpit instead of getting a tell-tale 403.
 
 By Michell Hoduń ([b4x](https://github.com/b44x)).
 
+[![A scanner hits the /.env trap. Its next request waits 24.14 seconds. A visitor from another IP gets the page in 2.48 ms.](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo.gif)](https://b44x.github.io/mir4ge-nginx/#demo)
+
+[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
+
+The animation shows one local Docker run with two simulated clients.
+The wait plays at 4× speed in the GIF. A trap can also return a 404 and
+still trigger a ban.
+
 ## Quick start
 
-Try it with Docker (amd64 and arm64):
+Start the example on localhost (amd64 or arm64). Run the curl commands
+in a second terminal.
 
 ```sh
-docker run --rm -p 8080:80 ghcr.io/b44x/mir4ge-nginx:edge
+docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:edge
+```
+
+```sh
 curl -i http://127.0.0.1:8080/        # 200
 curl -i http://127.0.0.1:8080/.env    # a decoy, and you are banned
 curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
@@ -530,19 +542,27 @@ log line of a request that carried a canary has `canary=yes` after
 `banned=`: check log parsers anchored at the end of the line or expecting
 `banned=yes rule=`.
 
-Going back to 0.1.3: it refuses `name=` on traps and the new variables, so
-nginx would not start. Before starting it, remove them from the files
-`mir4ge-init` wrote, in the mir4ge directory:
+### Rolling back to 0.1.3
 
-```sh
-sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
-```
+Prepare the configuration **before restarting nginx with 0.1.3**. The old
+module rejects the new trap names, variables and tarpit overflow option.
 
-and use 0.1.3's own `http.conf`, `server.conf` and `rules/` (the image
-brings them, unless the whole directory is a volume); take out
-`overflow=` from `mir4ge_tarpit` and any `include` of `static-site.conf`,
-which 0.1.3 does not have. Secret traps, canaries and the breadcrumb keep
-working.
+1. In the mir4ge directory, remove trap names from the generated files.
+
+   ```sh
+   sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
+   ```
+
+2. Restore `http.conf`, `server.conf` and `rules/` from 0.1.3. The old
+   image provides them unless a volume covers the whole directory.
+3. In custom configuration files, remove `name=` from `mir4ge_trap`,
+   `overflow=` from `mir4ge_tarpit` and any include of `static-site.conf`.
+   Remove `$mir4ge_ban_state` and `$mir4ge_canary_hit` from your own
+   `log_format` directives and any other references to these variables.
+4. Check the prepared configuration with `nginx -t` using the 0.1.3 module
+   or image before starting the service.
+
+Secret traps, canaries and the breadcrumb keep working on 0.1.3.
 
 ## Memory and performance
 

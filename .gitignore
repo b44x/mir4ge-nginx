@@ -1,3 +1,6 @@
 # local canary tokens: keep real ones out of git
 fake/*.local.txt
 .DS_Store
+
+# Built from README.md and example configs by make docs
+/docs/configuration.html

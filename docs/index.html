@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>mir4ge — Decoys for web scanners in NGINX</title>
+  <meta name="description" content="Replay a scanner hitting a fake .env file and see how mir4ge handles its next request in NGINX. Try the open-source module locally with Docker.">
+  <link rel="icon" href="sun.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="horizon.js"></script>
+  <script defer src="copy.js"></script>
+  <script defer src="replay.js"></script>
+</head>
+<body>
+  <header class="wrap">
+    <a class="brand" href="./"><img src="sun.svg" alt="" width="31" height="31">mir4ge</a>
+    <nav aria-label="Main">
+      <a href="#demo">Demo</a>
+      <a href="#guide">How it works</a>
+      <a href="#start">Quick start</a>
+      <a href="configuration.html">Docs</a>
+      <a class="repo" href="https://github.com/b44x/mir4ge-nginx">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.66 22.6c.58.1.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.52-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.38.96.1-.75.4-1.26.74-1.56-2.58-.29-5.29-1.29-5.29-5.73 0-1.27.45-2.3 1.19-3.12-.12-.29-.52-1.47.12-3.07 0 0 .98-.31 3.2 1.19A11.1 11.1 0 0 1 12 6.27c.98 0 1.97.13 2.89.39 2.21-1.5 3.19-1.19 3.19-1.19.64 1.6.24 2.78.12 3.07a4.5 4.5 0 0 1 1.2 3.12c0 4.45-2.72 5.43-5.31 5.72.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+        GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <canvas id="sky" aria-hidden="true"></canvas>
+      <div class="wrap">
+        <div class="label"><i></i> Open-source NGINX module</div>
+        <h1>Make scanners<br>chase a <em>mirage.</em></h1>
+        <p>Set a trap at <code>/.env</code>. A single request can trigger a ban, even when NGINX returns a 404.</p>
+        <div class="actions">
+          <a class="primary" id="watch" href="#demo"><span aria-hidden="true">▶</span> Play demo</a>
+          <a class="secondary" href="#start"><b aria-hidden="true">&gt;_</b> Try with Docker</a>
+        </div>
+      </div>
+    </section>
+    <section class="wrap" id="demo" aria-label="Interactive request replay">
+      <div class="console">
+        <div class="bar">
+          <h2><i></i> Request replay</h2>
+          <div class="switch" aria-label="Replay view" role="group">
+            <button type="button" aria-pressed="true" id="traffic">Traffic</button>
+            <button type="button" aria-pressed="false" id="log">NGINX log</button>
+          </div>
+        </div>
+        <div id="rows">
+          <div class="row">
+            <div class="client"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1"/></svg>Scanner</div>
+            <code>GET /.env</code><span class="result">200 OK · Decoy</span><strong>507 bytes</strong>
+          </div>
+          <div class="row" id="wait">
+            <div class="client"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1"/></svg>Scanner</div>
+            <code>GET /</code><span class="result">No HTTP reply</span><strong>24.14 s</strong>
+          </div>
+          <div class="row visitor" id="pass">
+            <div class="client"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Visitor</div>
+            <code>GET /</code><span class="result">200 OK · Page</span><strong>2.48 ms</strong>
+          </div>
+        </div>
+        <div id="logs" hidden>
+          <code>127.0.0.2  GET /.env  200  507  mir4ge=trap  score=10  rule=trap:/.env  ban=new</code>
+          <code>127.0.0.3  GET /     200  896  mir4ge=pass  score=0   rule=-           ban=none</code>
+          <code>127.0.0.2  GET /     444    0  mir4ge=ban   score=10  rule=-           ban=active</code>
+        </div>
+        <div class="controls">
+          <button type="button" id="toggle" aria-label="Replay">↻</button>
+          <input type="range" min="0" max="34" value="34" step=".01" id="seek" aria-label="Position in replay">
+          <output id="time" for="seek" aria-live="off">0:34 / 0:34</output>
+          <button type="button" id="speed" title="Change playback speed (4× mutes narration)">1×</button>
+          <button type="button" id="voice" aria-label="Narration" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Z M16 9q3 3 0 6 M19 6q6 6 0 12"/></svg>
+            <span>Voice on</span>
+          </button>
+          <audio id="audio" preload="none" src="replay.mp3"></audio>
+        </div>
+      </div>
+      <p class="note" id="caption">One local Docker run with two simulated clients. The scanner saw no response. NGINX logged <code>444</code>.</p>
+      <noscript>Enable JavaScript for playback. The results above are from the completed run.</noscript>
+    </section>
+    <section class="wrap block" id="guide">
+      <div class="label"><i></i> How it works</div>
+      <h2>One trap. Two different outcomes.</h2>
+      <div class="steps">
+        <article><span>01</span><h3>Set a trap</h3><p>Choose a path your app never uses. Return a 404 or serve a decoy, like the fake <code>.env</code> file in the demo.</p></article>
+        <article><span>02</span><h3>Score the hit</h3><p>The trap adds 10 points, enough to reach the ban threshold in this configuration. NGINX workers share the score and ban.</p></article>
+        <article><span>03</span><h3>Delay the next request</h3><p>The tarpit holds the scanner’s next request, then closes the connection. A visitor from a different IP gets the page as usual.</p></article>
+      </div>
+      <a class="link" href="configuration.html">Explore the configuration →</a>
+    </section>
+    <section class="wrap block" id="start">
+      <div class="label"><i></i> Quick start</div>
+      <h2>Try it on localhost.</h2>
+      <p>Start the example container, then run the requests in a second terminal.</p>
+      <div class="cmd"><pre><code>docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:edge</code></pre><button type="button">Copy</button></div>
+      <div class="cmd"><pre><code>curl -i http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/.env
+curl -i http://127.0.0.1:8080/</code></pre><button type="button">Copy</button></div>
+      <p>The last request should wait 15–30 seconds, then end with an empty reply. Stop the container with <kbd>Ctrl+C</kbd>.</p>
+      <p>Before deploying, <a href="configuration.html#client-addresses">check the client IP behind your proxy</a> and test with <code>mir4ge_dry_run on;</code>. Tarpits hold connections open. <a href="configuration.html#known-limitations">Read the limitations ↗</a></p>
+    </section>
+  </main>
+  <footer class="wrap"><span>mir4ge by <a href="https://github.com/b44x">Michell Hoduń</a></span><a href="https://github.com/b44x/mir4ge-nginx/releases">Releases ↗</a><a href="https://github.com/b44x/mir4ge-nginx/security">Security ↗</a><a href="https://github.com/b44x/mir4ge-nginx/blob/main/LICENSE">BSD-2-Clause ↗</a></footer>
+</body>
+</html>

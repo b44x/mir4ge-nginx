@@ -64,3 +64,12 @@ smoke: release
 clean:
 	-docker rm -f mir4ge-smoke
 	-docker rmi $(IMAGE) $(TEST_IMAGE) $(FUZZ_IMAGE)
+
+.PHONY: docs docs-check
+## regenerate or verify the GitHub Pages configuration reference
+docs:
+	./tools/build-docs
+
+docs-check:
+	./tools/build-docs --check
+	python3 tools/docs/check-site.py

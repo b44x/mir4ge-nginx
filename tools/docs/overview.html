@@ -1,0 +1,9 @@
+<p class="intro">Start in observation mode. Check which clients would be banned before you switch on enforcement.</p>
+<div class="notice"><strong>Using a proxy or CDN?</strong> Check the <a href="#client-addresses">client address</a> first. If NGINX sees the proxy as the client, one trap hit can block everyone behind it.</div>
+<h3>1. Load the module and rules</h3>
+<p>Start with the <a href="#nginx-conf">complete NGINX example</a>. It includes <a href="#http-conf">http.conf</a> for shared state and <a href="#server-conf">server.conf</a> for the site’s rules. Choose <a href="#rule-packs">rule packs</a> that match your application.</p>
+<h3>2. Observe real requests</h3>
+<p>Inside the protected <code>server</code> block, enable <a href="#mir4ge_dry_run">dry run</a>. Protect real files separately. Requests still reach the application during observation.</p>
+<div class="cmd"><pre><code>mir4ge_dry_run on;</code></pre><button type="button">Copy</button></div>
+<h3>3. Decide what to block</h3>
+<p>Check the <a href="#logs">logs</a> for false positives. Review the <a href="#mir4ge_zone">threshold</a> and choose a <a href="#mir4ge_action">ban action</a>. Use <code>deny</code> if your proxy limits upstream connections. When ready, disable dry run, validate the configuration with <code>nginx -t</code>, then reload.</p>
