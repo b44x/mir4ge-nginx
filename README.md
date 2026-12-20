@@ -17,6 +17,14 @@ can be held in a tarpit instead of getting a tell-tale 403.
 
 By Michell Hoduń ([b4x](https://github.com/b44x)).
 
+[![A scanner hits the /.env trap. Its next request waits 24.14 seconds. A visitor from another IP gets the page in 2.48 ms.](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo.gif)](https://b44x.github.io/mir4ge-nginx/#demo)
+
+[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
+
+The animation shows one local Docker run with two simulated clients.
+The wait plays at 4× speed in the GIF. A trap can also return a 404 and
+still trigger a ban.
+
 ## Quick start
 
 Start the example on localhost (amd64 or arm64). Run the curl commands
