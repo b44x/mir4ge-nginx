@@ -44,6 +44,15 @@ replaced as a whole. `/metrics` shows a count only once it is saved.
   from their start: lines still in them are counted again. Each of these
   raises `..._source_gaps_total`, except writes to a rotated file that was let
   go.
+- **`copytruncate` is not always noticed.** The exporter tells a truncated
+  log by its size, its first 256 bytes and the 256 bytes before the place it had
+  read to. If the log has grown back to its old size by the next look and all
+  of these are the same as before, lines are missed with no gap reported and
+  `..._source_complete` at 1. Nothing in the file can tell when all that was
+  read is there again. A time in each line, as in `mir4ge_json`, makes that
+  unlikely; lines without one can repeat. Rotate by renaming, with `create` and
+  `nginx -s reopen`, and keep `--rotate-wait` longer than nginx needs to
+  finish writing the old file.
 - **A deleted state file is not noticed.** It looks like a first start: counts
   begin again from what is in the logs, with no gap reported and
   `..._source_complete` at 1. That is true of this process and says nothing
@@ -60,8 +69,8 @@ replaced as a whole. `/metrics` shows a count only once it is saved.
   saved: they describe the running process.
 
 The file is private (0600), has a format version and a checksum, and holds
-log paths, inode numbers, offsets, a hash of each log's first 256 bytes and
-the counts: no line and nothing a client sent. A damaged one is kept as
+log paths, inode numbers, offsets, hashes of the two
+256-byte pieces of each log named above, and the counts: no line and nothing a client sent. A damaged one is kept as
 `.bad`. One process at a time can use it (`FILE.lock`); keep it on a local
 disk. The exporter refuses to start when it cannot read the file or does not
 know its format, rather than replace it.

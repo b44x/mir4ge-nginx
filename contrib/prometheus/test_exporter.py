@@ -378,6 +378,43 @@ class Sources(unittest.TestCase):
         self.assertEqual(cget(c, "mir4ge_exporter_source_gaps_total", site="s", kind="error",
                               reason="truncated"), 1)
 
+    COMMON = "constant\n" * 800                      # 7200 bytes: the same beginning
+
+    def test_a_truncation_behind_the_same_beginning_is_noticed(self):
+        self.write(self.err, self.COMMON + uniq(1) + uniq(2))
+        s, c, got = self.source()
+        s.poll(got.append)
+        self.write(self.err, self.COMMON + uniq(3) * 5, mode="w")
+        s.poll(got.append)
+        self.assertEqual((len(got), s.gaps, s.complete()), (802 + 805, 1, False))
+
+    def test_a_truncation_that_repeats_all_that_was_read_goes_unseen(self):
+        # a limit README states, not a wish: nothing in the file tells
+        self.write(self.err, uniq(1) * 4)
+        s, c, got = self.source()
+        s.poll(got.append)
+        self.write(self.err, uniq(1) * 4 + uniq(3) * 2, mode="w")
+        s.poll(got.append)
+        self.assertEqual((len(got), s.gaps, s.complete()), (6, 0, True))
+
+    def test_a_truncation_that_changes_only_the_middle_goes_unseen(self):
+        # the same limit: both pieces are the same, what lies between is not
+        ends = "a" * 299 + "\n", "b" * 299 + "\n"
+        self.write(self.err, ends[0] + uniq(1) + ends[1])
+        s, c, got = self.source()
+        s.poll(got.append)
+        self.write(self.err, ends[0] + uniq(2) + ends[1] + uniq(3), mode="w")
+        s.poll(got.append)
+        self.assertEqual((len(got), s.gaps, s.complete()), (4, 0, True))
+
+    def test_appending_is_never_taken_for_truncation(self):
+        rng = random.Random(3)
+        s, c, got = self.source(max_line=1024)
+        for i in range(3000):                      # whole, partial, empty and overlong lines
+            self.write(self.err, rng.choice((uniq(i), "x" * rng.randrange(3000), "\n", "y" * rng.randrange(40))))
+            s.poll(got.append)
+        self.assertEqual((s.gaps, s.up), (0, True))
+
     # -- restarts ------------------------------------------------------------
     def restarts(self, between):
         for i in range(3):
@@ -1036,6 +1073,50 @@ class Saving(unittest.TestCase):
         n = get(scrape(), "mir4ge_exporter_state_writes_total")
         time.sleep(1)
         self.assertEqual(get(scrape(), "mir4ge_exporter_state_writes_total"), n)
+
+    def test_a_rewrite_behind_the_same_beginning_while_stopped(self):
+        with open(self.acc, "w") as f:
+            f.write(Sources.COMMON + uniq(1, mir4ge="trap"))
+        run(self.args())
+        with open(self.acc, "r+") as f:
+            f.truncate(0)
+            f.write(Sources.COMMON + uniq(2, mir4ge="trap") * 3)
+        m = run(self.args())[1]
+        self.assertEqual((self.traps(m), get(m, "mir4ge_exporter_source_gaps_total", site="s", kind="access",
+                                             reason="changed_while_stopped")), (1 + 3, 1))
+
+    def test_a_state_without_the_second_piece_is_still_good(self):
+        self.add(3)
+        run(self.args())
+        with open(self.state) as f:
+            data = json.load(f)["data"]
+        for p in data["places"].values():
+            del p["tail_k"], p["tail"]
+        with open(self.state, "w") as f:
+            json.dump({"version": ex.STATE_VERSION, "sha256": ex.digest(data), "data": data}, f)
+        self.add(1)
+        code, m, _ = run(self.args())
+        self.assertEqual((code, self.traps(m), get(m, "mir4ge_exporter_source_complete", site="s", kind="access"),
+                          get(m, "mir4ge_exporter_state_errors_total", op="load")), (0, 4, 1, 0))
+
+    def test_a_state_without_the_second_piece_gets_it_without_new_lines(self):
+        with open(self.acc, "w") as f:
+            f.write(Sources.COMMON + uniq(1, mir4ge="trap") * 8)
+        run(self.args())
+        with open(self.state) as f:
+            data = json.load(f)["data"]
+        for p in data["places"].values():
+            del p["tail_k"], p["tail"]
+        with open(self.state, "w") as f:
+            json.dump({"version": ex.STATE_VERSION, "sha256": ex.digest(data), "data": data}, f)
+        for _ in range(2):                         # two starts on a quiet log
+            self.assertEqual(self.traps(run(self.args())[1]), 8)
+        with open(self.acc, "r+") as f:
+            f.truncate(0)
+            f.write(Sources.COMMON + uniq(2, mir4ge="trap") * 12)
+        m = run(self.args())[1]
+        self.assertEqual((self.traps(m), get(m, "mir4ge_exporter_source_gaps_total", site="s", kind="access",
+                                             reason="changed_while_stopped")), (8 + 12, 1))
 
     def test_an_overlong_line_over_a_restart(self):
         with open(self.acc, "w") as f:

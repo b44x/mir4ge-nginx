@@ -78,7 +78,8 @@ GAP_REASONS = ("truncated", "rotated_while_stopped", "changed_while_stopped",
                "unverifiable", "internal")
 STATE_VERSION = 3
 STATE_MAX = 4 << 20   # bytes; the closed label lists keep it far below
-HEAD = 256            # bytes of a file's start that identify its content
+HEAD = 256            # bytes of a file's start, and before our place in it, that tell it
+                      # is still the file we read
 CHUNK = 65536
 STALL = 30            # seconds without a finished round: the file hangs
 
@@ -243,10 +244,19 @@ class Reader:
         self.off = 0                     # bytes read from the file
         self.buf, self.skipping = b"", False
         self.head_k, self.head = 0, ""
+        self.tail = b""                  # the last HEAD bytes before pos()
         self.last_data = time.monotonic()
 
     def pos(self):
         return self.off - len(self.buf)  # end of the last complete line
+
+    def passed(self, data):
+        """data was read, and what is left of it is in buf."""
+        n = len(data) - len(self.buf)
+        self.tail = (self.tail + data[max(0, n - HEAD):n])[-HEAD:]
+
+    def before(self, off, k):
+        return os.pread(self.fd, k, off - k)
 
     def start_at(self, off):
         os.lseek(self.fd, off, os.SEEK_SET)
@@ -261,8 +271,11 @@ class Reader:
         if k > self.head_k:
             self.head_k, self.head = k, self.fingerprint(k) or ""
 
-    def head_ok(self):
-        return not self.head_k or self.fingerprint(self.head_k) == self.head
+    def same(self):
+        """Whether what was read is still there, as far as its first and last
+        bytes tell."""
+        return ((not self.head_k or self.fingerprint(self.head_k) == self.head)
+                and self.before(self.pos(), len(self.tail)) == self.tail)
 
     def close(self):
         os.close(self.fd)
@@ -339,9 +352,11 @@ class Source:
             got += len(chunk)
             r.off += len(chunk)
             r.last_data = time.monotonic()
+            data = r.buf + chunk
             if r.skipping:                # inside an overlong line, already counted
                 nl = chunk.find(b"\n")
                 if nl < 0:
+                    r.passed(data)
                     continue
                 chunk, r.skipping = chunk[nl + 1:], False
             parts = (r.buf + chunk).split(b"\n")
@@ -354,6 +369,7 @@ class Source:
             if len(r.buf) > self.max_line:
                 r.buf, r.skipping = b"", True
                 self.overlong()
+            r.passed(data)
             r.take_head()
         return True
 
@@ -389,6 +405,7 @@ class Source:
             if self.cur:
                 place = {"ino": self.cur.ino, "off": self.cur.pos(), "skipping": self.cur.skipping,
                          "head_k": self.cur.head_k, "head": self.cur.head,
+                         "tail_k": len(self.cur.tail), "tail": hashlib.sha256(self.cur.tail).hexdigest(),
                          "draining": bool(self.retired), "gap": self.last_gap}
             counts, self.round = self.round, {}
             self.ledger.apply(counts, self.key, place)
@@ -405,11 +422,11 @@ class Source:
         if self.cur:
             # the file we follow, before reading on: truncated (copytruncate)
             # or rewritten in place since the last round?
-            if os.fstat(self.cur.fd).st_size < self.cur.off or not self.cur.head_ok():
+            if os.fstat(self.cur.fd).st_size < self.cur.off or not self.cur.same():
                 if self.cur.pos() > 0:
                     self.gap("truncated")
                 self.cur.start_at(0)
-                self.cur.head_k, self.cur.head = 0, ""
+                self.cur.head_k, self.cur.head, self.cur.tail = 0, "", b""
             more = self.drain(self.cur, handle) or more
 
         try:
@@ -486,13 +503,15 @@ class Source:
         if saved["ino"] != st.st_ino:
             self.gap("rotated_while_stopped")
             return
-        if st.st_size < saved["off"] or (saved["head_k"] and
-                                         r.fingerprint(saved["head_k"]) != saved["head"]):
+        tail = r.before(saved["off"], saved["tail_k"])
+        if st.st_size < saved["off"] or hashlib.sha256(tail).hexdigest() != saved["tail"] or (
+                saved["head_k"] and r.fingerprint(saved["head_k"]) != saved["head"]):
             self.gap("changed_while_stopped")
             return
         r.start_at(saved["off"])
         r.skipping = saved["skipping"]
         r.head_k, r.head = saved["head_k"], saved["head"]
+        r.tail = r.before(saved["off"], min(HEAD, saved["off"]))   # an earlier version kept none
 
     def close(self):
         for r in self.retired + ([self.cur] if self.cur else []):
@@ -663,12 +682,13 @@ class State:
                     raise ValueError("count")
                 if labels.get("site") in sites:
                     counts[series(name, labels)] = v
-            if not all(valid_place(p) for p in data["places"].values()):
+            places = {k: {**NO_TAIL, **p} for k, p in data["places"].items()}
+            if not all(valid_place(p) for p in places.values()):
                 raise ValueError("place")
             canary = {(s, m): t for s, m, t in data["canary"]
                       if s in sites and m in MODES and type(t) is int}
             self.live.set("mir4ge_exporter_state_last_save_timestamp_seconds", {}, written)
-            return counts, data["places"], canary
+            return counts, places, canary
         except OSError as e:
             sys.exit(f"cannot read the state file {self.path}: {e.strerror}")
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -733,10 +753,14 @@ def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+NO_TAIL = {"tail_k": 0, "tail": hashlib.sha256(b"").hexdigest()}   # an earlier version's place
+
+
 def valid_place(p):
     return (isinstance(p, dict) and all(type(p.get(k)) is int and p[k] >= 0
-                                        for k in ("ino", "off", "head_k", "gap"))
-            and p["head_k"] <= HEAD and isinstance(p.get("head"), str)
+                                        for k in ("ino", "off", "head_k", "tail_k", "gap"))
+            and max(p["head_k"], p["tail_k"]) <= HEAD and p["tail_k"] <= p["off"]
+            and isinstance(p.get("head"), str) and isinstance(p.get("tail"), str)
             and all(isinstance(p.get(k), bool) for k in ("draining", "skipping")))
 
 
