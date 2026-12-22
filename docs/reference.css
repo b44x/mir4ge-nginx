@@ -101,3 +101,14 @@ footer{border-top:1px solid var(--line)}
   .error-log .entry{display:grid;grid-template-columns:17ch 1fr 13ch 12ch}
   .error-log .request-fields{grid-column:1/-1}
 }
+
+/* Table cells in the guides contain long metric names and scenarios. */
+#prometheus td:first-child{width:45%}
+#prometheus td code{box-decoration-break:clone;-webkit-box-decoration-break:clone}
+@media(max-width:600px){
+  #prometheus table,#efficacy table,#keeping-visitors-in table{font-size:14px}
+  #prometheus td,#efficacy td,#keeping-visitors-in td{padding:10px 5px}
+  #prometheus tr{display:grid;grid-template-columns:1fr;border-bottom:1px solid var(--line);padding:10px 0}
+  #prometheus td,#prometheus td:first-child{width:auto;border:0;padding:4px 0}
+  #prometheus thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+}

@@ -25,6 +25,16 @@ the parser. The site check verifies the public file list and local links.
 When adding an asset, also review the list in `tools/docs/check-site.py`.
 Never put credentials, raw production logs or site-specific decoys in `docs/`.
 
+## Tool guides
+
+The reference adds a guide when the corresponding Python tool is present.
+Edit `tests/efficacy/README.md` for the efficacy benchmark. The exporter
+guide combines the introduction and troubleshooting table from
+`contrib/prometheus/README.md` with `tools/docs/prometheus.md`.
+Keep the first heading of each README as the title. Check PromQL against
+a local exporter when metric names change. Pages only serves static examples.
+It never connects to a monitoring endpoint.
+
 ## Benchmarks
 
 The page template is `tools/docs/benchmarks.html`. Edit the styles and
