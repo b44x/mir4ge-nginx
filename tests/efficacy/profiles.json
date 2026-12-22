@@ -1,0 +1,147 @@
+{
+  "_comment": "Configurations under test. {conf} is nginx's configuration directory, where mir4ge/ (conf, rules, fake and the local/ files of mir4ge-init) is installed. {proxy} is what hands a request to the benchmark's application. Each profile gets a server of its own; identical http lines are written once. Sessions never share a client address, so profiles may share a zone.",
+  "profiles": {
+    "minimal": {
+      "desc": "one rule file, defaults",
+      "http": "mir4ge_zone zone=minimal:4m threshold=10 ban=1h window=10m;",
+      "server": "mir4ge zone=minimal;\ninclude {conf}/mir4ge/rules/traps-common.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "minimal-ban60": {
+      "desc": "minimal with a plain short ban=60s (v0.1.5)",
+      "http": "mir4ge_zone zone=minimal60:4m threshold=10 ban=60s window=10m;",
+      "server": "mir4ge zone=minimal60;\ninclude {conf}/mir4ge/rules/traps-common.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "minimal-ban300": {
+      "desc": "minimal with ban=5m",
+      "http": "mir4ge_zone zone=minimal300:4m threshold=10 ban=5m window=10m;",
+      "server": "mir4ge zone=minimal300;\ninclude {conf}/mir4ge/rules/traps-common.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "minimal-ban5": {
+      "desc": "minimal with ban=5s: how access comes back, measured in seconds",
+      "http": "mir4ge_zone zone=minimal5:4m threshold=10 ban=5s window=10m;",
+      "server": "mir4ge zone=minimal5;\ninclude {conf}/mir4ge/rules/traps-common.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "static": {
+      "desc": "examples/static-site.conf: a static site, PHP traps, no 404 counter",
+      "http": "mir4ge_zone zone=static:4m threshold=30 window=2m ban=5m ipv6_prefix=128;\nmap $status $mir4ge_no_store { 403 no-store; 404 no-store; default \"\"; }",
+      "server": "include {conf}/mir4ge/static-site.conf;",
+      "site": "static",
+      "traps": [
+        "/info.php",
+        "/shell.php",
+        "/adminer.php"
+      ]
+    },
+    "quickstart": {
+      "desc": "conf/http.conf and conf/server.conf with mir4ge-init",
+      "http": "include {conf}/mir4ge/http.conf;",
+      "server": "include {conf}/mir4ge/server.conf;",
+      "site": "proxy",
+      "secret": true,
+      "canary": true,
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "stealth": {
+      "desc": "quickstart with mir4ge_stealth on",
+      "http": "include {conf}/mir4ge/http.conf;",
+      "server": "include {conf}/mir4ge/server.conf;\nmir4ge_stealth on;",
+      "site": "proxy",
+      "secret": true,
+      "canary": true,
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "dryrun": {
+      "desc": "quickstart with mir4ge_dry_run on: nothing is refused",
+      "http": "include {conf}/mir4ge/http.conf;",
+      "server": "include {conf}/mir4ge/server.conf;\nmir4ge_dry_run on;",
+      "site": "proxy",
+      "secret": true,
+      "canary": true,
+      "dry": true,
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "deny-t20": {
+      "desc": "selected traps, no secret traps, 404 counter 50/10s score=5, threshold 20, ban 5m",
+      "http": "mir4ge_zone zone=deny20:4m threshold=20 window=2m ban=5m;",
+      "server": "mir4ge zone=deny20;\nmir4ge_action deny;\nmir4ge_notfound 50/10s score=5;\ninclude {conf}/mir4ge/rules/traps-common.conf;\ninclude {conf}/mir4ge/rules/traps-appliances.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "deny-t30": {
+      "desc": "deny-t20 with threshold 30",
+      "http": "mir4ge_zone zone=deny30:4m threshold=30 window=2m ban=5m;",
+      "server": "mir4ge zone=deny30;\nmir4ge_action deny;\nmir4ge_notfound 50/10s score=5;\ninclude {conf}/mir4ge/rules/traps-common.conf;\ninclude {conf}/mir4ge/rules/traps-appliances.conf;",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ]
+    },
+    "quickstart-img-404-off": {
+      "desc": "quickstart with the 404 counter off under /img/ (user images); traps still count there",
+      "http": "include {conf}/mir4ge/http.conf;",
+      "server": "include {conf}/mir4ge/server.conf;\n    location /img/ {\n        mir4ge_notfound off;\n        {proxy}\n    }",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ],
+      "secret": true,
+      "canary": true
+    },
+    "allowlist-redirect": {
+      "desc": "minimal, plus a location that trusts every benchmark address and hands requests to the application by try_files (a monitoring path, say); the ban must still apply where try_files leads",
+      "http": "mir4ge_zone zone=allowr:4m threshold=10 ban=1h window=10m;",
+      "server": "mir4ge zone=allowr;\n    include {conf}/mir4ge/rules/traps-common.conf;\n    location /status/ {\n        mir4ge_allow 198.18.0.0/15;\n        try_files $uri @app;\n    }\n    location @app {\n        {proxy}\n    }",
+      "site": "proxy",
+      "traps": [
+        "/.git-credentials",
+        "/.aws/credentials",
+        "/.ssh/id_rsa"
+      ],
+      "allowlist": true
+    }
+  }
+}
