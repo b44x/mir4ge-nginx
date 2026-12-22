@@ -1,0 +1,81 @@
+{
+ "minimal": {
+  "scan-404-burst": {"detected": false, "blocked": [], "application_calls": 300},
+  "scanner-ua": {"detected": false, "blocked": [], "application_calls": 3},
+  "probe-signature": {"detected": false, "blocked": [], "application_calls": 2},
+  "agent-traps-direct": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": false, "blocked": []},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": false, "blocked": []}
+ },
+ "minimal-ban5": {
+  "scan-404-burst": {"detected": false, "blocked": [], "application_calls": 300},
+  "scanner-ua": {"detected": false, "blocked": [], "application_calls": 3},
+  "probe-signature": {"detected": false, "blocked": [], "application_calls": 2},
+  "agent-traps-direct": {"detected": true, "blocked": ["0", "3"], "application_calls": 0},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": ["0", "3"], "application_calls": 0},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": false, "blocked": []},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": false, "blocked": []}
+ },
+ "quickstart": {
+  "scan-404-burst": {"detected": true, "blocked": ["0", "3", "8"]},
+  "scanner-ua": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "probe-signature": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "agent-decoy-then-canary": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 1},
+  "agent-secret-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 1},
+  "agent-traps-direct": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": true, "blocked": ["0", "3", "8"]},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": true, "blocked": ["0", "3", "8"]}
+ },
+ "dryrun": {
+  "scan-404-burst": {"detected": true, "blocked": []},
+  "scanner-ua": {"detected": true, "blocked": [], "application_calls": 3},
+  "probe-signature": {"detected": true, "blocked": [], "application_calls": 2},
+  "agent-decoy-then-canary": {"detected": true, "blocked": [], "application_calls": 3},
+  "agent-secret-trap": {"detected": true, "blocked": [], "application_calls": 2},
+  "agent-traps-direct": {"detected": true, "blocked": [], "application_calls": 3},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": [], "application_calls": 1},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": true, "blocked": []},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": true, "blocked": []}
+ },
+ "quickstart-img-404-off": {
+  "scan-404-burst": {"detected": true, "blocked": ["0", "3", "8"]},
+  "scanner-ua": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "probe-signature": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "agent-decoy-then-canary": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 1},
+  "agent-secret-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 1},
+  "agent-traps-direct": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": false, "blocked": []},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": false, "blocked": []}
+ },
+ "allowlist-redirect": {
+  "scan-404-burst": {"detected": false, "blocked": [], "application_calls": 300},
+  "scanner-ua": {"detected": false, "blocked": [], "application_calls": 3},
+  "probe-signature": {"detected": false, "blocked": [], "application_calls": 2},
+  "agent-traps-direct": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "banned-via-trusted-location": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "legit-browse": {"detected": false, "blocked": []},
+  "forced-xs-img-trap": {"detected": true, "blocked": ["0", "3", "8"], "application_calls": 0},
+  "gallery-40": {"detected": false, "blocked": []},
+  "gallery-200": {"detected": false, "blocked": []},
+  "nat-10-users": {"detected": false, "blocked": []},
+  "nat-40-users": {"detected": false, "blocked": []}
+ }
+}

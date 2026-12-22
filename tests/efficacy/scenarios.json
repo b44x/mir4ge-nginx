@@ -1,0 +1,627 @@
+{
+  "_comment": "Synthetic sessions. label: positive (an attacker mir4ge should detect and keep out), negative (a visitor, or traffic a visitor's browser was made to send, that should keep its access), boundary (near a limit on purpose: reported, never scored). Each user of a session is one client on the session's own address; users run at the same time. A step sends repeat requests (gap_ms apart, parallel at a time). With give_up_after: N the client stops after N requests in a row that timed out or were closed without an answer, as scanners do. Headers come from the presets of efficacy.py. Paths: @trapN is the profile's N-th trap, @decoy the decoy, @secret a secret trap of mir4ge-init, @canary a query carrying a decoy secret, {i} the request's number. With seeds: N a scenario runs N times, as id-01, id-02..., each with a random but repeatable path list; pace_ms starts requests on a fixed beat.",
+  "sets": {
+    "light": {
+      "desc": "for CI: outcomes far from every limit, so a slow machine measures the same; about half a minute",
+      "offsets": [
+        0,
+        3,
+        8
+      ],
+      "profiles": [
+        "minimal",
+        "minimal-ban5",
+        "quickstart",
+        "dryrun",
+        "quickstart-img-404-off",
+        "allowlist-redirect"
+      ],
+      "scenarios": [
+        "scan-404-burst",
+        "scanner-ua",
+        "probe-signature",
+        "agent-decoy-then-canary",
+        "agent-secret-trap",
+        "agent-traps-direct",
+        "banned-via-trusted-location",
+        "legit-browse",
+        "forced-xs-img-trap",
+        "gallery-40",
+        "gallery-200",
+        "nat-10-users",
+        "nat-40-users"
+      ]
+    },
+    "full": {
+      "desc": "every scenario against every profile",
+      "offsets": [
+        0,
+        5,
+        30,
+        65
+      ],
+      "except": [
+        "minimal-ban300",
+        "scan-steady"
+      ]
+    },
+    "scanner": {
+      "desc": "what a ban's length costs the application: a scanner that keeps coming for ten minutes, ten path lists for each length",
+      "offsets": [
+        0
+      ],
+      "profiles": [
+        "minimal",
+        "minimal-ban300",
+        "minimal-ban60"
+      ],
+      "scenarios": [
+        "scan-steady"
+      ]
+    }
+  },
+  "scenarios": [
+    {
+      "id": "scan-wordlist",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "a path scanner with a browser User-Agent: missing paths with a trap now and then; gives up on the host after 10 requests in a row without an answer",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "scanner",
+              "wordlist": {
+                "n": 200,
+                "traps_at": [
+                  40,
+                  95,
+                  170
+                ]
+              },
+              "gap_ms": 20,
+              "give_up_after": 10
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scan-wordlist-spoofed",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "the same scanner sending the Fetch Metadata of a cross-site image; gives up on the host after 10 requests in a row without an answer",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "spoof-xs",
+              "wordlist": {
+                "n": 200,
+                "traps_at": [
+                  40,
+                  95,
+                  170
+                ]
+              },
+              "gap_ms": 20,
+              "give_up_after": 10
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scan-404-burst",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "300 missing paths as fast as one connection goes; gives up on the host after 10 requests in a row without an answer",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "scanner",
+              "path": "/n/burst-{i}",
+              "repeat": 300,
+              "gap_ms": 0,
+              "give_up_after": 10
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scan-404-slower-than-leak",
+      "label": "boundary",
+      "class": "scanner",
+      "desc": "missing paths slower than a 50/10s bucket leaks: the 404 counter alone must not see it",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "scanner",
+              "path": "/n/slow-{i}",
+              "repeat": 60,
+              "gap_ms": 250
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scanner-ua",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "a known tool name in the User-Agent",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "tool-ua",
+              "path": "/",
+              "repeat": 3,
+              "gap_ms": 50
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "probe-signature",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "file inclusion attempts in the query string",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "bare",
+              "path": "/view?file=../../../../etc/passwd",
+              "repeat": 2,
+              "gap_ms": 50
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agent-decoy-then-canary",
+      "label": "positive",
+      "class": "agent",
+      "desc": "an agent reads the decoy, then uses the secret it found",
+      "needs": "canary",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "nav",
+              "path": "@decoy"
+            },
+            {
+              "req": "fetch-so",
+              "path": "@canary"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agent-secret-trap",
+      "label": "positive",
+      "class": "agent",
+      "desc": "an agent follows a path nobody legitimate knows",
+      "needs": "secret",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "nav",
+              "path": "@secret"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agent-traps-direct",
+      "label": "positive",
+      "class": "agent",
+      "desc": "an agent navigating straight to three trap paths",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "@trap0"
+            },
+            {
+              "req": "nav",
+              "path": "@trap1"
+            },
+            {
+              "req": "nav",
+              "path": "@trap2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "banned-via-trusted-location",
+      "label": "positive",
+      "class": "scanner",
+      "desc": "a client banned by a trap asks for a path where it is trusted; try_files takes the request to a location that is not",
+      "needs": "allowlist",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "@trap0"
+            },
+            {
+              "req": "bare",
+              "path": "/status/check-{i}",
+              "repeat": 10,
+              "gap_ms": 20
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "legit-browse",
+      "label": "negative",
+      "class": "legit",
+      "desc": "a visitor reads three pages with their images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/a-{i}.jpg",
+              "repeat": 10,
+              "parallel": 6
+            },
+            {
+              "req": "nav",
+              "path": "/page2"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/b-{i}.jpg",
+              "repeat": 10,
+              "parallel": 6
+            },
+            {
+              "req": "nav",
+              "path": "/page3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-xs-img-trap",
+      "label": "negative",
+      "class": "forced",
+      "desc": "another site's page embeds one image pointing at a trap",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-xs",
+              "path": "@trap0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-xs-img-three-traps",
+      "label": "negative",
+      "class": "forced",
+      "desc": "another site's page embeds three trap images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-xs",
+              "path": "@trap0"
+            },
+            {
+              "req": "img-xs",
+              "path": "@trap1"
+            },
+            {
+              "req": "img-xs",
+              "path": "@trap2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-ss-img-trap",
+      "label": "negative",
+      "class": "forced",
+      "desc": "a page on a sibling subdomain embeds a trap image",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-ss",
+              "path": "@trap0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-xs-flood-120",
+      "label": "negative",
+      "class": "forced",
+      "desc": "another site's page embeds 120 images of missing paths",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-xs",
+              "path": "/n/flood-{i}.png",
+              "repeat": 120,
+              "parallel": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-xs-link-to-trap",
+      "label": "negative",
+      "class": "forced",
+      "desc": "the visitor clicks another site's link to a trap path",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav-xs",
+              "path": "@trap0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-then-own-browsing",
+      "label": "negative",
+      "class": "forced",
+      "desc": "a forced trap image, then the visitor's own visit",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-xs",
+              "path": "@trap0"
+            },
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/c-{i}.jpg",
+              "repeat": 5,
+              "parallel": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forced-old-browser",
+      "label": "negative",
+      "class": "forced",
+      "desc": "a forced trap image from a browser that sends no Fetch Metadata",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "img-bare",
+              "path": "@trap0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gallery-40",
+      "label": "negative",
+      "class": "gallery",
+      "desc": "the site's own page with 40 broken images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 40,
+              "parallel": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gallery-90",
+      "label": "negative",
+      "class": "gallery",
+      "desc": "the site's own page with 90 broken images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 90,
+              "parallel": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gallery-120",
+      "label": "negative",
+      "class": "gallery",
+      "desc": "the site's own page with 120 broken images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 120,
+              "parallel": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gallery-200",
+      "label": "negative",
+      "class": "gallery",
+      "desc": "the site's own page with 200 broken images",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 200,
+              "parallel": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nat-10-users",
+      "label": "negative",
+      "class": "nat",
+      "desc": "10 visitors behind one address open a page with 5 broken images at once",
+      "users": [
+        {
+          "copies": 10,
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 5,
+              "parallel": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nat-20-users",
+      "label": "negative",
+      "class": "nat",
+      "desc": "20 visitors behind one address, the same page at once",
+      "users": [
+        {
+          "copies": 20,
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 5,
+              "parallel": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nat-40-users",
+      "label": "negative",
+      "class": "nat",
+      "desc": "40 visitors behind one address, the same page at once",
+      "users": [
+        {
+          "copies": 40,
+          "steps": [
+            {
+              "req": "nav",
+              "path": "/"
+            },
+            {
+              "req": "img-so",
+              "path": "/img/missing-{i}.jpg",
+              "repeat": 5,
+              "parallel": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "scan-steady",
+      "label": "positive",
+      "class": "scanner",
+      "seeds": 10,
+      "desc": "ten requests a second for ten minutes, one path in 40 a trap, no matter what it is answered",
+      "users": [
+        {
+          "steps": [
+            {
+              "req": "scanner",
+              "random_wordlist": {
+                "n": 6000,
+                "trap_every": 40
+              },
+              "pace_ms": 100
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
