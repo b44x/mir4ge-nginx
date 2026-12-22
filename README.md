@@ -80,7 +80,8 @@ http {
 ```
 
 That's all: `nginx -t && nginx -s reload`. Run with `mir4ge_dry_run on` for a
-day, look at the `mir4ge:` lines in the error log, then switch it off.
+day, look at the `mir4ge:` lines in the error log, then switch it off:
+[Keeping visitors in](#keeping-visitors-in) says what to look for.
 
 > **Behind a load balancer or CDN?** Read [Client addresses](#client-addresses)
 > first. Without it you would ban your own proxy.
@@ -522,6 +523,99 @@ Behind a CDN or a load balancer:
   connections, not the scanner's;
 - `mir4ge_allow` the proxy's own health checks if they ever ask for a
   trap path.
+
+## Keeping visitors in
+
+mir4ge bans addresses, not people: a visitor can be banned for what their
+browser was made to ask for, or for what somebody else behind the same
+address did. What is on depends on how you set it up:
+
+| | the module alone | quick start (`conf/`) |
+|---|---|---|
+| ban | `ban=1h`, `threshold=10` | the same |
+| banned clients get | 403 (`deny`) | the tarpit |
+| 404 counter | off | `mir4ge_notfound 50/10s score=5` |
+| traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s secret traps and canaries |
+
+**Start with a dry run.** Where it is on, nobody is refused, and the error log
+says who would have been banned, and why:
+
+```nginx
+server {
+    include mir4ge/server.conf;
+    mir4ge_dry_run on;
+}
+```
+
+```
+grep -E 'mir4ge: (trap|ua|sig|notfound) .* banned=yes dry_run=on' /var/log/nginx/error.log
+```
+
+These lines are written at `warn`: the error log lacks them unless `error_log`
+names that level or a lower one (`error_log /var/log/nginx/error.log warn;`;
+without a level it is `error`). An access log with the mir4ge
+[variables](#variables) shows trap, User-Agent and signature hits either way,
+but not which 404 started a ban. Lines with `notfound`, and traps hit by
+addresses that otherwise browse your site, are the ones to look at before you
+switch it off.
+
+A location that sets `mir4ge_dry_run off` still enforces. That includes
+requests an internal redirect or a subrequest takes there from a location in
+dry run: a client banned in that zone is refused
+([details](#mir4ge_dry_run)). For a pure observation, leave no such location.
+
+**A shorter ban** gives a wrongly banned address its access back sooner. In
+`mir4ge/http.conf`:
+
+```nginx
+mir4ge_zone zone=mir4ge:10m threshold=10 ban=5m window=10m;
+```
+
+Scanners get it back sooner too. After each ban, a scanner that is still
+there reaches your application again until its next trap, signature or 404
+burst: with `ban=5m` that can be twelve times an hour, with `ban=1h` once.
+How many requests that is depends on its speed and on how soon it hits
+something. After a reload, bans that had started keep their old end.
+
+**Missing files of your own**, such as old galleries or images users deleted,
+count as 404s like a scanner's guesses. Turn the counter off where they are,
+by adding one line to the location you already have:
+
+```nginx
+location /uploads/ {
+    mir4ge_notfound off;
+    # what was here stays: root, try_files, proxy_pass, expires, ...
+}
+```
+
+Traps, User-Agent rules, signatures and existing bans still work there, and
+404s elsewhere still count. Put the line in the location nginx picks for the
+request, after any `rewrite`: that one decides, not the one `try_files` or
+`error_page` leads to. So
+
+- if `location ~* \.(jpg|png)$` serves the images, `/uploads/` never sees
+  them: add the line there. It then covers those files on the whole site.
+  Turning the prefix into `location ^~ /uploads/` would limit it to that
+  directory, but it changes which location answers: none of the server's
+  regular expression locations apply there any more, such as one that hands
+  `.php` files to PHP or denies them;
+- with `try_files $uri @app`, it goes next to `try_files`; in `@app` it does
+  nothing.
+
+**Many visitors behind one address** (an office, a school, a mobile
+operator) share one score, one 404 counter and one ban. If they get 404s
+together, let the counter hold more, in `mir4ge/server.conf`, in place of the
+line that is there:
+
+```nginx
+mir4ge_notfound 200/10s score=5;
+```
+
+Raising `threshold=` instead would also let a client hit a trap without being
+banned. No number is safe for every site: it depends on how many people
+share the address, how many files each page misses and how fast they load.
+An address you know and trust can be exempted with
+[`mir4ge_allow`](#mir4ge_allow), from everything mir4ge does.
 
 ## Logs
 
