@@ -24,7 +24,7 @@ nobody reads:
 | `mir4ge_exporter_source_up` is 0 | the file is missing, unreadable or hangs: `..._source_errors_total` says which |
 | `mir4ge_exporter_source_gaps_total` grows | lines may have been missed at that moment. `copytruncate` can lose lines: rotate with `create` and `nginx -s reopen` |
 | `mir4ge_exporter_source_retired_files` stays above 0 | normal for a few seconds after a rotation (`--rotate-wait`); longer means nginx still writes the rotated file and was not told to reopen its logs |
-| `mir4ge_notfound_ban_starts_complete` is 0 | do not rely on the number of 404 bans: some may be missing or, after a lost state file, counted again |
+| `mir4ge_notfound_ban_starts_complete` is 0 | do not rely on the number of 404 bans: some may be missing or, after a damaged state file, counted again |
 | `mir4ge_exporter_state_saved` is 0 | saving fails (disk full, no permission): counts stay at their last saved values, or are absent if nothing was ever saved |
 | `mir4ge_exporter_state_enabled` is 0 | not a fault: no `--state`. Counts live in memory and a restart reads the logs again |
 
@@ -40,9 +40,17 @@ replaced as a whole. `/metrics` shows a count only once it is saved.
   there**.
 - **Not exactly once.** Lines can be lost when a log rotates while the
   exporter is down, with `copytruncate`, or when a rotated file is written
-  after the exporter let go of it. A lost or damaged state file makes the log
-  be read from its start: lines are counted again. Each of these raises
-  `..._source_gaps_total`, except writes to a rotated file that was let go.
+  after the exporter let go of it. A damaged state file makes the logs be read
+  from their start: lines still in them are counted again. Each of these
+  raises `..._source_gaps_total`, except writes to a rotated file that was let
+  go.
+- **A deleted state file is not noticed.** It looks like a first start: counts
+  begin again from what is in the logs, with no gap reported and
+  `..._source_complete` at 1. That is true of this process and says nothing
+  about earlier counts. To Prometheus it is a counter reset, or no change at
+  all when the new count reaches the old one. Deleted while the exporter
+  runs, the file is written again with the next new line in a log. Do not delete the file to fix
+  something, and put it where nothing cleans up (not `/tmp`).
 - After a power cut, the guarantee is that of your disk's `fsync`.
 - Counts appear up to `--save-interval` (5 s) late. The time of the last
   canary match, file health and save errors are shown at once.

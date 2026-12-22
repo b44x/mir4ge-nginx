@@ -899,6 +899,23 @@ class Saving(unittest.TestCase):
             self.assertEqual(get(m, "mir4ge_exporter_source_gaps_total", site="s", kind="access",
                                  reason="state_lost"), 1)
 
+    def test_a_deleted_state_is_a_first_start_and_a_damaged_one_is_not(self):
+        # what README promises: only the damaged one can be told from a first start
+        def told(m):
+            return (self.traps(m), sum(v for k, v in m.items() if k[0] == "mir4ge_exporter_source_gaps_total"),
+                    get(m, "mir4ge_exporter_source_complete", site="s", kind="access"),
+                    get(m, "mir4ge_exporter_state_errors_total", op="load"))
+        self.add(3)
+        first = told(run(self.args())[1])
+        self.assertEqual(first, (3, 0, 1, 0))
+        os.rename(self.acc, self.acc + ".1")         # these three are in a rotated file now
+        self.add(2)
+        os.unlink(self.state)
+        self.assertEqual(told(run(self.args())[1]), (2, 0, 1, 0))
+        with open(self.state, "w") as f:
+            f.write("damaged")
+        self.assertEqual(told(run(self.args())[1]), (2, 2, 0, 1))   # one gap for each log
+
     def test_another_format_is_left_alone(self):
         self.add(1)
         for v in (2, 99):
@@ -999,6 +1016,17 @@ class Saving(unittest.TestCase):
         for x in ("203.0.113.77", "EvilBot", "secret-xyz", "tok3n"):
             self.assertNotIn(x, text)
         self.assertLess(len(text), 32768)
+
+    def test_a_state_deleted_while_running_comes_back_with_the_next_line(self):
+        self.add(3)
+        p, scrape = self.start()
+        self.until(lambda: self.traps(scrape()) == 3)
+        os.unlink(self.state)
+        self.add(1)
+        self.until(lambda: self.traps(scrape()) == 4)
+        p.kill()
+        p.wait()
+        self.assertEqual(self.traps(run(self.args())[1]), 4)
 
     def test_nothing_new_nothing_written(self):
         self.add(1)
