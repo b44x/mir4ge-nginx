@@ -37,17 +37,50 @@ def check_entries(kind, entries, table):
         raise SystemExit(f"{kind} in C and README.md differ: {sorted(names ^ entries)}")
 
 
+def render_markdown(markdown):
+    return subprocess.run(
+        ["pandoc", "-f", "gfm-raw_html", "-t", "html5", "--wrap=none",
+         "--syntax-highlighting=none", "--sandbox"],
+        input=markdown, text=True, capture_output=True, check=True
+    ).stdout
+
+
+def tool_guides():
+    """Only show tools that exist in the checkout used to build Pages."""
+    exporter = "contrib/prometheus"
+    if (root / exporter / "mir4ge_exporter.py").is_file():
+        intro, section, _ = read(exporter + "/README.md").partition("\n## What the counts guarantee")
+        if not section:
+            raise SystemExit("Check the exporter README section used by the Prometheus guide")
+        queries = read("tools/docs/prometheus.md")
+        source = read(exporter + "/mir4ge_exporter.py")
+        for metric in set(re.findall(r"\bmir4ge_\w+(?=\{)", queries)):
+            if f'"{metric}"' not in source:
+                raise SystemExit(f"Unknown metric in Prometheus guide: {metric}")
+        yield "prometheus", "Prometheus exporter", exporter, intro + "\n" + queries
+
+    if (root / "tests/efficacy/efficacy.py").is_file():
+        yield "efficacy", "Efficacy benchmark", "tests/efficacy", read("tests/efficacy/README.md")
+
+
+def guide_body(markdown):
+    # The topic owns the heading and URL fragment. Keep subsections inside it.
+    if not markdown.startswith("# "):
+        raise SystemExit("Expected a title at the start of the tool README")
+    body = render_markdown(markdown.split("\n", 1)[1])
+    body = re.sub(r'<h2[^>]*>(.*?)</h2>', r'<h3>\1</h3>', body)
+    return re.sub(r'<pre(?: class="[^"]*")?><code(?: class="[^"]*")?>(.*?)</code></pre>',
+                  r'<div class="cmd"><pre><code>\1</code></pre>'
+                  r'<button type="button">Copy</button></div>', body, flags=re.S)
+
+
 def reference():
     doc = read("README.md")
     start = doc.index("\n## Directives\n")
     markdown = doc[start:doc.index("\n## Development\n", start)]
     variables = markdown.split("\n## Variables\n")[1].split("\n## ", 1)[0]
     check_entries("Variables", set(re.findall(r"^- `\$(mir4ge\w*)`", variables, re.M)), "vars")
-    body = subprocess.run(
-        ["pandoc", "-f", "gfm-raw_html", "-t", "html5", "--wrap=none",
-         "--syntax-highlighting=none", "--sandbox"],
-        input=markdown, text=True, capture_output=True, check=True
-    ).stdout
+    body = render_markdown(markdown)
     # Split rendered headings so examples containing Markdown headings stay intact.
     parts = re.split(r'^<h[23] id="([\w-]+)">([^<]+)</h[23]>$', body, flags=re.M)
     sections = list(zip(parts[1::3], parts[2::3], parts[3::3]))
@@ -92,7 +125,7 @@ def chrome(current):
 
 def build():
     header, footer = chrome("configuration.html")
-    groups = {"Configuration": [], "Directives": [], "Reference": [], "Examples": []}
+    groups = {}
     pages = []
     ids = set()
 
@@ -100,11 +133,15 @@ def build():
         if key in ids:
             raise SystemExit(f"Duplicate topic: {key}")
         ids.add(key)
-        groups[group].append(f'<a href="#{key}">{escape(label)}</a>')
+        groups.setdefault(group, []).append(f'<a href="#{key}">{escape(label)}</a>')
         pages.append(f'<article id="{key}"><div class="label"><i></i>{group}</div>'
                      f'<h2><a href="#{key}">{escape(label)}</a></h2>\n{content.strip()}\n</article>')
 
     add("Configuration", "overview", "Getting started", read("tools/docs/overview.html"))
+    for key, label, folder, markdown in tool_guides():
+        url = f"https://github.com/b44x/mir4ge-nginx/tree/main/{folder}"
+        source = f'<p>Source on <code>main</code> · <a href="{url}">{folder}/</a></p>'
+        add("Guides", key, label, source + guide_body(markdown))
     for key, label, body in reference():
         if key == "directives" and not body.strip():
             continue
