@@ -1,0 +1,75 @@
+# Alerts for the mir4ge exporter: few, and each asks for something to do.
+# Tested by test_monitoring.py.  A ban or a trap hit is daily routine and
+# alerts nobody; no events at all may just be a quiet day.
+groups:
+  - name: mir4ge
+    rules:
+      - alert: Mir4geExporterDown
+        expr: up{job="mir4ge"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The mir4ge exporter on {{ $labels.instance }} does not answer
+          description: >-
+            nginx and mir4ge are not affected, only their monitoring. After it
+            is back, look through the logs of that time: a canary matched more
+            than 15 minutes before does not alert any more.
+
+      - alert: Mir4geExporterMissing
+        expr: absent(up{job="mir4ge"})
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Prometheus has no mir4ge exporter to scrape
+          description: The job named mir4ge has no target. Check scrape_configs or service discovery.
+
+      - alert: Mir4geLogNotRead
+        expr: mir4ge_exporter_source_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The {{ $labels.kind }} log of {{ $labels.site }} is not being read
+          description: >-
+            Missing, not readable, or its disk hangs:
+            mir4ge_exporter_source_errors_total says which. Counts from it stand still.
+
+      - alert: Mir4geCountsNotSaved
+        expr: mir4ge_exporter_state_saved == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The mir4ge exporter on {{ $labels.instance }} cannot save its counts
+          description: Counts stand still at their last saved values. Is the disk full, or the state directory read-only?
+
+      - alert: Mir4geLogNotReopened
+        expr: min_over_time(mir4ge_exporter_source_retired_files[10m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: nginx still writes a rotated {{ $labels.kind }} log of {{ $labels.site }}
+          description: The log was rotated but nginx was not told to reopen it. Add nginx -s reopen to the rotation.
+
+      - alert: Mir4geLogGap
+        expr: sum by (job, instance, site, kind, reason) (increase(mir4ge_exporter_source_gaps_total[15m])) > 0
+        labels: {severity: info}
+        annotations:
+          summary: Lines of the {{ $labels.kind }} log of {{ $labels.site }} may be missing or counted twice
+          description: "Reason: {{ $labels.reason }}. Do not rely on the counts around this time."
+
+      # The time comes from the log line, so old lines read late do not alert.
+      - alert: Mir4geCanaryMatched
+        expr: time() - max by (job, site, mode) (mir4ge_canary_last_seen_timestamp_seconds) < 900
+        labels: {severity: warning}
+        annotations:
+          summary: Somebody sent {{ $labels.site }} a secret from a decoy file
+          description: >-
+            Find canary=yes in the nginx error log. The secret opens nothing;
+            it shows that a decoy was read. A planted link can make a
+            visitor's browser send it too.
+
+      - alert: Mir4geZoneFull
+        expr: sum by (job, instance, site) (increase(mir4ge_ban_state_unknown_total[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: The mir4ge zone of {{ $labels.site }} is full
+          description: Some clients were not scored. Give mir4ge_zone more memory.

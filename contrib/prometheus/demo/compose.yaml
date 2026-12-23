@@ -1,0 +1,87 @@
+# A demonstration on invented data: docker compose up, then http://127.0.0.1:3300
+# Not a template for production.  Nothing is reachable from outside this
+# machine; everybody on it can look, nobody can log in or change anything.
+name: mir4ge-demo-monitoring
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-python: &python
+  <<: *hardened
+  image: python:3.12-alpine
+  networks: [inside]
+
+services:
+  history:
+    <<: *python
+    command: python3 -B /mir4ge/demo/synthetic.py history /work/history.txt
+    volumes: ["../:/mir4ge:ro", "work:/work"]
+
+  import:
+    <<: *hardened
+    image: prom/prometheus:v3.5.0
+    networks: [inside]
+    depends_on: {history: {condition: service_completed_successfully}}
+    entrypoint: /bin/sh
+    command: ["-c", "[ -e /prometheus/imported ] || { promtool tsdb create-blocks-from openmetrics -q /work/history.txt /prometheus && touch /prometheus/imported; }"]
+    tmpfs: [/tmp]
+    volumes: ["work:/work:ro", "prometheus:/prometheus"]
+
+  logs:
+    <<: *python
+    init: true
+    command: python3 -B -u /mir4ge/demo/synthetic.py logs /logs
+    volumes: ["../:/mir4ge:ro", "logs:/logs"]
+
+  exporter:
+    <<: *python
+    init: true
+    depends_on: [logs]
+    command: >
+      python3 -B /mir4ge/mir4ge_exporter.py --listen 0.0.0.0:9842 --state /state/state.json
+      --log shop.example=/logs/shop.example.json --errorlog shop.example=/logs/shop.example.error
+      --log blog.example=/logs/blog.example.json --errorlog blog.example=/logs/blog.example.error
+      --log docs.example=/logs/docs.example.json --errorlog docs.example=/logs/docs.example.error
+      --errorlog-level shop.example=warn --errorlog-level blog.example=warn --errorlog-level docs.example=warn
+      --mode shop.example=enforce --mode blog.example=enforce --mode docs.example=dry
+    volumes: ["../mir4ge_exporter.py:/mir4ge/mir4ge_exporter.py:ro", "logs:/logs:ro", "state:/state"]
+
+  prometheus:
+    <<: *hardened
+    image: prom/prometheus:v3.5.0
+    networks: [inside, outside]
+    depends_on: {import: {condition: service_completed_successfully}}
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9390}:9090"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro", "../alerts.yml:/rules/alerts.yml:ro", "prometheus:/prometheus"]
+
+  grafana:
+    <<: *hardened
+    image: grafana/grafana:13.4.0
+    networks: [inside, outside]
+    depends_on: [prometheus]
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3300}:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"             # to look, not to change
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /dashboards/mir4ge.json
+    tmpfs: [/tmp, "/var/lib/grafana:uid=472"]
+    volumes:
+      - ./grafana.yml:/etc/grafana/provisioning/datasources/mir4ge.yml:ro
+      - ./dashboards.yml:/etc/grafana/provisioning/dashboards/mir4ge.yml:ro
+      - ../grafana:/dashboards:ro
+
+networks:
+  inside: {internal: true}
+  outside: {}
+
+volumes: {work: {}, logs: {}, state: {}, prometheus: {}}

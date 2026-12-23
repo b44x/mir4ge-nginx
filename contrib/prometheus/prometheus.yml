@@ -1,0 +1,14 @@
+# An example: add the job and the rule files to your own configuration.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - alerts.yml
+  # - alerts-optional.yml     # thresholds to set for your own traffic first
+
+scrape_configs:
+  # alerts.yml and the dashboard's default expect this name
+  - job_name: mir4ge
+    static_configs:
+      - targets: ["127.0.0.1:9842"]
