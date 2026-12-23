@@ -19,7 +19,7 @@ By Michell Hoduń ([b4x](https://github.com/b44x)).
 
 [![A scanner hits the /.env trap. Its next request waits 24.14 seconds. A visitor from another IP gets the page in 2.48 ms.](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo.gif)](https://b44x.github.io/mir4ge-nginx/#demo)
 
-[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
+[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Grafana dashboard and alerts](contrib/prometheus#see-it-first) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
 
 The animation shows one local Docker run with two simulated clients.
 The wait plays at 4× speed in the GIF. A trap can also return a 404 and
@@ -57,7 +57,8 @@ with nginx 1.22, 1.24, 1.26, 1.30 and 1.31: among them those of Debian 12 and
 ```sh
 apt-get install -y build-essential curl git gnupg libpcre2-dev zlib1g-dev
 cd /usr/local/src
-git clone -b v0.1.6 https://github.com/b44x/mir4ge-nginx mir4ge
+git clone https://github.com/b44x/mir4ge-nginx mir4ge
+git -C mir4ge checkout -q $(git -C mir4ge describe --tags --abbrev=0)   # the last release
 
 V=$(nginx -v 2>&1 | sed 's/.*nginx\///; s/ .*//')
 curl -fO https://nginx.org/download/nginx-$V.tar.gz
@@ -673,6 +674,9 @@ Everything taken from the request is escaped (`\xHH`) and cut at 256 bytes,
 so requests cannot forge log lines or send escape sequences to your terminal.
 
 ## Upgrading
+
+From 0.1.5 or 0.1.6: nothing to do. The module, the rules and the default
+configuration are the same; what came since is around them.
 
 From 0.1.3: replace the module (or the image) and run `mir4ge-init` again;
 the Docker image runs it at every start, so it needs `/etc/nginx/mir4ge`
