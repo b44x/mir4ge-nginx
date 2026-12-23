@@ -85,6 +85,83 @@ Run it as a user of its own that can read the logs and write the state file,
 and keep it on `127.0.0.1` or an internal network: it has no authentication.
 No address, path, User-Agent or token is ever part of its output.
 
+## Run it as a service
+
+For systemd, with nginx's logs in `/var/log/nginx`. Tested on Debian 12,
+Debian 13 and Ubuntu 24.04. As root, in this directory:
+
+```sh
+install -D -m 644 mir4ge_exporter.py /usr/local/lib/mir4ge/mir4ge_exporter.py
+install -m 644 systemd/mir4ge-exporter.service /etc/systemd/system/
+install -m 644 systemd/mir4ge-exporter.default /etc/default/mir4ge-exporter
+install -m 644 systemd/mir4ge.logrotate /etc/logrotate.d/mir4ge
+```
+
+nginx makes a new log readable for everybody, and this one holds addresses.
+Give it the rights of the other logs; the rotation keeps them (with the
+packages of nginx.org the user is `nginx`):
+
+```sh
+chown www-data:adm /var/log/nginx/mir4ge.json
+chmod 640 /var/log/nginx/mir4ge.json
+```
+
+Say which logs to read in `/etc/default/mir4ge-exporter`, then:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now mir4ge-exporter
+curl -s http://127.0.0.1:9842/metrics | grep source_up
+```
+
+Every log should show 1. If one shows 0, `journalctl -u mir4ge-exporter` and
+`mir4ge_exporter_source_errors_total` say why. `permission`: the log has to be
+readable for the group `adm`, or for the one you name in the service.
+
+- **Who can reach it:** every user and program of this machine, and nobody
+  else, as it listens on 127.0.0.1. If Prometheus runs elsewhere, let it come
+  through a tunnel or a proxy with a password.
+- **A second lock, not on every host:** `IPAddressDeny` makes systemd drop
+  other addresses even if somebody changes `--listen`. It needs cgroup v2 and
+  BPF; in some containers and virtual servers it does nothing, and systemd only
+  says so in its log: `journalctl -b | grep -i firewall`. Do not rely on it alone.
+- **What it can do:** read, and write to `/var/lib/mir4ge-exporter`. It has no
+  user account and no privileges.
+- **What it can read** is more than nginx's logs: the group `adm` may read most
+  of `/var/log` on Debian and Ubuntu, `auth.log` and `syslog` among it. The
+  exporter opens only the files you name. To allow no more than that, give
+  these files a group of their own, in the logrotate files too, and name it in
+  `SupplementaryGroups` (`systemctl edit mir4ge-exporter`, with an empty
+  `SupplementaryGroups=` line first).
+- **After a reboot** it goes on where it stopped.
+- **If it loses its state directory** (rights, a full disk), it goes on
+  serving: counts stay at their last saved values,
+  `mir4ge_exporter_state_saved` turns 0 (alert `Mir4geCountsNotSaved`), and
+  they catch up when saving works again. If it cannot *read* its counts at
+  the start, it does not start, rather than begin from zero.
+- **Log rotation:** the file above rotates `mir4ge*.json` every day and tells
+  nginx to open the new file. Your distribution's rotates the error log. Try
+  it with `logrotate --force /etc/logrotate.d/mir4ge`.
+
+To update, install `mir4ge_exporter.py` again and
+`systemctl restart mir4ge-exporter`.
+
+To remove it, with its counts:
+
+```sh
+systemctl disable --now mir4ge-exporter
+systemctl clean --what=state mir4ge-exporter
+rm /etc/systemd/system/mir4ge-exporter.service /etc/default/mir4ge-exporter
+rm /usr/local/lib/mir4ge/mir4ge_exporter.py
+rmdir --ignore-fail-on-non-empty /usr/local/lib/mir4ge
+systemctl daemon-reload
+```
+
+`rmdir` leaves the directory if you keep files of your own in it. `systemctl
+clean` deletes the saved counts; leave it out to keep them.
+
+Remove `/etc/logrotate.d/mir4ge` too once nginx no longer writes the JSON log.
+
 ## See it first
 
 A dashboard on invented data, with a day of history, in Docker:
@@ -150,6 +227,9 @@ Counting several metrics at once? `increase()` drops the metric's name, so
 metrics with the same labelset". Write one `increase()` for each metric.
 
 ## Tests
+
+`python3 test_service.py` boots systemd in a privileged container and follows
+"Run it as a service" step by step.
 
 `python3 test_exporter.py` tests the exporter. `python3 test_monitoring.py` tests
 the dashboard's queries and the alerts with Prometheus' own `promtool`, from

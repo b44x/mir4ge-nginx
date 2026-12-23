@@ -1,0 +1,53 @@
+[Unit]
+Description=Prometheus exporter for mir4ge logs
+Documentation=https://github.com/b44x/mir4ge-nginx/tree/main/contrib/prometheus
+After=network.target nginx.service
+
+[Service]
+# Which logs to read: MIR4GE_EXPORTER_ARGS in this file
+EnvironmentFile=/etc/default/mir4ge-exporter
+ExecStart=/usr/bin/python3 -I /usr/local/lib/mir4ge/mir4ge_exporter.py \
+    --listen 127.0.0.1:9842 --state ${STATE_DIRECTORY}/state.json $MIR4GE_EXPORTER_ARGS
+Restart=always
+RestartSec=5
+
+# A user that exists only while this runs.  "adm" may read the logs of nginx
+# on Debian and Ubuntu, and most other logs in /var/log too.  To allow less,
+# give the logs named in --log a group of their own and name it here
+DynamicUser=yes
+SupplementaryGroups=adm
+# The counts, in /var/lib/mir4ge-exporter: the only place it can write to
+StateDirectory=mir4ge-exporter
+StateDirectoryMode=0700
+UMask=0077
+
+# It has no authentication.  --listen above is what keeps others out; this is
+# a second lock, where the kernel and systemd support it (see the README)
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# It reads files and answers on a port.  Nothing else is allowed
+# (DynamicUser also makes the file system read-only and drops privileges)
+CapabilityBoundingSet=
+ProtectHome=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
