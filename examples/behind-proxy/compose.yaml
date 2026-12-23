@@ -1,0 +1,45 @@
+# mir4ge between another proxy and an application: docker compose up -d, then
+# http://127.0.0.1:8080
+name: mir4ge-behind-proxy
+
+services:
+  # stands for your load balancer, CDN or Traefik
+  front:
+    image: nginx:1.30
+    restart: unless-stopped
+    ports: ["127.0.0.1:${PORT:-8080}:80"]
+    volumes: ["./front:/etc/nginx/conf.d:ro"]
+    depends_on: [nginx]
+    networks:
+      edge: {ipv4_address: 10.213.83.2}     # the one conf.d/site.conf trusts
+
+  # no port of its own: nobody gets here past the proxy
+  nginx:
+    image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      # the decoys and secret traps of this installation: keep both, together
+      - mir4ge-fake:/etc/nginx/mir4ge/fake
+      - mir4ge-local:/etc/nginx/mir4ge/local
+    networks:
+      edge: {ipv4_address: 10.213.83.3}
+      inside:
+
+  # a stand-in that answers every path; put your application here
+  app:
+    image: traefik/whoami:v1.11
+    restart: unless-stopped
+    networks: [inside]
+
+networks:
+  # outside the ranges Docker gives out by itself.  Taken on your network?
+  # Change it here, twice above and in conf.d/site.conf
+  edge:
+    ipam: {config: [{subnet: 10.213.83.0/24}]}
+  inside:
+
+volumes:
+  mir4ge-fake:
+  mir4ge-local:
