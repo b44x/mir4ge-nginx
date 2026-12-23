@@ -1,0 +1,38 @@
+name: Something does not work
+description: A crash, a wrong answer, an installation step that fails
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**A vulnerability?** Please [report it privately](https://github.com/b44x/mir4ge-nginx/security/advisories/new) instead."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: The smallest configuration and the requests that show it
+      render: text
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: mir4ge (or the image tag), nginx -v, the operating system
+      placeholder: mir4ge 0.1.7, nginx 1.26.3, Debian 13
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes:
+      label: Error log
+      description: The lines around it, at level warn or lower
+      render: text
+  - type: checkboxes
+    attributes:
+      label: Before you send it
+      options:
+        - label: I removed visitors' addresses, host names, tokens and the contents of my decoys.
+          required: true

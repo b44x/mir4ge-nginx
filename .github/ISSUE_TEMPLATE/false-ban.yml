@@ -1,0 +1,43 @@
+name: A visitor was banned
+description: Somebody who was not scanning got banned, or would have been in a dry run
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "[Keeping visitors in](https://b44x.github.io/mir4ge-nginx/configuration.html#keeping-visitors-in) has settings for the common cases."
+  - type: textarea
+    id: log
+    attributes:
+      label: What did mir4ge log?
+      description: "The `mir4ge:` line that ends in the ban: it names the rule. Replace the address."
+      placeholder: 'mir4ge: notfound key=192.0.2.1 score=10/10 banned=yes rule="notfound 50/10s" uri="/gallery/12.jpg"'
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: visitor
+    attributes:
+      label: What was the visitor doing?
+    validations: {required: true}
+  - type: dropdown
+    id: address
+    attributes:
+      label: Do several people share that address?
+      options: ["no", "an office, a school, a mobile operator", "nginx is behind a proxy or CDN", "do not know"]
+  - type: input
+    id: software
+    attributes:
+      label: What does the site run?
+      placeholder: WordPress, a shop, static files
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: mir4ge (or the image tag), nginx -v, the operating system
+      placeholder: mir4ge 0.1.7, nginx 1.26.3, Debian 13
+    validations: {required: true}
+  - type: checkboxes
+    attributes:
+      label: Before you send it
+      options:
+        - label: I removed visitors' addresses, host names, tokens and the contents of my decoys.
+          required: true
