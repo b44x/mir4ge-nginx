@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Vulnerability
+    url: https://github.com/b44x/mir4ge-nginx/security/advisories/new
+    about: Please report it privately, not as an issue.
+  - name: Configuration guide
+    url: https://b44x.github.io/mir4ge-nginx/configuration.html
+    about: Every directive, with examples.

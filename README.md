@@ -4,35 +4,55 @@
 
 > What the scanner sees isn't there.
 
-**mir4ge** is an nginx module that sets honeypot traps for automated web
-scanners and AI pentest agents, and bans the clients that fall into them.
+**mir4ge is an nginx module that sets traps for web scanners. A hit scores
+points. A client with enough of them is banned for a while, and nginx refuses
+its new requests in place of passing them to your application.**
 
-Automated scanners often look for `/.env`, `/.git/config` or `/wp-login.php`.
-Choose traps for paths your site does not use. mir4ge answers such
-requests with a 404 or a believable decoy (a fake `.env` that leads nowhere),
-adds points to the client's score, and once the score reaches a threshold the
-client is banned. Bursts of 404s and matching payload signatures can also
-add points. The ban is shared by all nginx workers, and a banned client
-can be held in a tarpit instead of getting a tell-tale 403.
+- **A trap** is a path nobody visits by accident: `/.env`, `/.git/config`.
+  Scanners and AI pentest agents ask for such files first. Only choose paths
+  your site does not use.
+- **A decoy** can answer in place of a 404: a believable `.env` full of secrets
+  that open nothing. Whoever tries one of them later gives themselves away.
+- **A ban** covers the address in all nginx workers. The scanner gets a 403, or
+  waits in a tarpit until its connection is dropped. How many points it takes,
+  and how long it lasts, is yours to set; as shipped, one trap is enough for an
+  hour. In a dry run nobody is refused, only logged.
 
-By Michell Hoduń ([b4x](https://github.com/b44x)).
+Bursts of missing pages, attack payloads in URLs and headers, and scanner
+User-Agents count as well.
 
 [![A scanner hits the /.env trap. Its next request waits 24.14 seconds. A visitor from another IP gets the page in 2.48 ms.](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo.gif)](https://b44x.github.io/mir4ge-nginx/#demo)
 
-[Interactive demo](https://b44x.github.io/mir4ge-nginx/#demo) · [Benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html) · [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html) · [Grafana dashboard and alerts](contrib/prometheus#see-it-first) · [Download the narrated demo (MP4, 34 s)](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)
+*One local Docker run with two simulated clients; the wait plays at 4× speed.*
 
-The animation shows one local Docker run with two simulated clients.
-The wait plays at 4× speed in the GIF. A trap can also return a 404 and
-still trigger a ban.
+**What it cannot do.** A scanner that avoids the traps, goes slowly or changes
+its address gets through, and so does everything it asks for before it is
+banned. A ban hits everybody behind the address. mir4ge is not a WAF, does not
+protect a login, and does not replace updates. Begin with a
+[dry run](#keeping-visitors-in) and read the [limitations](#known-limitations).
+
+| I want to | go to |
+|---|---|
+| see it work, now | [Quick start](#quick-start), or the [demo in the browser](https://b44x.github.io/mir4ge-nginx/#demo) ([video, 34 s](https://github.com/b44x/mir4ge-nginx/releases/download/v0.1.4/mir4ge-demo-EN.mp4)) |
+| put it in front of my site | [examples](examples): static site, reverse proxy, behind a CDN or Traefik, WordPress |
+| add it to the nginx I have | [With the nginx you have](#with-the-nginx-you-have) |
+| look up a directive | [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html), or [below](#directives) |
+| watch it | [Grafana dashboard, alerts and exporter](contrib/prometheus) |
+| know what it costs and what it stops | [benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html), and the [test for your own site](tests/efficacy) |
+| update, or go back | [Upgrading](UPGRADING.md) |
+| report or change something | [Contributing](CONTRIBUTING.md), [security](SECURITY.md) |
+
+By Michell Hoduń ([b4x](https://github.com/b44x)). BSD licensed.
 
 ## Quick start
 
-Start the example on localhost (amd64 or arm64). Run the curl commands
-in a second terminal.
+With Docker (amd64 or arm64):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:latest
 ```
+
+In a second terminal, be the scanner:
 
 ```sh
 curl -i http://127.0.0.1:8080/        # 200
@@ -41,12 +61,22 @@ curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
 ```
 
 You have banned yourself, for an hour: restart the container to get back in.
-`latest` is the last release; `edge` is what will be the next one.
+
+For a site of your own, take one of the [examples](examples). They start with
+`docker compose up -d`, begin with a dry run and keep their decoys. First stop
+the container above with Ctrl+C in its terminal: both use port 8080.
+
+```sh
+git clone https://github.com/b44x/mir4ge-nginx
+cd mir4ge-nginx/examples/compose
+docker compose up -d                  # http://127.0.0.1:8080
+```
 
 The image is the official nginx image with mir4ge, its rules and
 `examples/nginx.conf`; mount your own `nginx.conf` over
 `/etc/nginx/nginx.conf`. Every container gets its own decoys and secret
-traps when it first starts.
+traps when it first starts. `latest` is the last release; `edge` is what will
+be the next one.
 
 ### With the nginx you have
 
@@ -234,7 +264,7 @@ do not hide it; nginx already limits their size
 one that hits them counts as no match and is not run again on that request.
 
 The first matching rule counts. A request whose signature gets its client
-banned never reaches the site. `name` (letters, digits, `.`, `_`, `-`, up
+banned is refused, unless in a dry run. `name` (letters, digits, `.`, `_`, `-`, up
 to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too.
 Request bodies are not inspected: that is a WAF's job.
 
@@ -300,8 +330,8 @@ context: http, server, location
 answers if it is a static page; a location that would hand the request to
 the application instead (`error_page 403 = @app`, `/index.php`, an SSI
 include of it, an error page fetched from a CDN) gets nginx's own 403,
-even with `mir4ge off` there: a banned client's request never reaches the
-application. Set `server_tokens off` so that page does not show the nginx
+even with `mir4ge off` there, so that a banned client's request is not handed to
+the application ([exceptions](#known-limitations)). Set `server_tokens off` so that page does not show the nginx
 version. `close` drops the connection without an answer (like
 `return 444`), which tells scanners nothing. `tarpit` holds the request for
 a while, then drops the connection: to the scanner the site just looks
@@ -313,8 +343,14 @@ shared connection, such as a CDN's or a proxy's, are not affected.
 
 Behind a proxy that caps its connections to nginx (HAProxy `maxconn`, nginx
 `max_conns`), a request in the tarpit holds one of those slots: use `deny`
-there, or the tarpit lets scanners take them. A proxy may also retry a
-request whose connection was dropped (`proxy_next_upstream`).
+there, or the tarpit lets scanners take them. A proxy may also send a request
+again when its connection was dropped (nginx: `proxy_next_upstream`). In a
+local test Traefik 3.8.2 sent every GET that ended in the tarpit twice, and
+each once with `deny`; it did not repeat POSTs.
+
+A ban's 403 has no `Cache-Control`. If a CDN or a proxy in front caches answers,
+add `no-store` as the [examples](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
+do, or one client's ban can reach the next visitor.
 
 ### mir4ge_tarpit
 
@@ -558,7 +594,8 @@ Behind a CDN or a load balancer:
 - `set_real_ip_from` lists the CDN's published ranges, kept up to date,
   at http or server level;
 - `mir4ge_action deny`: the tarpit and `close` hold or drop the proxy's
-  connections, not the scanner's;
+  connections, not the scanner's, and the proxy may [repeat](#mir4ge_action)
+  what they drop;
 - `mir4ge_allow` the proxy's own health checks if they ever ask for a
   trap path.
 
@@ -675,52 +712,17 @@ so requests cannot forge log lines or send escape sequences to your terminal.
 
 ## Upgrading
 
-From 0.1.5 or 0.1.6: nothing to do. The module, the rules and the default
+From 0.1.5 or later: nothing to do. The module, the rules and the default
 configuration are the same; what came since is around them.
 
-From 0.1.3: replace the module (or the image) and run `mir4ge-init` again;
-the Docker image runs it at every start, so it needs `/etc/nginx/mir4ge`
-writable. A new module needs nginx restarted, not reloaded (a reload keeps
-the module it has loaded); put the file in place with `install` or `mv`,
-not by copying over the one in use. With Docker, keep `fake/` and `local/`
-in volumes: a new container without them gets new decoys, and secrets read
-from the old ones stop being canaries. A volume over the whole
-`/etc/nginx/mir4ge` keeps the old `conf/` and `rules/` too: the image's new
-ones never show. It keeps `fake/` (secrets already read from the decoys stay
-canaries) and the secret trap paths (they are in your `robots.txt`), names
-the secret traps `trap:secret`, makes the canaries tell case and writes
-`local/breadcrumbs.conf`: if your configuration includes `local/` files one
-by one rather than `local/*.conf`, include that one too. With the decoys
-kept from 0.1.3 that file usually holds no trap: the breadcrumb is the admin
-path that newer decoys name. `MIR4GE_FORCE=1` makes new decoys and secret
-trap paths, and secrets read from the old decoys then stop being canaries.
-
-The `mir4ge` log format ends with `ban=... canary=...` now, and the error
-log line of a request that carried a canary has `canary=yes` after
-`banned=`: check log parsers anchored at the end of the line or expecting
-`banned=yes rule=`.
+From an older version, replace the module or the image, run `mir4ge-init` again
+and **restart** nginx: a reload keeps the module it has loaded. What else
+changes is in [UPGRADING.md](https://github.com/b44x/mir4ge-nginx/blob/main/UPGRADING.md).
 
 ### Rolling back to 0.1.3
 
-Prepare the configuration **before restarting nginx with 0.1.3**. The old
-module rejects the new trap names, variables and tarpit overflow option.
-
-1. In the mir4ge directory, remove trap names from the generated files.
-
-   ```sh
-   sed -i 's/ name=[A-Za-z0-9._-]*;/;/' local/*.conf
-   ```
-
-2. Restore `http.conf`, `server.conf` and `rules/` from 0.1.3. The old
-   image provides them unless a volume covers the whole directory.
-3. In custom configuration files, remove `name=` from `mir4ge_trap`,
-   `overflow=` from `mir4ge_tarpit` and any include of `static-site.conf`.
-   Remove `$mir4ge_ban_state` and `$mir4ge_canary_hit` from your own
-   `log_format` directives and any other references to these variables.
-4. Check the prepared configuration with `nginx -t` using the 0.1.3 module
-   or image before starting the service.
-
-Secret traps, canaries and the breadcrumb keep working on 0.1.3.
+Prepare the configuration before you restart nginx with the old module:
+[the steps](https://github.com/b44x/mir4ge-nginx/blob/main/UPGRADING.md#rolling-back-to-013).
 
 ## Memory and performance
 
@@ -756,8 +758,8 @@ Secret traps, canaries and the breadcrumb keep working on 0.1.3.
   leads to, is not stopped: keep those out of error page locations.
 - A trap's 404 goes through the site's `error_page 404` like any missing
   page's: if the application makes that page, it sees the trap request (as
-  it would see any request for a missing page). The requests of a banned
-  client that follow never reach it.
+  it would see any request for a missing page). New
+  requests of a client that got banned are then refused by nginx.
 - Signatures do not look at request bodies: a payload in a POST body is not
   seen. They stop the payloads scanners send, not an attacker set on getting
   past them (SQL comments, other XSS vectors, other IP notations).
@@ -801,10 +803,11 @@ Secret traps, canaries and the breadcrumb keep working on 0.1.3.
 make test     # builds with and without PCRE, ASan + UBSan end-to-end tests
 make fuzz     # libFuzzer harnesses, FUZZ_TIME=60 seconds each by default
 make smoke    # release image with examples/nginx.conf
+make examples # every directory of examples/, started and used
 ```
 
 The nginx source is checked against a pinned SHA-256 taken after verifying
-its PGP signature.
+its PGP signature. More in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

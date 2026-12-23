@@ -80,3 +80,4 @@ docs:
 docs-check:
 	python3 -B tools/build-docs --check
 	python3 tools/docs/check-site.py
+	python3 -B tools/docs/check-links.py
