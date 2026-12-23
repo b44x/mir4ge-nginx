@@ -1,0 +1,28 @@
+# promtool test rules alerts-optional_test.yml
+rule_files: [alerts-optional.yml]
+evaluation_interval: 5m
+tests:
+  # a week is 2016 steps of five minutes; "new" has no week behind it, "busy"
+  # has always been like that
+  - name: a surge against a week of the site's own traffic, and not without that week
+    interval: 5m
+    input_series:
+      - {series: 'mir4ge_refusals_total{job="mir4ge",instance="a:1",site="shop",outcome="444"}', values: "0+50x2020 101000+3000x40"}
+      - {series: 'mir4ge_refusals_total{job="mir4ge",instance="a:1",site="new",outcome="444"}', values: "_x1980 0+50x40 2000+3000x40"}
+      - {series: 'mir4ge_refusals_total{job="mir4ge",instance="a:1",site="busy",outcome="444"}', values: "0+3000x2060"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 10090m, exp_samples: []}
+      - expr: count by (alertname, site) (ALERTS{alertstate="firing"})
+        eval_time: 10135m
+        exp_samples: [{labels: '{alertname="Mir4geRefusalsUnusual",site="shop"}', value: 1}]
+
+  - name: many bans by 404s, dry run not counted
+    interval: 5m
+    input_series:
+      - {series: 'mir4ge_ban_starts_observed_total{job="mir4ge",instance="a:1",site="shop",mode="enforce",source="error_log"}', values: "0+5x20"}
+      - {series: 'mir4ge_ban_starts_observed_total{job="mir4ge",instance="a:1",site="few",mode="enforce",source="error_log"}', values: "0+1x20"}
+      - {series: 'mir4ge_ban_starts_observed_total{job="mir4ge",instance="a:1",site="docs",mode="dry",source="error_log"}', values: "0+5x20"}
+    promql_expr_test:
+      - expr: count by (alertname, site) (ALERTS{alertstate="firing"})
+        eval_time: 80m
+        exp_samples: [{labels: '{alertname="Mir4ge404BansMany",site="shop"}', value: 1}]

@@ -1,0 +1,90 @@
+# promtool test rules alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: a healthy, quiet exporter alerts nobody
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_source_up{job="mir4ge",instance="a:1",site="shop",kind="error"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_state_saved{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_source_retired_files{job="mir4ge",instance="a:1",site="shop",kind="error"}', values: "0x20 1 1 0x38"}
+      - {series: 'mir4ge_canary_matches_total{job="mir4ge",instance="a:1",site="shop",mode="enforce"}', values: "7x60"}
+      - {series: 'mir4ge_exporter_source_gaps_total{job="mir4ge",instance="a:1",site="shop",kind="error",reason="truncated"}', values: "3x60"}
+    alert_rule_test:
+      - {eval_time: 40m, alertname: Mir4geExporterDown}
+      - {eval_time: 40m, alertname: Mir4geExporterMissing}
+      - {eval_time: 40m, alertname: Mir4geLogNotRead}
+      - {eval_time: 40m, alertname: Mir4geCountsNotSaved}
+      - {eval_time: 40m, alertname: Mir4geLogNotReopened}
+      - {eval_time: 40m, alertname: Mir4geLogGap}
+      - {eval_time: 40m, alertname: Mir4geCanaryMatched}
+      - {eval_time: 40m, alertname: Mir4geZoneFull}
+
+  - name: one exporter of two goes down; without --state nobody complains about saving
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x10 0x30"}
+      - {series: 'up{job="mir4ge",instance="b:1"}', values: "1x40"}
+      - {series: 'mir4ge_exporter_state_enabled{job="mir4ge",instance="b:1"}', values: "0x40"}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="Mir4geExporterDown",alertstate="firing",instance="a:1",job="mir4ge",severity="warning"}', value: 1}
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 13m, exp_samples: []}
+
+  - name: the whole job is gone
+    interval: 1m
+    input_series:
+      - {series: 'up{job="nginx",instance="a:1"}', values: "1x40"}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="Mir4geExporterMissing",alertstate="firing",job="mir4ge",severity="warning"}', value: 1}
+
+  - name: one log of two is not read, counts are not saved, nginx did not reopen, the zone is full
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_source_up{job="mir4ge",instance="a:1",site="shop",kind="error"}', values: "0x60"}
+      - {series: 'mir4ge_exporter_source_up{job="mir4ge",instance="a:1",site="shop",kind="access"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_state_saved{job="mir4ge",instance="a:1"}', values: "0x60"}
+      - {series: 'mir4ge_exporter_source_retired_files{job="mir4ge",instance="a:1",site="shop",kind="access"}', values: "1x60"}
+      - {series: 'mir4ge_ban_state_unknown_total{job="mir4ge",instance="a:1",site="shop"}', values: "0x20 5x40"}
+    promql_expr_test:
+      - expr: count by (alertname, site, kind) (ALERTS{alertstate="firing"})
+        eval_time: 25m
+        exp_samples:
+          - {labels: '{alertname="Mir4geLogNotRead",site="shop",kind="error"}', value: 1}
+          - {labels: '{alertname="Mir4geCountsNotSaved"}', value: 1}
+          - {labels: '{alertname="Mir4geLogNotReopened",site="shop",kind="access"}', value: 1}
+          - {labels: '{alertname="Mir4geZoneFull",site="shop"}', value: 1}
+
+  - name: a gap alerts, then stops; the same site in two jobs stays apart
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_source_gaps_total{job="mir4ge",instance="a:1",site="shop",kind="access",reason="truncated"}', values: "0x10 1x50"}
+      - {series: 'mir4ge_exporter_source_gaps_total{job="other",instance="a:1",site="shop",kind="access",reason="truncated"}', values: "0x60"}
+    promql_expr_test:
+      - expr: ALERTS{alertname="Mir4geLogGap",alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="Mir4geLogGap",alertstate="firing",instance="a:1",job="mir4ge",kind="access",reason="truncated",severity="info",site="shop"}', value: 1}
+      - {expr: 'ALERTS{alertname="Mir4geLogGap"}', eval_time: 40m, exp_samples: []}
+
+  # test time starts at 0: a timestamp of 1200 is 20 minutes in
+  - name: a canary alerts from its first sample, once, and not when an old log is read
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_canary_last_seen_timestamp_seconds{job="mir4ge",instance="a:1",site="shop",mode="enforce"}', values: "_x20 1200x40"}
+      - {series: 'mir4ge_canary_last_seen_timestamp_seconds{job="mir4ge",instance="a:1",site="blog",mode="enforce"}', values: "_x40 1200x20"}
+    promql_expr_test:
+      - expr: count by (alertname, site) (ALERTS{alertstate="firing"})
+        eval_time: 21m
+        exp_samples: [{labels: '{alertname="Mir4geCanaryMatched",site="shop"}', value: 1}]
+      - {expr: 'ALERTS', eval_time: 36m, exp_samples: []}
+      - {expr: 'ALERTS', eval_time: 42m, exp_samples: []}

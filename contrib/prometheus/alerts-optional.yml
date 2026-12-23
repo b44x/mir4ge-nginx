@@ -1,0 +1,29 @@
+# Not on by default: what is unusual depends on your traffic.  Let a week of
+# data come in, look at the dashboard, then set the numbers marked "yours".
+groups:
+  - name: mir4ge-optional
+    interval: 5m
+    rules:
+      - record: site:mir4ge_refusals:rate10m
+        expr: sum by (job, site) (rate(mir4ge_refusals_total[10m]))
+
+      # Far more refusals than this site's own average of the week before.
+      - alert: Mir4geRefusalsUnusual
+        expr: |
+          site:mir4ge_refusals:rate10m
+            > 5 * avg_over_time(site:mir4ge_refusals:rate10m[7d] offset 1h)      # 5: yours
+          and site:mir4ge_refusals:rate10m * 600 > 500                            # 500 in ten minutes: yours
+          and count_over_time(site:mir4ge_refusals:rate10m[7d] offset 1h) > 1600  # most of a week is there
+        for: 15m
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.site }}: far more refused requests than usual"
+          description: mir4ge is refusing them. Look at what started the bans, and whether visitors complain.
+
+      # Many bans by 404s can also be your own missing files.
+      - alert: Mir4ge404BansMany
+        expr: sum by (job, site) (increase(mir4ge_ban_starts_observed_total{source="error_log",mode="enforce"}[1h])) > 20  # yours
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.site }}: many bans by bursts of 404s"
+          description: A scan, or missing files of your own banning visitors. The error log has the paths (notfound).

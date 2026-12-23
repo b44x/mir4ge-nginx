@@ -117,7 +117,8 @@ is only ever in the error log, at `warn`.
 
 Run with `mir4ge_dry_run on` for a day, look at the `mir4ge:` lines in the
 error log, then switch it off: [Keeping visitors in](#keeping-visitors-in) says
-what to look for.
+what to look for. To watch it in Grafana, with alerts, see
+[`contrib/prometheus`](contrib/prometheus).
 
 > **Behind a load balancer or CDN?** Read [Client addresses](#client-addresses)
 > first. Without it you would ban your own proxy.

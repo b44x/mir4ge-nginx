@@ -41,6 +41,18 @@ jobs:
       - run: python3 -I -B -W error contrib/prometheus/test_exporter.py
       - run: python3 -I -B -W error tests/efficacy/test_efficacy.py
 
+  # the dashboard's queries and the alerts, with Prometheus' own promtool
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PROMTOOL_IMAGE: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -W error contrib/prometheus/test_monitoring.py
+
   fuzz:
     runs-on: ubuntu-24.04
     steps:
