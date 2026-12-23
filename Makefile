@@ -13,7 +13,7 @@ BUILD_ARGS := $(if $(NGINX),--build-arg NGINX_VERSION=$(NGINX) --build-arg NGINX
 # mir4ge, and only those
 PRUNE = docker image prune -f --filter label=$(1) >/dev/null
 
-.PHONY: test fuzz release smoke clean
+.PHONY: test fuzz release smoke examples clean
 
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
@@ -44,6 +44,10 @@ fuzz:
 release:
 	docker build $(BUILD_ARGS) --target release -t $(IMAGE) .
 	$(call PRUNE,org.opencontainers.image.source=https://github.com/b44x/mir4ge-nginx)
+
+## start every directory of examples/ with the release image and use it
+examples: release
+	MIR4GE_IMAGE=$(IMAGE) python3 -B tests/test_examples.py
 
 ## start the release image with examples/nginx.conf and poke it
 smoke: release
