@@ -63,6 +63,16 @@ jobs:
           persist-credentials: false
       - run: python3 -B -W error contrib/prometheus/test_monitoring.py
 
+  # the exporter as a systemd service: installed, rebooted, rotated, removed
+  service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B contrib/prometheus/test_service.py debian:bookworm-slim debian:trixie-slim ubuntu:24.04
+
   fuzz:
     runs-on: ubuntu-24.04
     steps:

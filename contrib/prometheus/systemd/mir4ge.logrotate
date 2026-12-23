@@ -1,0 +1,19 @@
+# The JSON logs of mir4ge.  Your distribution already rotates
+# /var/log/nginx/*.log, the error log among them: do not list those here, a
+# file named twice is an error.
+#
+# No copytruncate: the exporter can lose lines with it.
+/var/log/nginx/mir4ge*.json {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create
+    sharedscripts
+    postrotate
+        # as "nginx -s reopen"
+        [ ! -s /run/nginx.pid ] || kill -USR1 "$(cat /run/nginx.pid)"
+    endscript
+}
