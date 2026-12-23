@@ -21,6 +21,25 @@ Prometheus. If the two processes run in separate containers, use an internal
 network and the exporter's service name. Keep the metrics endpoint private.
 It has no authentication.
 
+## Grafana dashboard, alerts and a demo
+
+A ready [dashboard](https://github.com/b44x/mir4ge-nginx/blob/main/contrib/prometheus/grafana/mir4ge.json)
+shows whether the numbers can be trusted, what was refused, what detected it
+and where. To look at it first, with a day of invented data, run this in a
+checkout and open `http://127.0.0.1:3300`:
+
+```sh
+cd contrib/prometheus/demo && docker compose up
+```
+
+For your own data, import `grafana/mir4ge.json` in Grafana and add
+[`alerts.yml`](https://github.com/b44x/mir4ge-nginx/blob/main/contrib/prometheus/alerts.yml)
+to the `rule_files` of Prometheus. The alerts expect the job name `mir4ge`.
+They report monitoring that stopped or lost lines, a canary that was used and
+a full zone. Single bans alert nobody. Tested with Prometheus 3.5.0 and
+Grafana 13.4.0. How to read the panels and what each alert asks for is in the
+[exporter README](https://github.com/b44x/mir4ge-nginx/tree/main/contrib/prometheus#connect-it-to-your-own).
+
 ## Check the data first
 
 Open the Prometheus query page and run each expression separately.
