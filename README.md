@@ -31,7 +31,7 @@ Start the example on localhost (amd64 or arm64). Run the curl commands
 in a second terminal.
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:edge
+docker run --rm -p 127.0.0.1:8080:80 ghcr.io/b44x/mir4ge-nginx:latest
 ```
 
 ```sh
@@ -40,33 +40,61 @@ curl -i http://127.0.0.1:8080/.env    # a decoy, and you are banned
 curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
 ```
 
+You have banned yourself, for an hour: restart the container to get back in.
+`latest` is the last release; `edge` is what will be the next one.
+
 The image is the official nginx image with mir4ge, its rules and
 `examples/nginx.conf`; mount your own `nginx.conf` over
 `/etc/nginx/nginx.conf`. Every container gets its own decoys and secret
 traps when it first starts.
 
-For a source build, use the nginx version you run (`nginx -v`). The bundled
-rules require PCRE. A build without PCRE supports exact and prefix traps
-and 404 counting. Omit regex traps, `mir4ge_ua` and `mir4ge_sig` in that case.
+### With the nginx you have
+
+There is no package: build the module for the nginx version you run. Tested
+with nginx 1.22, 1.24, 1.26, 1.30 and 1.31: among them those of Debian 12 and
+13 and Ubuntu 24.04. On Debian and Ubuntu, as root:
 
 ```sh
-cd nginx-1.30.9
-./configure --with-compat --add-dynamic-module=/path/to/mir4ge
+apt-get install -y build-essential curl git gnupg libpcre2-dev zlib1g-dev
+cd /usr/local/src
+git clone -b v0.1.6 https://github.com/b44x/mir4ge-nginx mir4ge
+
+V=$(nginx -v 2>&1 | sed 's/.*nginx\///; s/ .*//')
+curl -fO https://nginx.org/download/nginx-$V.tar.gz
+curl -fO https://nginx.org/download/nginx-$V.tar.gz.asc
+for k in arut pluknet sb thresh; do curl -fsS https://nginx.org/keys/$k.key | gpg --import; done
+gpg --verify nginx-$V.tar.gz.asc nginx-$V.tar.gz && tar xzf nginx-$V.tar.gz
+cd nginx-$V
+./configure --with-compat --add-dynamic-module=../mir4ge
 make modules
+mkdir -p /usr/lib/nginx/modules
 cp objs/ngx_http_mir4ge_module.so /usr/lib/nginx/modules/
 
 mkdir -p /etc/nginx/mir4ge
-cp /path/to/mir4ge/conf/*.conf /etc/nginx/mir4ge/
-cp -r /path/to/mir4ge/rules /path/to/mir4ge/fake /etc/nginx/mir4ge/
-cp /path/to/mir4ge/tools/mir4ge-init /usr/local/bin/
+cd ../mir4ge
+cp conf/*.conf /etc/nginx/mir4ge/
+cp -r rules fake /etc/nginx/mir4ge/
+cp tools/mir4ge-init /usr/local/bin/
 mir4ge-init                      # unique decoys and secret traps
 ```
+
+The source is unpacked only after a "Good signature" of an
+[nginx developer](https://nginx.org/en/pgp_keys.html). gpg warns that the key
+is not certified: the keys come from nginx.org as well, so this finds a damaged
+or exchanged file, not a nginx.org that was taken over.
+
+**Build it again whenever nginx gets a new version number**, before
+restarting: nginx does not start with a module built for another one. The
+bundled rules need PCRE. A build without it supports exact and prefix traps
+and 404 counting only: leave out regex traps, `mir4ge_ua` and `mir4ge_sig`.
 
 The `mir4ge` directory goes next to `nginx.conf`: relative paths in the rules
 start there. Then:
 
 ```nginx
 load_module modules/ngx_http_mir4ge_module.so;
+
+error_log /var/log/nginx/error.log warn;    # replaces the line that is there
 
 http {
     include mir4ge/http.conf;
@@ -79,9 +107,17 @@ http {
 }
 ```
 
-That's all: `nginx -t && nginx -s reload`. Run with `mir4ge_dry_run on` for a
-day, look at the `mir4ge:` lines in the error log, then switch it off:
-[Keeping visitors in](#keeping-visitors-in) says what to look for.
+That's all: `nginx -t`, then restart nginx.
+
+**Mind the `warn`.** Debian and Ubuntu log errors only, and then the error log
+says nothing about mir4ge. The access log still has the refused requests (403,
+444 or 499), but a plain one does not say why; the `mir4ge` format of
+`http.conf` adds the rule and the state of the ban. Which 404s started a ban
+is only ever in the error log, at `warn`.
+
+Run with `mir4ge_dry_run on` for a day, look at the `mir4ge:` lines in the
+error log, then switch it off: [Keeping visitors in](#keeping-visitors-in) says
+what to look for.
 
 > **Behind a load balancer or CDN?** Read [Client addresses](#client-addresses)
 > first. Without it you would ban your own proxy.
