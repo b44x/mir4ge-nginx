@@ -91,6 +91,20 @@ def request(port, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
             conn.close()
 
 
+def _nginx_version():
+    out = subprocess.run([NGINX, "-v"], capture_output=True, text=True).stderr
+    return tuple(map(int, re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", out).groups()))
+
+
+# "http2 on", and HTTP/1.1 and HTTP/2 on one cleartext port, came with 1.25.1:
+# with an older nginx the suite speaks HTTP/1.1 and skips what needs HTTP/2
+HTTP2 = _nginx_version() >= (1, 25, 1)
+
+
+def for_this_nginx(conf):
+    return conf if HTTP2 else re.sub(r"\n *http2 on;", "", conf)
+
+
 class H2:
     """HTTP/2 with prior knowledge over cleartext, on python3-h2, with the
     control the tests need: several streams on one connection, resets from
@@ -103,6 +117,8 @@ class H2:
     one ends the pending streams as reset."""
 
     def __init__(self, port, timeout=10, strict=True):
+        if not HTTP2:
+            raise unittest.SkipTest("nginx before 1.25.1: no HTTP/2 here")
         self.sock = socket.create_connection(("127.0.0.1", port), timeout)
         cfg = h2.config.H2Configuration(
             client_side=True, header_encoding="utf-8",
@@ -253,19 +269,41 @@ def wait_error_log(pattern, timeout=5):
     return True
 
 
-def log_problems(logs):
+# UBSan reports in nginx's own code that are there without mir4ge as well.
+# Each is one place and one message, so that nothing else hides behind them.
+NGINX_REPORTS = [
+    # memcpy(dst, NULL, 0): an empty -g at startup, and proxy_pass after a rewrite
+    r"src/(core/ngx_string|http/modules/ngx_http_proxy_module)\.c:\d+:\d+: runtime "
+    r"error: null pointer passed as argument 2, which is declared to never be null$",
+]
+# nginx before 1.25: the first byte of an IPv4-mapped address, in ngx_cidr_match(),
+# for every caller.  With its stack only: the function has to be the one.
+CIDR_SHIFT = (r"src/core/ngx_inet\.c:\d+:\d+: runtime error: left shift of \d+ by "
+              r"24 places cannot be represented in type 'int'\n    #0 \S+ in ngx_cidr_match ")
+
+
+def log_problems(logs, old_nginx=not HTTP2):
     """Sanitizer reports, crashes, alerts and emergencies in nginx logs.
-    UBSan also reports memcpy(dst, NULL, 0) in the nginx core (ngx_pstrdup
-    of an empty -g at startup), with or without mir4ge loaded: only reports
-    naming mir4ge count."""
+    A UBSan report counts when mir4ge is in its first line or its stack.
+    nginx 1.31 prints no stack: then every report counts that is not known
+    to be nginx's own."""
     problems = [bad for bad in ("AddressSanitizer", "exited on signal",
                                 "[alert]", "[emerg]") if bad in logs]
-    for report in re.split(r"\n(?=\S+: runtime error: )", logs)[1:]:
-        report = report.split("\n\n")[0]
-        if "mir4ge" in report:
+    for report in re.split(r"(?m)^(?=\S+: runtime error: )", logs)[1:]:
+        # the log goes on right after it, and its lines name mir4ge too
+        first, *rest = report.split("\n")
+        stack = list(itertools.takewhile(lambda ln: ln.startswith("    #"), rest))
+        report = "\n".join([first, *stack])
+        if "mir4ge" in first:
+            problems.append(report)
+        elif old_nginx and re.match(CIDR_SHIFT, report):
+            continue
+        elif stack:
+            if "mir4ge" in report:
+                problems.append(report)
+        elif not any(re.match(known, first) for known in NGINX_REPORTS):
             problems.append(report)
     return problems
-
 
 def slurp(path):
     with open(path) as f:
@@ -311,7 +349,7 @@ def make_prefix():
     with open(os.path.join(ROOT, "tests", "nginx.conf")) as f:
         conf = f.read()
     with open(os.path.join(prefix, "conf", "nginx.conf"), "w") as f:
-        f.write("load_module %s;\n\n%s" % (MODULE, conf))
+        f.write("load_module %s;\n\n%s" % (MODULE, for_this_nginx(conf)))
 
     return prefix
 
@@ -1826,7 +1864,7 @@ http {
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
         with open(os.path.join(prefix, "conf", "nginx.conf"), "w") as f:
-            f.write("load_module %s;\n%s" % (MODULE, self.CONF % self.PORT))
+            f.write("load_module %s;\n%s" % (MODULE, for_this_nginx(self.CONF % self.PORT)))
         with open(os.path.join(prefix, "logs", "stderr.log"), "wb") as err:
             proc = subprocess.Popen([NGINX, "-p", prefix,
                                      "-c", "conf/nginx.conf"],
@@ -1917,7 +1955,7 @@ http {
     def test_reload_does_not_wait_for_the_tarpit(self):
         prefix = make_prefix()
         with open(os.path.join(prefix, "conf", "nginx.conf"), "w") as f:
-            f.write("load_module %s;\n%s" % (MODULE, self.CONF % self.PORT))
+            f.write("load_module %s;\n%s" % (MODULE, for_this_nginx(self.CONF % self.PORT)))
         with open(os.path.join(prefix, "logs", "stderr.log"), "wb") as err:
             proc = subprocess.Popen([NGINX, "-p", prefix,
                                      "-c", "conf/nginx.conf"],
@@ -3096,6 +3134,58 @@ class Init(unittest.TestCase):
         self.assertEqual(slurp(robots),
                          "Sitemap: /s.xml\n\nUser-agent: *\n"
                          + "".join("Disallow: %s\n" % p for p in traps()))
+
+
+class LogProblems(unittest.TestCase):
+    """What counts as a sanitizer report of mir4ge's."""
+
+    MINE = "src/ngx_http_mir4ge_module.c:120:12: runtime error: synthetic marker"
+    NULL = ("src/http/modules/ngx_http_proxy_module.c:1401:23: runtime error: null "
+            "pointer passed as argument 2, which is declared to never be null")
+    SHIFT = ("src/core/ngx_inet.c:510:28: runtime error: left shift of 203 by 24 "
+             "places cannot be represented in type 'int'")
+    LOG = '\n2026/12/22 00:00:00 [warn] 7#0: *1 mir4ge: trap key=192.0.2.1\n'
+    CORE = "\n    #0 0x1 in ngx_http_proxy_create_request src/x.c:1"
+    CIDR = "\n    #0 0x1 in ngx_cidr_match src/core/ngx_inet.c:510"
+    MODULE = "\n    #1 0x2  (/opt/nginx/modules/ngx_http_mir4ge_module.so+0x30588)"
+
+    def count(self, logs, old=False):
+        return len(log_problems(logs, old))
+
+    def test_a_report_counts_wherever_it_is_in_the_log(self):
+        for logs in (self.MINE, self.MINE + self.LOG, self.LOG + self.MINE,
+                     self.LOG + self.MINE + self.LOG):
+            self.assertEqual(log_problems(logs, False), [self.MINE])
+        self.assertEqual(self.count(self.MINE + "\n" + self.MINE), 2)
+
+    def test_reports_of_nginx_without_mir4ge_do_not(self):
+        self.assertEqual(self.count(self.NULL + self.LOG), 0)
+        self.assertEqual(self.count(self.NULL + self.CORE + self.LOG), 0)
+        self.assertEqual(self.count(
+            "src/x.c:1:1: runtime error: any" + self.CORE + self.LOG), 0)
+
+    def test_nginx_called_by_mir4ge_does(self):
+        self.assertEqual(self.count(self.NULL + self.CORE + self.MODULE + self.LOG), 1)
+
+    def test_without_a_stack_only_known_reports_are_let_through(self):
+        self.assertEqual(self.count("src/core/ngx_string.c:9:1: runtime error: index 9 out of bounds" + self.LOG), 1)
+        self.assertEqual(self.count("src/core/ngx_rbtree.c:9:1: runtime error: null pointer passed "
+                                    "as argument 2, which is declared to never be null"), 1)
+        self.assertEqual(self.count(self.NULL + " and more"), 1)
+
+    def test_the_shift_of_old_nginx_is_that_one_only(self):
+        whole = self.SHIFT + self.CIDR + self.MODULE + self.LOG
+        self.assertEqual(self.count(whole, old=True), 0)
+        self.assertEqual(self.count(whole), 1)                     # newer nginx has it fixed
+        self.assertEqual(self.count(self.SHIFT + self.LOG, old=True), 1)      # no stack: not sure
+        self.assertEqual(self.count(self.SHIFT.replace("24", "32") + self.CIDR + self.MODULE, old=True), 1)
+        self.assertEqual(self.count(self.SHIFT + self.CORE + self.MODULE, old=True), 1)
+        self.assertEqual(self.count(self.MINE.replace("synthetic marker", "left shift of 203 by 24 places"), old=True), 1)
+
+    def test_crashes(self):
+        for bad in ("==1==ERROR: AddressSanitizer: heap-use-after-free", "worker process 7 exited on signal 11",
+                    "[alert] x", "[emerg] x"):
+            self.assertEqual(self.count(bad), 1)
 
 
 class ZzSanitizers(unittest.TestCase):

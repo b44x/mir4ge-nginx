@@ -6,6 +6,9 @@ FUZZ_IMAGE ?= mir4ge-fuzz
 FUZZ_TIME  ?= 60
 SMOKE_PORT ?= 18888
 
+# make test NGINX=1.31.11 NGINX_SHA256=...: another nginx than the Dockerfile's
+BUILD_ARGS := $(if $(NGINX),--build-arg NGINX_VERSION=$(NGINX) --build-arg NGINX_SHA256=$(NGINX_SHA256))
+
 # each build leaves the previous image behind untagged: drop those of
 # mir4ge, and only those
 PRUNE = docker image prune -f --filter label=$(1) >/dev/null
@@ -14,7 +17,7 @@ PRUNE = docker image prune -f --filter label=$(1) >/dev/null
 
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
-	docker build --target test -t $(TEST_IMAGE) .
+	docker build $(BUILD_ARGS) --target test -t $(TEST_IMAGE) .
 	$(call PRUNE,mir4ge.build=test)
 	docker run --rm -w /build/nginx $(TEST_IMAGE) sh -ec '\
 	  ./configure --without-http_rewrite_module --without-pcre \
@@ -39,7 +42,7 @@ fuzz:
 
 ## official nginx image with the module, rules and decoys installed
 release:
-	docker build --target release -t $(IMAGE) .
+	docker build $(BUILD_ARGS) --target release -t $(IMAGE) .
 	$(call PRUNE,org.opencontainers.image.source=https://github.com/b44x/mir4ge-nginx)
 
 ## start the release image with examples/nginx.conf and poke it
