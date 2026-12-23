@@ -53,7 +53,10 @@ jobs:
   image:
     needs: [test, fuzz]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 30
     strategy:
+      # an upload that fails must not cut off the other one
+      fail-fast: false
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-24.04 }
@@ -75,7 +78,14 @@ jobs:
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker tag mir4ge "$GHCR_IMAGE:${VERSION#v}-$ARCH"
-          docker push "$GHCR_IMAGE:${VERSION#v}-$ARCH"
+          # ghcr.io at times refuses a layer ("unknown blob") and takes it later.
+          # This is the image that was just tested; layers it has are not sent again
+          for wait in 10 20 40 80 160 240 0; do
+            docker push "$GHCR_IMAGE:${VERSION#v}-$ARCH" && exit 0
+            echo "::warning::push of $ARCH failed, next try in $wait s"
+            sleep "$wait"
+          done
+          exit 1
 
   manifest:
     needs: image
