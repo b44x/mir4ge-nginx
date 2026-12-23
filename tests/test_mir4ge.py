@@ -55,6 +55,39 @@ PROC = None
 _ips = itertools.count(1)
 _ips_lock = threading.Lock()
 _sent = {}                  # client address -> requests sent
+_answered = {}              # client address -> answers read by request()
+
+
+class Logged:
+    """Counts the lines of access.log for each client, reading on from where
+    it stopped."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pos = 0
+        self.lines = {}
+
+    def count(self, ip):
+        with self.lock:
+            with open(os.path.join(PREFIX, "logs", "access.log"), "rb") as f:
+                f.seek(self.pos)
+                new = f.read()
+            new = new[:new.rfind(b"\n") + 1]
+            self.pos += len(new)
+            for line in new.splitlines():
+                who = line.split(b" ", 1)[0].decode("latin-1")
+                self.lines[who] = self.lines.get(who, 0) + 1
+            return self.lines.get(ip, 0)
+
+    def wait(self, ip, timeout=5):
+        """nginx logs a request after it sent the answer.  A client that goes
+        on at once can meet the other worker, and be logged there first."""
+        deadline = time.time() + timeout
+        while self.count(ip) < _answered.get(ip, 0) and time.time() < deadline:
+            time.sleep(0.001)
+
+
+_logged = Logged()
 
 
 def fresh_ip():
@@ -72,6 +105,8 @@ def request(port, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
     if own:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers = dict(headers or {}, **{"X-Forwarded-For": ip})
+    if own and port in PORTS:
+        _logged.wait(ip)
     with _ips_lock:
         _sent[ip] = _sent.get(ip, 0) + 1
     if ua is not None:
@@ -89,6 +124,9 @@ def request(port, path, ip, method="GET", ua="Mozilla/5.0 (mir4ge-test)",
     finally:
         if own:
             conn.close()
+        if port in PORTS:
+            with _ips_lock:
+                _answered[ip] = _answered.get(ip, 0) + 1
 
 
 def _nginx_version():
@@ -2971,9 +3009,15 @@ class Init(unittest.TestCase):
                 os.path.join(d, "fake/git-config.txt"))).group(1)
             bearer = {"Authorization": "Bearer " + token}
 
-            def state(ip):
-                with open(os.path.join(prefix, "logs/state.log")) as f:
-                    return [state_of(l) for l in f if l.startswith(ip + " ")]
+            def state(ip, timeout=5):
+                # logged after the answer: wait for a line per request sent
+                deadline = time.time() + timeout
+                while True:
+                    with open(os.path.join(prefix, "logs/state.log")) as f:
+                        lines = [l for l in f if l.startswith(ip + " ")]
+                    if len(lines) >= _sent[ip] or time.time() > deadline:
+                        return [state_of(l) for l in lines]
+                    time.sleep(0.02)
 
             # the decoy HEAD; an ordinary trap does not ban at 500
             ip = fresh_ip()
