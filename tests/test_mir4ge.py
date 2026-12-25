@@ -16,6 +16,7 @@ import fcntl
 import functools
 import glob
 import http.client
+import ipaddress
 import json
 import itertools
 import os
@@ -4364,6 +4365,8 @@ http {
     log_format state '$remote_addr "$request" $status $mir4ge_status '
                      '$mir4ge_score $mir4ge_ban_state $mir4ge_canary_hit $mir4ge_rule';
     access_log logs/state.log state;
+    include mir4ge/hits.conf;
+    access_log logs/hits.log mir4ge_hits if=$mir4ge_hit;
     server { listen 127.0.0.1:18981; include mir4ge/%s.conf; %s }
     server { listen 127.0.0.1:18982; include mir4ge/block.conf; %s }
     server { listen 127.0.0.1:18983; %s }
@@ -4392,6 +4395,7 @@ http {
             conf = f.read()
         with open(os.path.join(d, "detect.conf"), "w") as f:
             f.write(conf.replace("/etc/nginx/mir4ge", d))
+        shutil.copy(os.path.join(ROOT, "contrib/fail2ban/hits.conf"), d)
         cls.write("detect")
         with open(os.path.join(cls.prefix, "logs/stderr.log"), "wb") as err:
             cls.proc = subprocess.Popen([NGINX, "-p", cls.prefix, "-c", "conf/m.conf"],
@@ -4573,6 +4577,48 @@ http {
         for _ in range(5):
             request(18987, "/.env", other)
         self.assertEqual(request(18987, "/admin/", other)[0], 200)
+
+    def test_log_of_hits(self):
+        """what fail2ban reads: every hit, nothing else, and for IPv6 the
+        network the module counts"""
+        def hits():
+            with open(os.path.join(self.prefix, "logs/hits.log")) as f:
+                return f.read().splitlines()
+        rnd = random.Random(5)
+        addresses = ["203.0.113.77", "::ffff:203.0.113.78", "2001:db8:1:2:3:4:5:6", "2001:db8::5",
+                     "2001:db8:1::5", "2001:db8:1:2::", "2001:db8:0:1::1", "2a00::1:2:3:4", "fe80::1",
+                     "2001:db8::1:2:3:4", "2001:0:0:7:1:2:3:4", "2001:0:0:7::1", "2001:0:7:0:1:2:3:4", "2001:db8:1:2:0:0:0:9"]
+        for _ in range(100):            # full of zeros: may fall back to the address alone
+            addresses.append(":".join("%x" % rnd.choice((0, 0, rnd.randrange(65536))) for _ in range(8)))
+        usual = []                      # as providers and devices make them
+        for _ in range(100):
+            usual.append("2a%02x:%x:%x:%x:%x:%xff:fe%02x:%x" % tuple(
+                rnd.randrange(1, n) for n in (256, 65536, 65536, 65536, 65536, 256, 256, 65536)))
+        for ip in addresses + usual:
+            if ip.startswith("0:0:0:0:"):
+                continue
+            before = len(hits())
+            request(self.DETECT, "/", ip)
+            request(self.DETECT, "/nothing", ip)
+            request(self.DETECT, "/.env", ip)
+            deadline = time.time() + 5
+            while len(hits()) == before and time.time() < deadline:
+                time.sleep(0.01)
+            new = hits()[before:]
+            self.assertEqual(len(new), 1, (ip, new))
+            net = re.fullmatch(r"\S+ mir4ge (\S+) dry_trap canary=0 rule=trap:/\.env", new[0]).group(1)
+            real = ipaddress.ip_address(ip)
+            real = getattr(real, "ipv4_mapped", None) or real
+            if real.version == 4:
+                self.assertEqual(net, str(real))
+                continue
+            wide = ipaddress.ip_network("%s/64" % real, strict=False)
+            self.assertIn(ipaddress.ip_network(net), (wide, ipaddress.ip_network(real)), ip)
+            if ip in usual:
+                self.assertEqual(ipaddress.ip_network(net), wide)
+            with open(os.path.join(self.prefix, "logs/error.log")) as f:
+                key = re.findall(r"mir4ge: trap key=(\S+)", f.read())[-1]
+            self.assertEqual(ipaddress.ip_network(key), wide)
 
     def test_block(self):
         ip, other = fresh_ip(), fresh_ip()

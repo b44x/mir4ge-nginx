@@ -111,8 +111,9 @@ rm /usr/local/bin/mir4ge-init /usr/local/bin/mir4ge-remove
 
 The files as they were stay in `/var/backups/mir4ge` until you delete them. Also
 remove the lines of `local/robots.txt` from your `robots.txt`, and the hidden links
-of a version before 0.2.0 from your pages, if you put them there. The exporter has
-[its own](contrib/prometheus/README.md#run-it-as-a-service) instructions.
+of a version before 0.2.0 from your pages, if you put them there. fail2ban and
+the exporter have [their](contrib/fail2ban/README.md#remove-it)
+[own](contrib/prometheus/README.md#run-it-as-a-service) instructions.
 
 With Docker, go back to the image you had.
 
@@ -147,6 +148,15 @@ not mir4ge. Strangers can add lines to this log, so it is a hint; the
   is over.
 - To forget all bans, restart nginx.
 
+**With `detect.conf` and fail2ban** the lines say `banned=no`: it is the firewall that
+keeps them out. Look there, and let them back in:
+
+```sh
+fail2ban-client status mir4ge
+grep ' 192.0.2.7 ' /var/log/nginx/mir4ge-hits.log | tail      # why
+fail2ban-client set mir4ge unbanip 192.0.2.7                  # IPv6: 2001:db8:1:2::/64
+```
+
 Then see to the cause: [Keeping visitors in](README.md#keeping-visitors-in).
 
 ## Everybody is banned
@@ -157,6 +167,7 @@ First open the site again. What helps depends on what your server includes:
 |---|---|
 | `block.conf` or `block-docker.conf` | write `detect` in its place, `nginx -t`, reload |
 | `server.conf`, also the Docker image as it comes | add the line `mir4ge_dry_run on;` below it, `nginx -t`, reload |
+| `detect.conf` with fail2ban | `fail2ban-client unban --all && fail2ban-client stop mir4ge`. This lifts the bans of all jails; with `stop` alone they come back when fail2ban starts again, as it does with `systemctl restart fail2ban` once the cause is found |
 
 mir4ge sees one address for all visitors, that of a proxy or of Docker, and one
 of them hit a trap. Find out which addresses it sees (with Docker, put `docker

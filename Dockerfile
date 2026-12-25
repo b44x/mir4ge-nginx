@@ -63,6 +63,7 @@ COPY rules /build/rules
 COPY fake /build/fake
 COPY tools /build/tools
 COPY examples/static-site.conf /build/examples/static-site.conf
+COPY contrib/fail2ban/hits.conf /build/contrib/fail2ban/hits.conf
 COPY tests /build/tests
 
 # detect_odr_violation=0: nginx itself defines ngx_module_names both in the

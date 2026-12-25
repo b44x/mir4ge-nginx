@@ -14,7 +14,7 @@ BUILD_ARGS := $(if $(NGINX),--build-arg NGINX_VERSION=$(NGINX) --build-arg NGINX
 # mir4ge, and only those
 PRUNE = docker image prune -f --filter label=$(1) >/dev/null
 
-.PHONY: test test-pcre1 fuzz release smoke examples clean
+.PHONY: test test-pcre1 fuzz release smoke examples fail2ban clean
 
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
@@ -60,6 +60,10 @@ release:
 examples: release
 	MIR4GE_IMAGE=$(IMAGE) python3 -B tests/test_examples.py
 	MIR4GE_IMAGE=$(IMAGE) python3 -B tests/test_upgrade.py
+
+## contrib/fail2ban with the distribution's fail2ban, scanned from outside
+fail2ban: release
+	MIR4GE_IMAGE=$(IMAGE) python3 -B contrib/fail2ban/test_fail2ban.py
 
 ## start the release image with examples/nginx.conf and poke it
 smoke: release

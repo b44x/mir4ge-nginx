@@ -39,6 +39,7 @@ protect a login, and does not replace updates. Begin with a
 | look up a directive | [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html), or [below](#directives) |
 | watch it | [Grafana dashboard, alerts and exporter](contrib/prometheus) |
 | know what it costs and what it stops | [benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html), and the [test for your own site](tests/efficacy) |
+| let fail2ban do the bans | [filter and jail](contrib/fail2ban) |
 | solve a problem, or take it out | [When something is wrong](TROUBLESHOOTING.md) |
 | update, or go back | [Upgrading](UPGRADING.md) |
 | report or change something | [Contributing](CONTRIBUTING.md), [security](SECURITY.md) |
@@ -207,6 +208,11 @@ who was banned in `block` less than ten minutes ago.
 `nginx -t` warns that no rule bans on its own in the zone `mir4ge_detect`. That
 is meant. An address can still get there with many hits: 100 with a private marker, or 10 000
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
+
+For bans in the firewall, that outlive a restart and that you can take back one
+by one, stay in `detect` and [let fail2ban do it](contrib/fail2ban). Programs that
+act on hits should read the log `mir4ge_hits` described there, never the error
+log: anybody can write lines into that.
 
 `http.conf` with `server.conf`, the set of earlier versions (tarpit, an hour,
 missing pages count), stays as it is. Moving over is up to you: put `modes.conf`
@@ -919,7 +925,7 @@ In these lines, everything taken from the request is escaped (`\xHH`) and cut at
 of a missing file into its own messages as it is, line breaks included, so anybody
 can add a line that looks like one of mir4ge's. Read it to find out what happened,
 and let programs act only on an access log with fixed fields: the JSON line under
-[Variables](#variables).
+[Variables](#variables), or `mir4ge_hits` for [fail2ban](https://github.com/b44x/mir4ge-nginx/tree/main/contrib/fail2ban).
 
 ## Upgrading
 
