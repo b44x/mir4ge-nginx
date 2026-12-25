@@ -6,17 +6,35 @@ never talks to nginx, the zone or your application.
 
     python3 mir4ge_exporter.py \
         --log mysite=/var/log/nginx/mir4ge.json --mode mysite=enforce \
+        --detections mysite=access \
         --errorlog mysite=/var/log/nginx/error.log --errorlog-level mysite=warn \
         --state /var/lib/mir4ge-exporter/state.json
 
 The access log is the `mir4ge_json` format of the main README
 (`escape=json` is required). `--mode` says how the site runs, so that a
-dashboard can tell "nothing refused" from "dry run". Bans by the 404 counter
-are only in the error log, so without `--errorlog` they are not counted.
+dashboard can tell "nothing refused" from "dry run". `--detections mysite=access`
+counts what caught a client from that log; it needs its field `mechanism`, which
+the format has since 0.1.9. Bans by the 404 counter are only in the error log, so
+without `--errorlog` they are not counted.
 `python3 mir4ge_exporter.py --help` and the top of the file describe the
 options and every metric.
 
 A Grafana dashboard and alerts come with it, in the same directory.
+
+**An `access_log` in a server or a location replaces the outer ones.** What mir4ge
+catches there never reaches the exporter, and every metric, `..._source_complete`
+included, says all is well: they know of lines, not of requests. A usual case is
+`location ~ /\. { deny all; access_log off; }`, just where scanners go. Look for
+them, and write the log with `mir4ge_json` there as well:
+
+    nginx -T 2>/dev/null | grep -nE '^# configuration file|access_log'
+
+Then ask each site for `/.env` and for `/.git/index`: the hits of that site in the
+dashboard have to go up by two. The second is the one such a location hides.
+
+**After you switch a dry run off** or on again, change `--mode` too and restart the
+exporter. The dashboard shows no refusals for a site it believes to be dry. A site
+where one location differs from the others has no one mode: leave `--mode` out for it.
 
 **Look at these first.** A counter that stands still can mean peace or a file
 nobody reads:
@@ -41,7 +59,8 @@ replaced as a whole. `/metrics` shows a count only once it is saved.
   there**.
 - **Not exactly once.** Lines can be lost when a log rotates while the
   exporter is down, with `copytruncate`, or when a rotated file is written
-  after the exporter let go of it. A damaged state file makes the logs be read
+  after the exporter let go of it: `--rotate-wait` after its last line, and not
+  before the new one has a line, but at once when the exporter itself is restarted. A damaged state file makes the logs be read
   from their start: lines still in them are counted again. Each of these
   raises `..._source_gaps_total`, except writes to a rotated file that was let
   go.
@@ -61,6 +80,29 @@ replaced as a whole. `/metrics` shows a count only once it is saved.
   all when the new count reaches the old one. Deleted while the exporter
   runs, the file is written again with the next new line in a log. Do not
   delete the file to fix something, and put it where nothing cleans up (not `/tmp`).
+- **Which counts strangers can raise.** nginx copies the path of a missing file
+  into its error log, line breaks included, so a request can add a line there that
+  looks like one of mir4ge's. The access log holds only what nginx and mir4ge
+  found out themselves.
+
+  | count | from | can be raised |
+  |---|---|---|
+  | refusals, events, canaries, bans with `source="access_log"` | access log | no |
+  | `mir4ge_detections_total` for `trap`, `ua`, `sig` with `--detections SITE=access` | access log | no |
+  | the same without it, as before 0.1.9 | error log | **yes** |
+  | `mechanism="notfound"`, and bans with `source="error_log"` | error log | **yes, always** |
+  | `mir4ge_exporter_errorlog_lines_total` and the other counts of lines in that log | error log | **yes, always** |
+
+  In the dashboard, "Bans", "Would-be" and the bans of each site are the first kind;
+  bans for missing pages stand apart, as "404 bans".
+
+  `mir4ge_exporter_detections_verified` is 1 for a site in the second row and 0 in
+  the third. **When you add `--detections SITE=access`, the counts of the second row
+  begin at 0 for that site**: what came from the error log cannot be verified
+  afterwards. Everything else of the site goes on. What Prometheus stored before stays
+  there; the dashboard says "Verified: yes" only when it was so in the whole time shown. Raising is all they can do: no count goes down, no label is added, and
+  nobody is banned. Bursts of 404s are counted by mir4ge after nginx has written
+  the access log line, so no log that is safe has them.
 - After a power cut, the guarantee is that of your disk's `fsync`.
 - Counts appear up to `--save-interval` (5 s) late. The time of the last
   canary match, file health and save errors are shown at once.
@@ -179,7 +221,8 @@ It listens on this machine only; ports are `GRAFANA_PORT` and
 2. Add the job of `prometheus.yml` to your Prometheus. The alerts expect the
    name `mir4ge`.
 3. Copy `alerts.yml` next to your rules and list it under `rule_files`. Check
-   with `promtool check config`, then reload Prometheus.
+   with `promtool check config`, then reload Prometheus. It only shows them on
+   its page: to get a message, set up Alertmanager as well.
 4. In Grafana: Dashboards, New, Import, `grafana/mir4ge.json`. Choose your
    Prometheus at the top. Set the scrape interval in the data source's
    settings if it is not 15 s.
@@ -215,12 +258,15 @@ force, or what mir4ge saved you: nothing measures that.
 | `Mir4geCountsNotSaved` | free the disk or fix the state directory |
 | `Mir4geLogNotReopened` | add `nginx -s reopen` to the log rotation |
 | `Mir4geLogGap` | do not rely on the counts around that time |
-| `Mir4geCanaryMatched` | find `canary=yes` in the error log |
+| `Mir4geMechanismMissing` | add the field `mechanism` to the log format of that site, or leave out `--detections` |
+| `Mir4geModeWrong` | give the exporter the `--mode` the site runs in, and restart it |
+| `Mir4geCanaryMatched` | find `"canary":"1"` in the JSON access log and look what that client did before and after. Not in the error log: strangers can add lines there |
 | `Mir4geZoneFull` | give `mir4ge_zone` more memory |
 
 A ban or a trap hit alerts nobody: it is daily routine. `alerts-optional.yml`
 has two more, for surges, with thresholds only you can set. Let a week of data
-come in first.
+come in first. No alert in `alerts.yml` depends on a count that strangers can
+raise; `Mir4ge404BansMany` in the optional file does.
 
 Counting several metrics at once? `increase()` drops the metric's name, so
 `increase({__name__=~"mir4ge_.*_total"}[1h])` fails with "vector cannot contain

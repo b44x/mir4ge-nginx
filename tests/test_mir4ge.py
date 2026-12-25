@@ -1647,12 +1647,15 @@ class StaticSite(unittest.TestCase):
         self.assertEqual(request(STATIC, "/", ip)[0], 200)
 
 
+UA = "Mozilla/5.0 (mir4ge-test)"
+
+
 class JsonLog(unittest.TestCase):
     """The JSON log of the README: fixed fields, nothing a client wrote,
     and whether the request went to the application."""
 
     FIELDS = ["time", "ip", "status", "mir4ge", "score", "ban", "canary",
-              "upstream"]
+              "mechanism", "upstream"]
 
     def records(self, name, ip, count):
         """Records of log NAME for client IP, once COUNT of them are in."""
@@ -1694,6 +1697,10 @@ class JsonLog(unittest.TestCase):
                        "status", "mir4ge", "ban", "upstream"),
             [(404, "trap", "new", 0), (403, "ban", "active", 0)])
 
+        # what caught them, as the error log has it
+        self.assertEqual(self.brief(self.records("all.json", ip, 6)[4:], "mechanism"),
+                         [("trap",), ("",)])
+
         # the README's filter keeps the events only
         self.assertEqual(self.brief(self.records("events.json", ip, 2),
                                     "mir4ge"), [("trap",), ("ban",)])
@@ -1706,6 +1713,23 @@ class JsonLog(unittest.TestCase):
                        "score", "ban", "canary", "upstream"),
             [(405, "", "", "", "", 0)])
         self.assertEqual(self.records("events.json", ip, 0), [])
+
+
+    def test_mechanism_agrees_with_the_error_log(self):
+        """the exporter counts from either: one hit, one line, the same word"""
+        for port, path, ua in (
+                (MAIN, "/.env", UA), (MAIN, "/low", UA), (MAIN, "/", "sqlmap/1.8"), (MAIN, "/", "LowUA"),
+                (MAIN, "/?x=LowSig", UA), (BEHAVE, "/?q=%24%7Bjndi:x%7D", UA), (DRY, "/.env", UA),
+                (DRY, "/", "sqlmap/1.8"), (RULES, "/?q=%24%7Bjndi:x%7D", UA), (RULES, "/app/.env", UA),
+                (MAIN, "/", UA), (MAIN, "/missing", UA)):
+            with self.subTest(port=port, path=path, ua=ua):
+                ip = fresh_ip()
+                request(port, path, ip, ua=ua)
+                got = self.records("all.json", ip, 1)[0]
+                said = re.findall(r"mir4ge: (\w+) key=%s score=\d+/\d+ banned=(\w+)" % re.escape(ip),
+                                  read("error.log"))
+                self.assertEqual([(got["mechanism"], "yes" if got["ban"] == "new" else "no")]
+                                 if got["mechanism"] else [], said)
 
 
 class Tarpit(unittest.TestCase):

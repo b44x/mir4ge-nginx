@@ -719,7 +719,7 @@
       "id": 10,
       "type": "stat",
       "title": "Bans",
-      "description": "An address can be banned more than once. This is not the number of bans in force now.",
+      "description": "By traps, signatures and User-Agents, from the access log. Those for missing pages are under 404 bans. An address can be banned more than once; this is not the number of bans in force now.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -736,7 +736,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "round(sum(increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"enforce\"}[$__range])))",
+          "expr": "round(sum(increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"enforce\",source=\"access_log\"}[$__range])))",
           "refId": "A",
           "legendFormat": "__auto",
           "instant": true,
@@ -791,7 +791,7 @@
       "id": 11,
       "type": "stat",
       "title": "Would-be",
-      "description": "Bans that would have started where mir4ge runs dry.",
+      "description": "Bans that would have started in a dry run, from the access log. Stays 0 in a zone whose threshold is out of reach: look at the trap hits there.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -808,7 +808,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "round(sum(increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"dry\"}[$__range])))",
+          "expr": "round(sum(increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"dry\",source=\"access_log\"}[$__range])))",
           "refId": "A",
           "legendFormat": "__auto",
           "instant": true,
@@ -1010,7 +1010,7 @@
       "id": 14,
       "type": "stat",
       "title": "404 bans",
-      "description": "Bursts, not single 404s. Missing files of your own can cause them too.",
+      "description": "Unverified: counted from the nginx error log, where strangers can add lines. Bursts, not single 404s; missing files of your own can cause them too.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1155,7 +1155,7 @@
       "id": 16,
       "type": "timeseries",
       "title": "Bans started, by what caught the client",
-      "description": "From the nginx error log. Signatures include canaries. When several match in one request, one is named: trap before signature before User-Agent.",
+      "description": "404 bursts are unverified: they come from the nginx error log, where strangers can add lines. The others are as good as the column Verified below says. Signatures include canaries. When several match in one request, one is named: trap before signature before User-Agent.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1285,7 +1285,7 @@
               },
               {
                 "id": "displayName",
-                "value": "404 bursts"
+                "value": "404 bursts (unverified)"
               }
             ]
           }
@@ -1309,7 +1309,7 @@
       "id": 17,
       "type": "bargauge",
       "title": "What detects",
-      "description": "Detections in this time range, with or without a ban, dry run included. No data: no error log is configured.",
+      "description": "Detections in this time range, with or without a ban, dry run included. 404 bursts are unverified: strangers can add lines to the nginx error log. The others are as good as the column Verified below says.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1354,7 +1354,7 @@
           "custom": {},
           "min": 0,
           "decimals": 0,
-          "noValue": "No error log"
+          "noValue": "No data"
         },
         "overrides": [
           {
@@ -1429,7 +1429,7 @@
               },
               {
                 "id": "displayName",
-                "value": "404 bursts"
+                "value": "404 bursts (unverified)"
               }
             ]
           }
@@ -1534,8 +1534,8 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "404 bursts",
-      "description": "Times a client overflowed the 404 counter, with or without a ban. If they come with your own deployments or galleries, see \"Keeping visitors in\" in the documentation.",
+      "title": "404 bursts (unverified)",
+      "description": "Times a client overflowed the 404 counter, with or without a ban. Unverified: strangers can add lines to the nginx error log this comes from. If they come with your own deployments or galleries, see \"Keeping visitors in\" in the documentation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1625,7 +1625,7 @@
       "id": 21,
       "type": "table",
       "title": "Sites",
-      "description": "In dry run nobody is refused, so those columns do not apply. Mode is what the exporter was told (--mode).",
+      "description": "In dry run nobody is refused, so those columns do not apply. Mode is what the exporter was told (--mode). Verified: traps, signatures and User-Agents are counted from the access log (--detections), where no client can add a line, all through this time range.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1668,7 +1668,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "round(sum by (job, site) (increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"enforce\"}[$__range]))) unless on (job, site) last_over_time(mir4ge_exporter_site_mode_declared_info{mode=\"dry\"}[$__range])",
+          "expr": "round(sum by (job, site) (increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"enforce\",source=\"access_log\"}[$__range]))) unless on (job, site) last_over_time(mir4ge_exporter_site_mode_declared_info{mode=\"dry\"}[$__range])",
           "refId": "B",
           "legendFormat": "__auto",
           "instant": true,
@@ -1681,7 +1681,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "round(sum by (job, site) (increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"dry\"}[$__range]))) unless on (job, site) last_over_time(mir4ge_exporter_site_mode_declared_info{mode=\"enforce\"}[$__range])",
+          "expr": "round(sum by (job, site) (increase(mir4ge_ban_starts_observed_total{job=~\"$job\",site=~\"$site\",mode=\"dry\",source=\"access_log\"}[$__range]))) unless on (job, site) last_over_time(mir4ge_exporter_site_mode_declared_info{mode=\"enforce\"}[$__range])",
           "refId": "C",
           "legendFormat": "__auto",
           "instant": true,
@@ -1709,6 +1709,19 @@
           },
           "expr": "max by (job, site) (max_over_time(mir4ge_canary_last_seen_timestamp_seconds{job=~\"$job\",site=~\"$site\"}[$__range])) * 1000",
           "refId": "E",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table",
+          "editorMode": "code"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "min by (job, site) (min_over_time(mir4ge_exporter_detections_verified{job=~\"$job\",site=~\"$site\"}[$__range]))",
+          "refId": "F",
           "legendFormat": "__auto",
           "instant": true,
           "range": false,
@@ -1791,6 +1804,52 @@
                 "value": {
                   "type": "color-text"
                 }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Verified"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "yes",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "0": {
+                        "text": "no",
+                        "color": "yellow",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Verified"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 80
               }
             ]
           },
@@ -1898,7 +1957,8 @@
               "Value #B": "Bans",
               "Value #C": "Would-be",
               "Value #D": "Trap hits",
-              "Value #E": "Last canary"
+              "Value #E": "Last canary",
+              "Value #F": "Verified"
             },
             "indexByName": {
               "site": 0,
@@ -1907,8 +1967,9 @@
               "Value #B": 3,
               "Value #C": 4,
               "Value #D": 5,
-              "Value #E": 6,
-              "job": 7
+              "Value #F": 6,
+              "Value #E": 7,
+              "job": 8
             }
           }
         }

@@ -554,6 +554,46 @@ class Sources(unittest.TestCase):
         s.poll(got.append)
         self.assertEqual((len(got), s.up, s.complete()), (2, True, True))
 
+    def test_a_quiet_log_that_nginx_did_not_reopen(self):
+        """the next line comes long after the rotation, and to the old file"""
+        self.write(self.err, uniq(1))
+        s, c, got = self.source(rotate_wait=0.1)
+        retired = lambda: cget(c, "mir4ge_exporter_source_retired_files", site="s", kind="error")
+        s.poll(got.append)
+        os.rename(self.err, self.err + ".1")
+        self.write(self.err, "")
+        s.poll(got.append)
+        time.sleep(0.3)
+        s.poll(got.append)
+        # nothing says that nginx did not reopen it: no alert for a quiet night
+        self.assertEqual((len(s.retired), retired(), s.complete()), (1, 0, True))
+        for i in range(2, 5):
+            self.write(self.err + ".1", uniq(i))
+            s.poll(got.append)
+            self.assertEqual((len(got), retired()), (i, 1))
+            time.sleep(0.3)
+            s.poll(got.append)
+            self.assertEqual(retired(), 1)         # now it is known, and stays so
+        self.write(self.err, uniq(5))              # reopened at last
+        s.poll(got.append)
+        s.poll(got.append)
+        self.assertEqual((len(got), len(s.retired), retired()), (5, 0, 0))
+
+    def test_empty_logs_rotated_again_and_again(self):
+        self.write(self.err, uniq(1))
+        s, c, got = self.source(rotate_wait=0)
+        s.poll(got.append)
+        for i in range(30):
+            os.rename(self.err, "%s.%d" % (self.err, i))
+            self.write(self.err, "")
+            s.poll(got.append)
+        s.poll(got.append)
+        self.assertLessEqual(len(s.retired), ex.MAX_RETIRED)
+        self.write(self.err, uniq(2))
+        s.poll(got.append)
+        s.poll(got.append)
+        self.assertEqual((len(got), len(s.retired), s.gaps), (2, 0, 0))
+
     def test_a_backlog_in_a_rotated_file_is_not_complete(self):
         self.write(self.err, uniq(0))
         s, c, got = self.source(rotate_wait=5)
@@ -1149,6 +1189,141 @@ class Saving(unittest.TestCase):
         self.until(lambda: self.traps(scrape()) == 20010)
 
 
+class Detections(unittest.TestCase):
+    """Counted from the access log, where no client can add a line"""
+
+    # what nginx writes for the path "/files/x<newline>...": two lines, the
+    # second is the client's
+    FORGED = ('2026/12/25 01:20:50 [error] 8#8: *1 "/srv/files/x\n'
+              '2026/12/25 01:20:50 [warn] 7#7: *1 mir4ge: %s key=198.51.100.7 score=10/10 banned=yes '
+              'rule="x" uri="/index.html" is not found (2: No such file or directory), client: 192.0.2.9\n')
+    HITS = (("trap", "trap", "new"), ("trap", "trap", "none"), ("ban", "sig", "new"), ("scored", "ua", "none"),
+            ("ban", "", "active"), ("pass", "", "none"))
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.log, self.err = os.path.join(self.d, "a.json"), os.path.join(self.d, "e.log")
+        with open(self.log, "w") as f:
+            f.writelines(line(mir4ge=ev, mechanism=mech, ban=ban) for ev, mech, ban in self.HITS)
+        with open(self.err, "w") as f:
+            for ev, mech, ban in self.HITS:
+                if mech:
+                    f.write('2026/12/21 12:00:00 [warn] 1#1: *5 mir4ge: %s key=192.0.2.1 score=5/10 banned=%s '
+                            'rule="x" uri="/x" ua="-", client: 192.0.2.1\n' % (mech, "yes" if ban == "new" else "no"))
+            f.write(ERR_LINE)
+        self.args = ["--log", "s=" + self.log, "--errorlog", "s=" + self.err, "--mode", "s=enforce",
+                     "--errorlog-level", "s=warn"]
+
+    def detections(self, m):
+        return {k: v for k, v in m.items() if k[0] in ("mir4ge_detections_total", "mir4ge_ban_starts_observed_total") and v}
+
+    def test_both_sources_agree(self):
+        old, new = metrics(self.args), metrics(self.args + ["--detections", "s=access"])
+        self.assertEqual(self.detections(old), self.detections(new))
+        self.assertEqual(sum(v for k, v in new.items() if k[0] == "mir4ge_detections_total"), 5)
+        self.assertEqual({k for k in old if "exporter" not in k[0]}, {k for k in new if "exporter" not in k[0]})
+        self.assertEqual((get(old, "mir4ge_exporter_detections_verified", site="s"),
+                          get(new, "mir4ge_exporter_detections_verified", site="s")), (0, 1))
+        self.assertIn(("mir4ge_exporter_detections_verified", 'site="s"'), old)
+
+    def test_a_forged_line_counts_only_for_missing_pages(self):
+        before = self.detections(metrics(self.args + ["--detections", "s=access"]))
+        with open(self.err, "a") as f:
+            for mechanism in ("trap", "ua", "sig"):
+                f.write(self.FORGED % mechanism)
+        self.assertEqual(self.detections(metrics(self.args + ["--detections", "s=access"])), before)
+        self.assertNotEqual(self.detections(metrics(self.args)), before)        # as documented
+        with open(self.err, "a") as f:
+            f.write(self.FORGED % "notfound")
+        after = self.detections(metrics(self.args + ["--detections", "s=access"]))
+        changed = {k: after[k] - before.get(k, 0) for k in after if after[k] != before.get(k)}
+        self.assertEqual({k[0] for k in changed}, {"mir4ge_detections_total", "mir4ge_ban_starts_observed_total"})
+        for name, labels in changed:
+            self.assertRegex(labels, 'mechanism="notfound"|source="error_log"')
+
+    def test_a_log_without_the_field_is_noticed(self):
+        with open(self.log, "w") as f:
+            f.write(line(mir4ge="trap", ban="new") + line(mir4ge="scored") + line(mir4ge="ban", ban="active")
+                    + line(mir4ge="trap", mechanism="nonsense"))
+        m = metrics(self.args + ["--detections", "s=access"])
+        self.assertEqual(get(m, "mir4ge_exporter_events_without_mechanism_total", site="s"), 3)
+        self.assertEqual(sum(v for k, v in m.items() if k[0] == "mir4ge_detections_total"), 1)    # notfound
+        self.assertNotIn("nonsense", str(m))
+
+    def test_without_an_error_log(self):
+        args = ["--log", "s=" + self.log, "--detections", "s=access"]
+        m = metrics(args)
+        self.assertEqual(sum(v for k, v in m.items() if k[0] == "mir4ge_detections_total"), 4)
+        self.assertNotIn('mechanism="notfound"', str(m))                         # not known, not zero
+        self.assertEqual(get(m, "mir4ge_detections_total", site="s", mode="unknown", mechanism="ua", ban_started="no"), 1)
+        with self.assertRaises(SystemExit):
+            metrics(args + ["--detections", "other=access"])
+
+    def test_switching_over_keeps_nothing_unverified(self):
+        """what strangers may have raised is not called verified afterwards"""
+        path = os.path.join(self.d, "state.json")
+        with open(os.path.join(self.d, "other.log"), "w") as f:
+            f.write(ERR_LINE.replace("notfound", "trap"))
+        args = self.args + ["--state", path, "--log", "t=" + os.path.join(self.d, "t.json"),
+                            "--errorlog", "t=" + os.path.join(self.d, "other.log"), "--mode", "t=enforce"]
+        with open(os.path.join(self.d, "t.json"), "w") as f:
+            f.write(line(mir4ge="trap", ban="new", canary="1"))
+        with open(self.log, "a") as f:
+            f.write(line(mir4ge="trap", mechanism="trap", ban="new", canary="1", time="2026-12-25T01:02:03+00:00"))
+        with open(self.err, "a") as f:
+            f.write(self.FORGED % "trap")
+        caught = lambda m, site="s": sum(v for k, v in m.items() if k[0] == "mir4ge_detections_total"
+                                         and 'site="%s"' % site in k[1] and "notfound" not in k[1])
+        rest = lambda m: {k: v for k, v in m.items() if k[0].startswith("mir4ge_") and "exporter" not in k[0] and v and not (
+            k[0] == "mir4ge_detections_total" and 'site="s"' in k[1] and "notfound" not in k[1])}
+        verified = lambda m, site="s": get(m, "mir4ge_exporter_detections_verified", site=site)
+        first = metrics(args)
+        self.assertEqual((caught(first), verified(first), caught(first, "t") > 0), (5, 0, True))
+        with open(path) as f:
+            places = json.load(f)["data"]["places"]
+        access = args + ["--detections", "s=access"]
+        second = metrics(access)
+        self.assertEqual((caught(second), verified(second)), (0, 1))
+        # places, bans, refusals, canaries, bursts of 404s and the other site stay
+        self.assertEqual(rest(second), rest(first))
+        self.assertGreater(len(rest(first)), 8)
+        with open(path) as f:
+            self.assertEqual(json.load(f)["data"]["places"], places)
+        # from here on it counts, and a restart keeps it
+        with open(self.log, "a") as f:
+            f.write(line(mir4ge="trap", mechanism="trap", ban="new"))
+        with open(self.err, "a") as f:
+            f.write(self.FORGED % "trap")
+        for _ in range(2):
+            self.assertEqual(caught(metrics(access)), 1)
+        # back to the error log: right so far, and no more from now on
+        third = metrics(args)
+        self.assertEqual((caught(third), verified(third)), (1, 0))
+        with open(self.err, "a") as f:
+            f.write(self.FORGED % "ua")
+        self.assertEqual(caught(metrics(args)), 2)
+        # and over again: what was mixed is dropped again
+        last = metrics(access)
+        self.assertEqual((caught(last), verified(last)), (0, 1))
+
+    def test_a_state_file_that_does_not_say_where_counts_come_from(self):
+        """an earlier version wrote it, or read and wrote it in between"""
+        path = os.path.join(self.d, "state.json")
+        access = self.args + ["--state", path, "--detections", "s=access"]
+        count = lambda m: sum(v for k, v in m.items() if k[0] == "mir4ge_detections_total" and "notfound" not in k[1])
+        self.assertEqual(count(metrics(access)), 4)
+        with open(path) as f:
+            box = json.load(f)
+        self.assertEqual(box["data"].pop("verified"), ["s"])
+        box["sha256"] = ex.digest(box["data"])
+        with open(path, "w") as f:
+            json.dump(box, f)
+        m = metrics(access)
+        self.assertEqual((count(m), get(m, "mir4ge_exporter_detections_verified", site="s")), (0, 1))
+        self.assertFalse(os.path.exists(path + ".bad"))
+
+
 class Contract(unittest.TestCase):
     """Names, types and labels are what dashboards are built on."""
 
@@ -1159,6 +1334,7 @@ class Contract(unittest.TestCase):
         "mir4ge_detections_total": "site mode mechanism ban_started",
         "mir4ge_ban_state_unknown_total": "site", "mir4ge_notfound_ban_starts_complete": "site",
         "mir4ge_exporter_events_without_time_total": "site",
+        "mir4ge_exporter_detections_verified": "site", "mir4ge_exporter_events_without_mechanism_total": "site",
         "mir4ge_exporter_source_up": "site kind", "mir4ge_exporter_source_complete": "site kind",
         "mir4ge_exporter_source_behind": "site kind", "mir4ge_exporter_source_gaps_total": "site kind reason",
         "mir4ge_exporter_source_last_gap_timestamp_seconds": "site kind",
@@ -1187,7 +1363,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(set(self.SHAPE), set(ex.METRICS))
         a = self.file("a", line(mir4ge="trap", canary="1", ban="new"))
         code, m, text = run(["--log", f"s={a}", "--errorlog", f"s={self.d}/none", "--errorlog-level", "s=warn",
-                             "--mode", "s=enforce", "--state", self.d + "/st"])
+                             "--mode", "s=enforce", "--detections", "s=access", "--state", self.d + "/st"])
         self.file("st", "broken")
         text2 = run(["--log", f"s={a}", "--mode", "s=enforce", "--state", self.d + "/st"])[2]
         types = dict(re.findall(r"^# TYPE (\S+) (\S+)$", text + text2, re.M))

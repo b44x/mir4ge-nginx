@@ -45,6 +45,7 @@ services:
       --log blog.example=/logs/blog.example.json --errorlog blog.example=/logs/blog.example.error
       --log docs.example=/logs/docs.example.json --errorlog docs.example=/logs/docs.example.error
       --errorlog-level shop.example=warn --errorlog-level blog.example=warn --errorlog-level docs.example=warn
+      --detections shop.example=access --detections blog.example=access --detections docs.example=access
       --mode shop.example=enforce --mode blog.example=enforce --mode docs.example=dry
     volumes: ["../mir4ge_exporter.py:/mir4ge/mir4ge_exporter.py:ro", "logs:/logs:ro", "state:/state"]
 

@@ -455,11 +455,17 @@ map $upstream_addr $mir4ge_upstream_seen {
     default 1;
 }
 
+# what caught the client: trap, ua or sig
+map $mir4ge_rule $mir4ge_mechanism {
+    "~^(?<mir4ge_kind>trap|ua|sig):"    $mir4ge_kind;
+    default                             "";
+}
+
 log_format mir4ge_json escape=json
     '{"time":"$time_iso8601","ip":"$remote_addr","status":$status,'
     '"mir4ge":"$mir4ge_status","score":"$mir4ge_score",'
     '"ban":"$mir4ge_ban_state","canary":"$mir4ge_canary_hit",'
-    '"upstream":$mir4ge_upstream_seen}';
+    '"mechanism":"$mir4ge_mechanism","upstream":$mir4ge_upstream_seen}';
 
 access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
 ```

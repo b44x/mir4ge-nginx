@@ -67,6 +67,13 @@ when it starts). About every second installation had a decoy `/.git/HEAD` as old
 the package or the image, so with the same `ETag` as many others: one request was
 enough to recognise mir4ge. Your decoys and secret traps stay.
 
+The Prometheus exporter can now count what caught a client from the access log,
+where strangers cannot add lines, as they can in the error log. Add the field
+`mechanism` to your `mir4ge_json` format as shown under
+[Variables](README.md#variables), reload nginx, then start the exporter with
+`--detections SITE=access`. Without that it counts as before, and
+`mir4ge_exporter_detections_verified` is 0.
+
 A server whose addresses are people's own files from the top down (a WebDAV
 share at `/`) still meets these traps: set `mir4ge off` in that location.
 

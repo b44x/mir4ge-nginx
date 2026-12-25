@@ -75,6 +75,7 @@ def data():
         put("mir4ge_exporter_state_saved", "1x120")
         put("mir4ge_exporter_site_mode_declared_info", "1x120", site=site, mode=mode)
         put("mir4ge_notfound_ban_starts_complete", "1x120", site=site)
+        put("mir4ge_exporter_detections_verified", f"{int(site == 'shop')}x120", site=site)
         for o, k in (("403", 1), ("444", 3), ("499", 0), ("other", 0)):
             put("mir4ge_refusals_total", f"0+{k * n if enforce else 0}x120", site=site, outcome=o)
         for m in ("enforce", "dry"):
@@ -119,8 +120,8 @@ EXPECTED = {
     "404 log/A": {"{}": 1},
     "Saved/A": {"{}": 1},
     "Refused/A": {"{}": 4 * 3 * 60},
-    "Bans/A": {"{}": 3 * 3 * 60},
-    "Would-be/A": {"{}": 3 * 5 * 60},
+    "Bans/A": {"{}": 3 * 2 * 60},                       # those from the access log
+    "Would-be/A": {"{}": 2 * 5 * 60},
     "Trap hits/A": {"{}": (3 + 5) * 60},
     "Canaries/A": {"{}": (3 + 5) * 60},
     "404 bans/A": {"{}": 3 * 60},
@@ -130,13 +131,14 @@ EXPECTED = {
     "What detects/A": {'{mechanism="trap"}': 2 * 4 * 8 * 60, '{mechanism="ua"}': 0,
                        '{mechanism="sig"}': 2 * 8 * 60, '{mechanism="notfound"}': 2 * 2 * 8 * 60},
     "How refusals ended/A": {'{outcome="403"}': 180, '{outcome="444"}': 540, '{outcome="499"}': 0, '{outcome="other"}': 0},
-    "404 bursts/A": {SHOP: 2 * 2 * 3 * 5, DOCS: 2 * 2 * 5 * 5},
+    "404 bursts (unverified)/A": {SHOP: 2 * 2 * 3 * 5, DOCS: 2 * 2 * 5 * 5},
     "Sites/M": {'{job="mir4ge",mode="enforce",site="shop"}': 1, '{job="mir4ge",mode="dry",site="docs"}': 1},
     "Sites/A": {J("shop"): 720},                      # not 0 for docs: it refuses nobody
-    "Sites/B": {J("shop"): 540},
-    "Sites/C": {J("docs"): 900},
+    "Sites/B": {J("shop"): 360},
+    "Sites/C": {J("docs"): 600},
     "Sites/D": {J("shop"): 180, J("docs"): 300},
     "Sites/E": {J("shop"): 2000 * 1000},
+    "Sites/F": {J("shop"): 1, J("docs"): 0},
     "Log files/B": {LOG(*x): int(x != ("b:1", "shop", "error")) for x in LOGS},
     "Log files/C": {LOG(*x): 120 * (x == ("b:1", "shop", "error")) for x in LOGS},
     "Firing alerts/A": {'{alertname="Mir4geLogNotRead",instance="b:1",kind="error",severity="warning",site="shop"}': 1},
@@ -189,6 +191,13 @@ class Dashboard(unittest.TestCase):
             if saved is not None:
                 s['mir4ge_exporter_state_saved{job="mir4ge",instance="a:1"}'] = f"{saved}x120"
             self.assertEqual(evaluate([(q, {"{}": want})], s), "", (on, saved))
+
+    def test_verified_means_all_the_time_shown(self):
+        """switched to the access log half an hour ago, or an age ago"""
+        name, other = ('mir4ge_exporter_detections_verified{job="mir4ge",instance="a:1",site="%s"}' % n for n in ("new", "old"))
+        s = {name: "0x90 1x30", other: "0x30 1x90"}
+        self.assertEqual(evaluate([(filled(queries()["Sites/F"]), {'{job="mir4ge",site="new"}': 0,
+                                                                   '{job="mir4ge",site="old"}': 1})], s), "")
 
     def test_increase_over_metrics_picked_by_a_pattern_is_an_error(self):
         # increase() drops the metric's name: two counters with the same labels
