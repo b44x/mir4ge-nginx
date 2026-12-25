@@ -7,6 +7,45 @@ The [releases](https://github.com/b44x/mir4ge-nginx/releases) say what is new. W
 - with Docker, keep `fake/` and `local/` in volumes, as the
   [examples](examples) do, or a new container gets new decoys.
 
+## Put a new module in place
+
+When you built it yourself, in the directory of the nginx source, as root:
+
+```sh
+M=/usr/lib/nginx/modules/ngx_http_mir4ge_module.so
+OLD=/root/mir4ge_module.old
+{ [ ! -e $OLD ] || { echo "STOP: $OLD is there already"; false; }; } &&
+  install -m 600 $M $OLD.part && cmp $M $OLD.part && mv -f $OLD.part $OLD &&
+  install -m 644 objs/ngx_http_mir4ge_module.so $M.new && mv -f $M.new $M &&
+  nginx -t && systemctl restart nginx && echo "DONE: now open your site"
+```
+
+Each step waits for the one before, and nginx is only restarted when it accepts the
+new module. **No `DONE` at the end? Then go back**, whatever it was that failed:
+
+```sh
+M=/usr/lib/nginx/modules/ngx_http_mir4ge_module.so
+OLD=/root/mir4ge_module.old
+install -m 644 $OLD $M.new && mv -f $M.new $M &&
+  nginx -t && systemctl restart nginx && echo "BACK: now open your site"
+```
+
+- `STOP`: nothing was changed. The copy is from last time, and it may be the only
+  module that works, so it is not written over. **Run `nginx -t`.** Does it fail?
+  Then go back, even if your sites answer: nginx has the old module in memory, and
+  the copy is the last good one on disk. Does it pass, and did you restart nginx
+  since? Then `rm /root/mir4ge_module.old` and start again.
+- `cannot stat '/root/mir4ge_module.old'` when going back: it stopped before
+  anything was changed, and there is nothing to go back to.
+- The restart failed: your sites are down until you went back.
+
+When your sites work, delete `/root/mir4ge_module.old`, or it stops the next update.
+
+**Never `cp` over the module itself.** That writes into the file a running nginx is
+using, and its workers crash at once. The README said `cp` until 0.1.8. Here the new
+file is written beside the old one and then takes its name, so nginx goes on with
+the old one until the restart.
+
 ## From 0.1.5 or later
 
 Nothing to do. The module, the rules and the default configuration are the
