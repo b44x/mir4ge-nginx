@@ -16,7 +16,7 @@ concurrency:
 env:
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
   # develop is only tested; main is published as "edge", tag v1.2.3 as
-  # "1.2.3" and "latest"
+  # "1.2.3" and "latest", tag v1.2.3-rc1 as "1.2.3-rc1" only
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'edge' }}
 
 jobs:
@@ -142,8 +142,7 @@ jobs:
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           v=${VERSION#v}
-          tags=$v
-          [ "$v" = edge ] || tags="$v latest"
+          case $v in edge|*-*) tags=$v ;; *) tags="$v latest" ;; esac
           for tag in $tags; do
             docker buildx imagetools create -t "$GHCR_IMAGE:$tag" \
               "$GHCR_IMAGE:$v-amd64" "$GHCR_IMAGE:$v-arm64"
@@ -164,7 +163,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag $pre \
               --title "mir4ge $GITHUB_REF_NAME"
           fi
