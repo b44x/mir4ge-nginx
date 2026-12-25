@@ -950,6 +950,52 @@ class ShippedRules(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict(path), "pass")
 
+    def test_applications_that_hold_other_peoples_files(self):
+        """A code forge, a file cloud or a WebDAV share has files of these
+        names in its URLs, and their owners open them."""
+        for path in (
+                # Gitea, Forgejo, Gogs, GitLab, cgit
+                "/anna/shop/src/branch/main/.env.example",
+                "/anna/shop/src/branch/main/.env",
+                "/anna/shop/raw/branch/main/.docker/config.json",
+                "/anna/shop/src/commit/1f2e3d/deploy/docker-compose.yml.dist",
+                "/anna/shop/src/branch/main/phpunit.xml.dist",
+                "/anna/shop/src/tag/v1/conf/app.ini.tmp",
+                "/team/shop/-/blob/main/.env.example",
+                "/team/shop/-/raw/main/.aws/config",
+                "/shop.git/tree/.env.example",
+                "/anna/shop.git/info/refs?service=git-upload-pack",
+                "/anna/shop/src/branch/main/.github/workflows/ci.yml",
+                # Nextcloud, ownCloud and other WebDAV
+                "/remote.php/dav/files/anna/project/.git/config",
+                "/remote.php/dav/files/anna/project/.git/HEAD",
+                "/remote.php/dav/files/anna/project/.git/objects/1f/2e",
+                "/remote.php/dav/files/anna/.ssh/known_hosts",
+                "/remote.php/dav/files/anna/notes/config.php.bak",
+                "/remote.php/dav/files/anna/notes/list.json~",
+                "/remote.php/webdav/project/.svn/entries",
+                "/remote.php/webdav/.env",
+                "/public.php/dav/files/token/project/.env",
+                "/dav/project/.git/index", "/webdav/.env",
+                # file browsers
+                "/files/.env", "/files/project/.git/config",
+                "/api/resources/project/.env", "/api/raw/site/index.php.bak",
+                "/browse/router.conf.old", "/s/token/settings.yml.old"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict(path), "pass")
+
+    def test_traps_below_the_directories_scanners_try(self):
+        for path in ("/api/.env", "/app/.env", "/backend/.env", "/laravel/.env",
+                     "/public/.env", "/admin/.env.production", "/src/.env",
+                     "/www/.git/config", "/html/.git/HEAD", "/wp-content/.env",
+                     "/app/config/.env", "/api/v1/.env", "/var/www/.env",
+                     "/app/.ssh/id_rsa", "/APP/.ENV",
+                     "/admin/config.php.bak", "/includes/config.php~",
+                     "/config/database.yml.old", "/app/config/settings.ini.bak",
+                     "/wp-content/../.env", "//api//.env"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict(path), "dry_trap")
+
     def test_packs_for_chosen_sites(self):
         def verdict(path):
             ip = fresh_ip()
