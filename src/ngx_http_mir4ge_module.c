@@ -954,6 +954,15 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
 
     ctx->tarpit_end = ngx_current_msec + delay;
 
+    /* as limit_req does: a client may have left already, with no event due */
+
+    if (r->connection->read->ready) {
+        ngx_post_event(r->connection->read, &ngx_posted_events);
+
+    } else if (ngx_handle_read_event(r->connection->read, 0) != NGX_OK) {
+        return NGX_HTTP_CLOSE;
+    }
+
     r->read_event_handler = ngx_http_test_reading;
     r->write_event_handler = ngx_http_mir4ge_tarpit_handler;
 

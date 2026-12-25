@@ -3432,6 +3432,32 @@ http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip
                         time.sleep(0.05)
                     self.assertEqual(slurp(log).split(), ["/.none"] + ["/.git/a"] * asked + ["/.last"])
 
+    def test_a_client_that_left_holds_no_place_in_the_tarpit(self):
+        for listen, wait in (("127.0.0.1:18994", 0), ("127.0.0.1:18994", 0.05), ("127.0.0.1:18994 deferred", 0.05)):
+            with self.subTest(listen=listen, wait=wait):
+                with self.nginx("""
+    mir4ge_zone zone=z:64k; mir4ge_tarpit delay=60s max=5 overflow=deny;
+    server { listen %s; mir4ge zone=z; mir4ge_action tarpit; mir4ge_trap /.git/; root html; }
+""" % listen):
+                    request(18994, "/.git/x", "10.9.0.1")
+                    for _ in range(20):
+                        s = socket.create_connection(("127.0.0.1", 18994))
+                        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.0.1\r\n\r\n")
+                        time.sleep(wait)
+                        s.close()
+                    time.sleep(0.5)                         # much less than the delay
+                    held = []
+                    for _ in range(5):                      # all five places are free
+                        s = socket.create_connection(("127.0.0.1", 18994))
+                        s.settimeout(0.3)
+                        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.0.1\r\n\r\n")
+                        with self.assertRaises(socket.timeout):
+                            s.recv(1)
+                        held.append(s)
+                    self.assertEqual(request(18994, "/", "10.9.0.1")[0], 403)          # and the sixth is not
+                    for s in held:
+                        s.close()
+
 
 class LogProblems(unittest.TestCase):
     """What counts as a sanitizer report of mir4ge's."""
