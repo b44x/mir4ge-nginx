@@ -12,6 +12,9 @@ Environment:
 """
 
 import contextlib
+import fcntl
+import functools
+import glob
 import http.client
 import json
 import itertools
@@ -3540,6 +3543,698 @@ class ZzSanitizers(unittest.TestCase):
         stop_nginx()
         self.assertEqual(log_problems(read("error.log") + read("stderr.log")),
                          [])
+
+
+class Remove(unittest.TestCase):
+    """tools/mir4ge-remove on configurations as people write them"""
+
+    HEAD = "load_module %s;\nevents {}\nhttp {\n    include mir4ge/http.conf;\n"
+
+    def setUp(self):
+        self.prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, self.prefix, True)
+        self.dir = os.path.realpath(os.path.join(self.prefix, "conf"))
+        os.remove(os.path.join(self.dir, "nginx.conf"))
+        subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init"), self.dir + "/mir4ge"],
+                       check=True, capture_output=True)
+        self.backups = os.path.join(self.prefix, "backups")
+
+    def write(self, name, text):
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def tree(self):
+        out = {}
+        for top, _, names in os.walk(self.dir):
+            for n in names:
+                p = os.path.join(top, n)
+                out[os.path.relpath(p, self.dir)] = os.readlink(p) if os.path.islink(p) else slurp(p)
+        return out
+
+    def tool(self, *args, path="", **more):
+        """the real nginx, told nothing: which configuration to check is for the
+        tool to say"""
+        return subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-remove"), *args], capture_output=True, text=True,
+                              errors="replace", env=dict(os.environ, NGINX_BIN=NGINX, MIR4GE_BACKUPS=self.backups,
+                                       PATH=path + os.environ["PATH"]), **more)
+
+    def run_tool(self, *args, status=0, **more):
+        p = self.tool(*args, "-p", self.prefix, self.dir, **more)
+        self.assertEqual(p.returncode, status, p.stdout + p.stderr)
+        return p.stdout + p.stderr
+
+    def nginx_t(self, conf=None):
+        return subprocess.run([NGINX, "-t", "-p", self.prefix, "-c", conf or self.dir + "/nginx.conf"],
+                              capture_output=True, text=True)
+
+    def good(self, conf=None):
+        p = self.nginx_t(conf)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def gone(self, body, want, **files):
+        """BODY inside http { }; what is left of it"""
+        self.write("nginx.conf", self.HEAD % MODULE + body + "}\n")
+        for name, text in files.items():
+            self.write(name.replace("__", "/"), text)
+        before = self.tree()
+        self.good()
+        self.run_tool()
+        self.assertEqual(self.tree(), before)                       # only shown
+        self.run_tool("--apply")
+        self.good()
+        left = slurp(self.dir + "/nginx.conf")
+        self.assertEqual(re.sub(r"\s+", " ", left).strip(),
+                         re.sub(r"\s+", " ", "events {} http { " + want + "}").strip())
+        after = self.tree()
+        self.assertIn("no mir4ge in", self.run_tool("--apply"))      # a second time: nothing
+        self.assertEqual(self.tree(), after)
+        self.run_tool("--restore")
+        self.assertEqual(self.tree(), before)
+        return after
+
+    def test_one_line_locations_keep_the_rest(self):
+        self.gone("""
+    server { listen 18990; root html; include mir4ge/server.conf; mir4ge_allow 192.0.2.7;
+        location ~ \\.php$ { mir4ge_notfound off; deny all; }
+        location / { mir4ge_notfound off; try_files $uri $uri/ /index.html; } # mir4ge_notfound off; }
+        location = /x { try_files /plainfile =404; mir4ge_trap "/a;b{c}"; }
+    }
+""", r"""
+    server { listen 18990; root html;
+        location ~ \.php$ { deny all; }
+        location / { try_files $uri $uri/ /index.html; } # mir4ge_notfound off; }
+        location = /x { try_files /plainfile =404; }
+    }
+""")
+
+    def test_what_uses_mir4ge_goes_with_it(self):
+        self.gone("""
+    map $mir4ge_status $event { ""  0; default 1; }
+    map $mir4ge_status
+        $no_store {
+        ban     no-store;     # }
+        default "";
+    }
+    map $event $second { default 0; }
+    map $status $mir4ge_of_my_own { default 0; }
+    log_format mine '$remote_addr "$request" '
+                    '${mir4ge_rule}';
+    log_format other '$remote_addr';
+    access_log logs/a.log mir4ge;
+    access_log "logs/b b.log" 'mine' buffer=32k if=$status;
+    map $mir4ge_status $mir4ge_hit { "" 0; pass 0; default 1; }
+    log_format hits '$mir4ge_rule';
+    access_log logs/c.log hits if=$mir4ge_hit;
+    map $mir4ge_status $mir4ge_event { "" 0; pass 0; default 1; }
+    log_format mir4ge_json escape=json '{"mir4ge":"$mir4ge_status"}';
+    access_log logs/j.json mir4ge_json if=$mir4ge_event;
+    access_log logs/d.log other;
+    server { listen 18990; include mir4ge/server.conf; mir4ge_dry_run on; add_header Cache-Control $no_store always;
+        add_header X-A "$eventful"; set $eventful 1;
+        if ($mir4ge_of_my_own) { return 405; }
+        location / { root html; } }
+""", """
+    map $status $mir4ge_of_my_own { default 0; }
+    log_format other '$remote_addr';
+    access_log logs/a.log combined;
+    access_log "logs/b b.log" combined buffer=32k if=$status;
+    access_log logs/d.log other;
+    server { listen 18990;
+        add_header X-A "$eventful"; set $eventful 1;
+        if ($mir4ge_of_my_own) { return 405; }
+        location / { root html; } }
+""")
+
+    def test_headers_that_only_say_what_mir4ge_says(self):
+        self.gone("""
+    map $mir4ge_status $a { ban no-store; default ""; }
+    map $mir4ge_status $b { ban no-store; }
+    map "$mir4ge_status $uri" $mir4ge_no_store { "~^ban " no-store; "" ""; default ''; }
+    server { listen 18990; add_header Strict-Transport-Security max-age=1 always;
+        add_header Cache-Control $a always; add_header X-B ${b}; add_header Cache-Control $mir4ge_no_store always;
+        add_header X-Mir4ge $mir4ge_status; location / { root html; } }
+""", """
+    server { listen 18990; add_header Strict-Transport-Security max-age=1 always;
+        location / { root html; } }
+""")
+
+    def test_a_level_without_its_own_is_named(self):
+        """it takes the headers and logs of the level above from now on"""
+        self.write("nginx.conf", self.HEAD % MODULE + """
+    access_log logs/all.log;
+    map $mir4ge_status $mir4ge_hit { "" 0; pass 0; default 1; }
+    log_format hits '$mir4ge_rule';
+    server { listen 18990; add_header X-Frame-Options DENY;
+        location /a { add_header X-S $mir4ge_status; root html; }
+        location /b { add_header X-S $mir4ge_status; add_header X-B b; root html; }
+        location /c { access_log logs/hits.log hits if=$mir4ge_hit; root html; }
+        location /d { access_log logs/hits.log hits if=$mir4ge_hit; access_log logs/d.log; root html; }
+    }
+}
+""")
+        self.good()
+        out = self.run_tool()
+        self.assertEqual(re.findall(r"only (\w+) goes.*\n    .*nginx\.conf:(\d+)\n(?!    )", out),
+                         [("add_header", "10"), ("access_log", "12")])
+        # and nothing is said where there is nothing above
+        self.write("nginx.conf", self.HEAD % MODULE
+                   + " server { listen 18990; add_header X-S $mir4ge_status; root html; } }\n")
+        self.assertNotIn("goes, so", self.run_tool())
+
+    def test_names_of_your_own_stay(self):
+        body = """
+    upstream mir4ge { server 127.0.0.1:1; }
+    server { listen 18990; server_name mir4ge.example.org; root /srv/mir4ge; %s
+        access_log logs/mir4ge.log; error_log logs/mir4ge/../e.log warn;
+        location /mir4ge/ { proxy_pass http://mir4ge; }
+        location = /a { return 200 "mir4ge_dry_run on;"; }
+        location = /b { return 200 'it\\'s; { mir4ge zone=x; }'; }
+        location ~ "^/c{2}$" { add_header X-T don't; return 204; }
+        location = /d { return 302 ${scheme}://mir4ge.example.org/; } }
+    map $uri $who { default 0; mir4ge 1; mir4ge_trap 2; include names/mir4ge; }
+    types { text/plain mir4ge; }
+"""
+        self.write("names/mir4ge", "mir4ge_x 3;\n")
+        os.makedirs(self.prefix + "/logs/mir4ge")
+        after = self.gone(body % "include mir4ge/server.conf; mir4ge_dry_run on;", body % "")
+        self.assertEqual(after["names/mir4ge"], "mir4ge_x 3;\n")
+        self.write("names/mir4ge", "mir4ge_x $mir4ge_score;\n")
+        self.write("nginx.conf", self.HEAD % MODULE + body % "include mir4ge/server.conf; mir4ge_dry_run on;" + "}\n")
+        self.assertRegex(self.run_tool("--apply", status=1), r"names/mir4ge:1: mir4ge_x")
+
+    def test_files_links_owners_and_backups(self):
+        site = "server { listen %d; %s location / { root html; } }"
+        self.write("sites-available/a", site % (18990, "include mir4ge/server.conf;") + "\n")
+        self.write("sites-enabled/b", site % (18991, "include mir4ge/server.conf;"))    # no newline
+        os.chmod(self.dir + "/sites-enabled/b", 0o640)
+        os.symlink("../sites-available/a", self.dir + "/sites-enabled/a")
+        after = self.gone("    include sites-enabled/*;\n", " include sites-enabled/*; ")
+        self.assertEqual(after["sites-enabled/a"], "../sites-available/a")
+        self.assertNotIn("mir4ge", after["sites-available/a"] + after["sites-enabled/b"])
+        self.assertEqual(sorted(n for n in after if n.startswith("sites")),
+                         ["sites-available/a", "sites-enabled/a", "sites-enabled/b"])
+        self.assertEqual(os.stat(self.dir + "/sites-enabled/b").st_mode & 0o777, 0o640)
+        self.assertEqual(os.stat(self.backups).st_mode & 0o777, 0o700)
+
+    def test_what_depends_on_mir4ge_is_for_the_owner_to_say(self):
+        """without these lines a site might let in whom it kept out"""
+        for body, where in (
+                ("server { listen 18990; location /p/ { if ($mir4ge_status = ban) { return 403; } root html; } }", "if"),
+                ("map $mir4ge_score $x { default 1; } server { listen 18990; if ($x) { return 403; } }", "if"),
+                ("map $mir4ge_status $key { default $binary_remote_addr; }"
+                 " limit_req_zone $key zone=mine:1m rate=1r/s;", "limit_req_zone"),
+                ("server { listen 18990; location / { proxy_set_header X-S $mir4ge_score; proxy_pass http://127.0.0.1:1; } }",
+                 "proxy_set_header"),
+                ("server { listen 18990; set $s $mir4ge_status; }", "set"),
+                ("map $uri $y { default 0; /a $mir4ge_score; }", "/a"),
+                # a header of the owner's with something of mir4ge in it
+                ('server { listen 18990; add_header Cache-Control "no-store, state=$mir4ge_status" always; }', "add_header"),
+                ('map $mir4ge_status $cc { ban no-store; default "private, no-store"; }'
+                 " server { listen 18990; add_header Cache-Control $cc always; }", "add_header"),
+                ('map $mir4ge_status $cc { "" private; default no-store; }'
+                 " server { listen 18990; add_header Cache-Control $cc always; }", "add_header"),
+                ("map $mir4ge_status $csp { ban x; include csp.map; }"
+                 " server { listen 18990; add_header Content-Security-Policy $csp; }", "add_header"),
+                ('server { listen 18990; add_header X-A "$mir4ge_status$uri"; }', "add_header"),
+                # it might be the only log of that site
+                ("map $mir4ge_status $human { default 1; ban 0; } access_log logs/a.log combined if=$human;", "access_log"),
+                ("server { listen 18990; access_log logs/$mir4ge_status.log; }", "access_log")):
+            with self.subTest(body=body):
+                self.write("csp.map", "default x;\n")
+                self.write("nginx.conf", self.HEAD % MODULE + "    # x\n" + body + "\n}\n")
+                self.good()
+                before = self.tree()
+                out = self.run_tool("--apply", status=1)
+                self.assertRegex(out, r"nginx\.conf:6: " + re.escape(where))
+                self.assertEqual(self.tree(), before)
+                self.assertFalse(os.path.exists(self.backups))
+
+    def test_what_nginx_refuses_is_undone(self):
+        self.write("nginx.conf", self.HEAD % MODULE + """
+    server { listen 18990; include mir4ge/server.conf; mir4ge_dry_run on; ssl_certificate /nowhere; listen 18991 ssl; }
+}
+""")
+        before = self.tree()
+        out = self.run_tool("--apply", status=1)
+        self.assertIn("everything is as it was", out)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("nothing to put back", self.run_tool("--restore", status=1))
+        self.assertEqual(os.listdir(self.backups), ["lock"] if shutil.which("flock") else [])
+
+    def test_only_what_nginx_reads(self):
+        outside = os.path.join(self.prefix, "elsewhere.conf")
+        with open(outside, "w") as f:
+            f.write("server { listen 18991; include mir4ge/server.conf; }\n")
+        broken = "server { mir4ge_notfound off; {{ \"\n"
+        self.write("nginx.conf.bak", broken)
+        self.write("sites-available/unused", broken)
+        after = self.gone("    include %s;\n" % outside, " include %s; " % outside)
+        self.assertEqual((after["nginx.conf.bak"], after["sites-available/unused"]), (broken, broken))
+        self.assertIn("server.conf", slurp(outside))                 # restored, too
+
+    def test_real_files_are_named(self):
+        www = os.path.join(self.prefix, "www")
+        os.makedirs(www + "/.git")
+        with open(www + "/.env", "w") as f:
+            f.write("DB_PASSWORD=x")
+        self.write("nginx.conf", self.HEAD % MODULE
+                   + " server { listen 18990; root %s; include mir4ge/server.conf; } }\n" % www)
+        out = self.run_tool()
+        self.assertIn("WARNING", out)
+        self.assertIn(www + "/.env\n", out)
+        self.assertIn(www + "/.git\n", out)
+        self.assertNotIn(".svn", out)
+        # where the rules have traps, too, and what cannot be looked into is said
+        for name in ("app/.env", "server.key", "storage/logs/laravel.log", "config.php.bak", "api/v1/.git/config", "a.html"):
+            os.makedirs(os.path.dirname(os.path.join(www, name)), exist_ok=True)
+            open(os.path.join(www, name), "w").close()
+        self.write("nginx.conf", self.HEAD % MODULE + " server { listen 18990; root %s; include mir4ge/server.conf;"
+                   " location /h/ { root /srv/h/$host; } } }\n" % www)
+        out = self.run_tool()
+        for name in ("app/.env", "server.key", "storage/logs/laravel.log", "config.php.bak", "api/v1/.git"):
+            self.assertIn("%s/%s\n" % (www, name), out)
+        self.assertNotIn("a.html", out)
+        self.assertIn("root /srv/h/$host\n", out)
+
+    def test_traps_of_the_owners(self):
+        """mir4ge refused these, whatever they are called"""
+        www = os.path.join(self.prefix, "www")
+        os.makedirs(www + "/plans")
+        for name in ("private-notes.txt", "plans/x", "other.txt"):
+            open(os.path.join(www, name), "w").close()
+        with open(self.dir + "/mir4ge/local/mine.conf", "w") as f:
+            f.write("mir4ge_trap = /plans/x;\n")
+        self.write("nginx.conf", self.HEAD % MODULE + " server { listen 18990; root %s; include mir4ge/server.conf;"
+                   " mir4ge_trap /private-notes.txt; mir4ge_trap ~ /other; } }\n" % www)
+        self.good()
+        out = self.run_tool()
+        self.assertIn(www + "/private-notes.txt\n", out)
+        self.assertIn(www + "/plans/x\n", out)
+        self.assertIn("mir4ge_trap ~ /other\n", out)
+        self.assertNotIn("(?:admin|", out)                      # those of rules/ are known
+        # the beginning of a name is enough, small letters or capitals
+        os.makedirs(self.dir + "/mir4ge/rules", exist_ok=True)
+        with open(self.dir + "/mir4ge/local/mine.conf", "a") as f:
+            f.write("mir4ge_trap = /report.pdf;\n")
+        for name in ("wp-config.txt", "wp-config.php", "WP-Config.old", "Private-Notes.txt.1", "Report.PDF"):
+            open(os.path.join(www, name), "w").close()
+        out = self.run_tool()
+        for name in ("wp-config.txt", "WP-Config.old", "Private-Notes.txt.1", "Report.PDF"):
+            self.assertIn("%s/%s\n" % (www, name), out)
+        self.assertNotIn("wp-config.php\n", out)
+
+    def test_where_others_can_write(self):
+        """somebody else could put a link or a backup there, and root would
+        write where it points"""
+        if os.getuid():
+            self.skipTest("needs root")
+        before, _ = self.three()
+        for make in (lambda: os.chmod(self.backups, 0o777), lambda: os.chown(self.backups, 1234, -1)):
+            shutil.rmtree(self.backups, True)
+            os.makedirs(self.backups)
+            make()
+            for args in (["--apply"], ["--restore"], []):
+                self.assertIn("others can write to " + self.backups, self.run_tool(*args, status=1))
+        shutil.rmtree(self.backups)
+        for mode, uid in ((0o777, 0), (0o755, 1234)):
+            os.chmod(self.dir + "/sites", mode)
+            os.chown(self.dir + "/sites", uid, -1)
+            self.assertIn("others can write to the directory of " + self.dir + "/sites/a.conf",
+                          self.run_tool("--apply", status=1))
+        self.assertEqual(self.tree(), before)
+        # nor through a link somebody else can turn: safe where it points now, and
+        # another place when it is written to
+        os.chmod(self.dir + "/sites", 0o755)
+        os.chown(self.dir + "/sites", 0, -1)
+        top = "/tmp/mir4ge-link-%d" % os.getpid()
+        os.makedirs(top + "/home")
+        self.addCleanup(shutil.rmtree, top, True)
+        shutil.copytree(self.dir + "/sites", top + "/real")
+        os.symlink("../real", top + "/home/sites")
+        os.chown(top + "/home", 1234, -1)
+        lister = "%s/list" % top
+        with open(lister, "w") as f:
+            f.write("1 %s/home/sites/a.conf\n" % top)
+        text = slurp(os.path.join(ROOT, "tools/mir4ge-remove"))
+        parts = [re.search(r"^%s\(\) \{.*?^\}\n" % n, text, re.M | re.S)[0] for n in ("safe_path", "only_ours")]
+        p = subprocess.run(["sh", "-c", "say() { echo \"$*\"; }\n" + "".join(parts) + 'only_ours "$1"', "x", lister],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # nor on the way back, when the directory was given away again meanwhile
+        os.chmod(self.dir + "/sites", 0o755)
+        os.chown(self.dir + "/sites", 0, -1)
+        self.run_tool("--apply")
+        after = self.tree()
+        os.chown(self.dir + "/sites", 1234, -1)
+        self.assertIn("others can write to the directory of", self.run_tool("--restore", status=1))
+        self.assertEqual(self.tree(), after)
+        os.chown(self.dir + "/sites", 0, -1)
+        # a backup somebody planted before the directory was ours
+        planted = self.backups + "/29990101-000000"
+        shutil.copytree(glob.glob(self.backups + "/*/dir")[0].rsplit("/", 1)[0], planted)
+        with open(planted + "/1.before", "w") as f:
+            f.write("planted;")
+        os.chown(planted, 1234, -1)
+        self.run_tool("--restore")
+        self.assertEqual(self.tree(), before)
+
+    def test_the_way_back_can_be_pasted(self):
+        """also with a blank or a quote in a name"""
+        before, _ = self.three()
+        self.backups = self.prefix + "/my back'ups"
+        os.makedirs(self.backups)
+        number = 0
+        while not glob.glob(self.backups + "/*/journal"):
+            number += 1
+            self.assertLess(number, 500)
+            shutil.rmtree(self.backups)
+            os.makedirs(self.backups)
+            if not self.tool("--apply", "-p", self.prefix, self.dir, path=self.shims("late", number),
+                             start_new_session=True).returncode:
+                self.run_tool("--restore")      # two programs of one pipe counted at once: not killed
+        line = re.search(r"Put it back with: (.*)", self.run_tool(status=1))[1]
+        tool = "sh " + os.path.join(ROOT, "tools/mir4ge-remove")
+        env = dict(os.environ, NGINX_BIN=NGINX)
+        p = subprocess.run(["sh", "-c", line.replace("mir4ge-remove", tool, 1)], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("nothing to put back", self.run_tool("--restore", status=1))
+
+    def test_backups(self):
+        """a half change is found whichever backup it is, a lost list is made
+        again, and an older backup is named"""
+        before, after = self.three()
+        number, now = 0, before
+        while now in (before, after):
+            number += 1
+            self.assertLess(number, 500)
+            if glob.glob(self.backups + "/*/journal") or now == after:
+                self.run_tool("--restore")
+            shutil.rmtree(self.backups, True)
+            self.tool("--apply", "-p", self.prefix, self.dir, path=self.shims("late", number), start_new_session=True)
+            now = {n: x for n, x in self.tree().items() if "mir4ge-remove" not in n}
+        half = glob.glob(self.backups + "/*/journal")[0].rsplit("/", 1)[0]
+        os.remove(half + "/todo")
+        newer = self.backups + "/29990101-000000"                       # a clock that was wrong
+        shutil.copytree(half, newer)
+        os.remove(newer + "/journal")
+        self.assertIn("interrupted", self.run_tool("--apply", status=1))
+        self.run_tool("--restore")
+        self.assertEqual(self.tree(), before)
+        shutil.rmtree(self.backups)
+        # taken out, one site more with mir4ge, taken out again
+        self.run_tool("--apply")
+        first = glob.glob(self.backups + "/*/dir")[0].rsplit("/", 1)[0]
+        self.write("sites/c.conf", "server { listen 18992; mir4ge_notfound off; }\n")
+        time.sleep(1.1)
+        self.run_tool("--apply")
+        out = self.run_tool("--restore", status=1)
+        self.assertIn("older backup too, " + first, out)
+        self.assertIn("everything is as it was", out)
+        self.good()
+        second = [b for b in glob.glob(self.backups + "/2*") if b != first][0]
+        kept = {n: slurp(self.dir + "/" + n) for n in ("nginx.conf", "sites/c.conf")}
+        self.write("sites/c.conf", kept["sites/c.conf"] + "# edited\n")
+        self.assertIn("older backup too, " + first, self.run_tool("--restore", status=1))
+        self.write("sites/c.conf", kept["sites/c.conf"])
+        # killed while it is taken out a second time, and undone: the first is next
+        os.rename(second, self.prefix + "/second")
+        self.run_tool("--restore")
+        self.assertIn("nothing to put back", self.run_tool("--restore", status=1))
+        self.assertIn("mir4ge", slurp(self.dir + "/nginx.conf"))
+        self.good()
+
+    def test_a_long_list(self):
+        self.write("geo.conf", "geo $far { default 0;\n%s}\n" % "".join(
+            "10.%d.%d.0/24 mir4ge;\n" % (n >> 8, n & 255) for n in range(60000)))
+        self.write("nginx.conf", self.HEAD % MODULE + " include geo.conf; server { listen 18990; } }\n")
+        start = time.time()
+        self.run_tool()
+        self.assertLess(time.time() - start, 60)
+
+    def test_edited_meanwhile(self):
+        self.write("nginx.conf", self.HEAD % MODULE + "    include s.conf;\n}\n")
+        self.write("s.conf", "server { listen 18990; include mir4ge/server.conf; mir4ge_dry_run on; }\n")
+        self.run_tool("--apply")
+        self.write("s.conf", "server { listen 18990; server_name new; }\n")
+        out = self.run_tool("--restore", status=1)
+        self.assertIn("s.conf was edited since", out)
+        self.assertIn("server_name new", slurp(self.dir + "/s.conf"))
+        self.assertIn("http.conf", slurp(self.dir + "/nginx.conf"))
+
+    def test_what_it_cannot_read_it_leaves(self):
+        for text in ("content_by_lua_block { -- don't\n ngx.say('x') }", 'return 200 "open;', "location / {",
+                     "} }", "return 200"):
+            with self.subTest(text=text):
+                self.write("nginx.conf", self.HEAD % MODULE + " server { mir4ge_notfound off; %s } }\n" % text)
+                before = self.tree()
+                self.assertIn("take mir4ge out by hand", self.run_tool("--apply", status=1))
+                self.assertEqual(self.tree(), before)
+
+    def test_a_module_that_does_not_fit(self):
+        self.write("nginx.conf", self.HEAD % "/nowhere/ngx_http_mir4ge_module.so"
+                   + " server { listen 18990; include mir4ge/server.conf; } }\n")
+        self.assertNotEqual(self.nginx_t().returncode, 0)
+        self.run_tool("--apply")
+        self.good()
+
+    def test_the_configuration_it_changed_is_the_one_it_checks(self):
+        """not the one nginx takes when it is told nothing"""
+        subprocess.run([NGINX, "-t"], check=True, capture_output=True)     # that one is fine
+        broken = " server { listen 18990; include mir4ge/server.conf; ssl_certificate /nowhere; listen 18991 ssl; } }\n"
+        self.write("nginx.conf", self.HEAD % MODULE + broken)
+        before = self.tree()
+        for args in (["-p", self.prefix, self.dir], [self.dir]):
+            p = self.tool("--apply", *args)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn(self.dir + "/nginx.conf test failed", p.stderr)
+            self.assertIn("everything is as it was", p.stderr)
+            self.assertNotIn("done", p.stderr)
+            self.assertEqual(self.tree(), before)
+        # and back: with a mir4ge that is not whole
+        self.write("nginx.conf", self.HEAD % MODULE + " server { listen 18990; include mir4ge/server.conf; } }\n")
+        self.run_tool("--apply")
+        os.rename(self.dir + "/mir4ge/server.conf", self.dir + "/mir4ge/gone")
+        after = self.tree()
+        out = self.run_tool("--restore", status=1)
+        self.assertIn("nginx -t fails with mir4ge back in", out)
+        self.assertEqual(self.tree(), after)
+        self.good()
+        os.rename(self.dir + "/mir4ge/gone", self.dir + "/mir4ge/server.conf")
+        self.run_tool("--restore")
+        self.assertIn("server.conf", slurp(self.dir + "/nginx.conf"))
+
+    def test_relative_paths_and_a_prefix(self):
+        """load_module, logs and roots go by the prefix, includes and
+        certificates by the directory of nginx.conf"""
+        os.makedirs(self.prefix + "/modules/here")
+        shutil.copy(MODULE, self.prefix + "/modules/here/ngx_http_mir4ge_module.so")
+        other = os.path.join(self.prefix, "etc", "my nginx")
+        shutil.copytree(self.dir, other)
+        self.dir = other
+        with open(self.prefix + "/html/.env", "w") as f:
+            f.write("X=1")
+        self.write("sites/a.conf", "server { listen 18990; root html; include mir4ge/server.conf;"
+                                   " auth_basic x; auth_basic_user_file users; }\n")
+        self.write("nginx.conf", self.HEAD % "modules/here/ngx_http_mir4ge_module.so" + "    include sites/*.conf;\n"
+                   "    access_log logs/of-mine.log;\n}\n")
+        self.good()
+        before = self.tree()
+        # from another directory, with both relative
+        run = functools.partial(self.tool, cwd=self.prefix + "/etc")
+        p = run("--apply", "-p", "..", "my nginx")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(self.prefix + "/html/.env\n", p.stderr)
+        self.good()
+        self.assertNotIn("mir4ge", slurp(other + "/nginx.conf") + slurp(other + "/sites/a.conf"))
+        # without the prefix nginx does not find its module: nothing is claimed
+        after = self.tree()
+        self.assertEqual(run("--restore", "my nginx").returncode, 1)
+        self.assertEqual(self.tree(), after)
+        self.assertEqual(run("--restore", "-p", "..", "my nginx").returncode, 0)
+        self.assertEqual(self.tree(), before)
+
+    def three(self):
+        self.write("sites/a.conf", "server { listen 18990; include mir4ge/server.conf; }\n")
+        self.write("sites/b.conf", "server { listen 18991; include mir4ge/server.conf; mir4ge_dry_run on; }\n")
+        os.chmod(self.dir + "/sites/b.conf", 0o640)
+        self.write("nginx.conf", self.HEAD % MODULE + "    include sites/*.conf;\n}\n")
+        self.good()
+        before = self.tree()
+        self.run_tool("--apply")
+        after = self.tree()
+        self.run_tool("--restore")
+        self.assertEqual(self.tree(), before)
+        shutil.rmtree(self.backups)
+        return before, after
+
+    TOOLS = ("mv", "cp", "ln", "cat", "rm", "cmp", "sync", "mkdir", "sed", "head")
+
+    def shims(self, what, number):
+        """the NUMBERth program the tool starts fails, writes half, or is where
+        the tool is stopped"""
+        top = self.prefix + "/shims"
+        shutil.rmtree(top, True)
+        os.makedirs(top)
+        # 2, as "cmp" says when it cannot read: 1 would be an answer
+        do = {"fail": "exit 2", "half": '"$REAL" "$@" | dd bs=1 count=9 2>/dev/null; exit 2',
+              "term": 'kill -TERM $PPID; exec "$REAL" "$@"', "hup": 'kill -HUP $PPID; exec "$REAL" "$@"',
+              "kill": "kill -9 0", "late": '"$REAL" "$@"; kill -9 0'}[what]
+        for name in self.TOOLS:
+            with open("%s/%s" % (top, name), "w") as f:
+                f.write("#!/bin/sh\nREAL=%s\necho '%s' >> %s/n\n"
+                        "[ \"$(wc -l < %s/n)\" -ne %d ] || { %s; }\nexec \"$REAL\" \"$@\"\n"
+                        % (shutil.which(name), name, top, top, number, do))
+            os.chmod("%s/%s" % (top, name), 0o755)
+        return top + ":"
+
+    def calls(self):
+        return slurp(self.prefix + "/shims/n").split()
+
+    def left_over(self):
+        return [n for n in self.tree() if "mir4ge-remove" in n]
+
+    def everywhere(self, mode, what):
+        """MODE, broken at every step from the one before the first that writes
+        anything but temporary files"""
+        before, after = self.three()
+        start, end = (before, after) if mode == "--apply" else (after, before)
+        seen = set()
+
+        def go(number):
+            for name in self.left_over():
+                os.remove(os.path.join(self.dir, name))
+            if self.tree() != before:
+                self.run_tool("--restore")
+            shutil.rmtree(self.backups, True)
+            if mode == "--restore":
+                self.run_tool("--apply")
+            self.assertEqual(self.tree(), start)
+            return self.tool(mode, "-p", self.prefix, self.dir, path=self.shims(what, number), start_new_session=True)
+        self.assertEqual(go(0).returncode, 0)
+        calls = self.calls()
+        first = calls.index("mkdir" if mode == "--apply" else "mv")
+        self.assertGreater(len(calls) - first, 25)
+        for number in range(first, len(calls) + 1):
+            p = go(number)
+            at = "%s, %s at %d of %d, %s\n%s" % (mode, what, number, len(calls), calls[number - 1], p.stderr[-1500:])
+            now = {n: x for n, x in self.tree().items() if "mir4ge-remove" not in n}
+            journal = glob.glob(self.backups + "/*/journal")
+            if now not in (before, after):
+                self.good()                                         # nginx would start even so
+            if what in ("kill", "late"):
+                seen.add("before" if now == before else "after" if now == after else "between")
+                if journal:
+                    self.assertIn("interrupted", self.run_tool("--apply", status=1), at)
+                    self.assertIn("interrupted", self.run_tool(status=1), at)
+                else:
+                    self.assertIn(now, (before, after), at)
+                if now != before or journal:
+                    self.run_tool("--restore")
+                self.assertEqual(self.tree(), before, at)           # and nothing beside it
+                self.assertFalse(glob.glob(self.backups + "/*/journal"), at)
+            else:
+                seen.add("done" if p.returncode == 0 else "undone")
+                self.assertEqual(now, end if p.returncode == 0 else start, at)
+                self.assertNotIn("NOT everything", p.stderr, at)
+                if self.left_over() or journal:                     # when "rm" itself failed
+                    self.assertIn(what, ("fail", "half"), at)
+                    self.assertEqual(calls[number - 1], "rm", at)
+                    self.assertIn("yourself", p.stderr, at)
+        return seen
+
+    def test_broken_at_any_step(self):
+        """a program fails or writes half, the terminal is closed, the power
+        goes: all or nothing, or a way back"""
+        def one(work):
+            case = Remove("everywhere")
+            case.setUp()
+            try:
+                return case.everywhere(*work)
+            finally:
+                case.doCleanups()
+        works = [(m, w) for m in ("--apply", "--restore") for w in ("fail", "half", "term", "hup", "kill", "late")]
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            for work, seen in zip(works, pool.map(one, works)):
+                with self.subTest(work=work):
+                    self.assertEqual(seen, {"before", "between", "after"} if work[1] in ("kill", "late")
+                                     else {"undone", "done"})
+
+    def test_after_an_interruption_and_an_edit(self):
+        """what somebody mended by hand meanwhile is theirs, and the way is free
+        again"""
+        self.three()
+        number = 0
+        while True:
+            number += 1
+            self.assertLess(number, 500)
+            if glob.glob(self.backups + "/*/journal"):
+                self.run_tool("--restore")
+            shutil.rmtree(self.backups, True)
+            self.tool("--apply", "-p", self.prefix, self.dir, path=self.shims("late", number), start_new_session=True)
+            if "mir4ge" not in slurp(self.dir + "/sites/a.conf"):
+                break
+        mended = "server { listen 18990; server_name mended; }\n"
+        self.write("sites/a.conf", mended)
+        out = self.run_tool("--restore", status=1)
+        self.assertIn("a.conf was edited since", out)
+        self.assertEqual(slurp(self.dir + "/sites/a.conf"), mended)
+        self.assertFalse(self.left_over())
+        self.good()
+        self.run_tool("--apply")
+        self.assertNotIn("mir4ge", slurp(self.dir + "/sites/b.conf"))
+
+    def test_one_at_a_time(self):
+        if not shutil.which("flock"):
+            self.skipTest("no flock")
+        before, _ = self.three()
+        os.makedirs(self.backups)
+        with open(self.backups + "/lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertIn("another mir4ge-remove is at work", self.run_tool("--apply", status=1))
+        self.assertEqual(self.tree(), before)
+
+    def test_bytes_that_are_not_ours_stay(self):
+        """no last newline, Windows lines, Latin-1: and a file without mir4ge is
+        not touched at all"""
+        for name, text in (("plain.conf", b"# caf\xe9\r\nserver { listen 18991; }"),
+                           ("ours.conf", b"# caf\xe9 \xc5\x82\r\nserver { listen 18990; mir4ge_notfound off; }  ")):
+            with open(os.path.join(self.dir, name), "wb") as f:
+                f.write(text)
+        self.write("nginx.conf", self.HEAD % MODULE + "    include plain.conf; include ours.conf;\n}\n")
+        self.good()
+        inode = os.stat(self.dir + "/plain.conf").st_ino
+        self.run_tool("--apply")
+        with open(self.dir + "/ours.conf", "rb") as f:
+            self.assertEqual(f.read(), b"# caf\xe9 \xc5\x82\r\nserver { listen 18990;  }  ")
+        self.assertEqual(os.stat(self.dir + "/plain.conf").st_ino, inode)
+        self.assertEqual(sorted(line.split("/")[-1] for line in slurp(glob.glob(self.backups + "/*/files")[0]).split("\n")
+                                if line), ["nginx.conf", "ours.conf"])
+
+    def test_a_rule_of_the_owners_in_a_file_of_mir4ge(self):
+        """it would go with the include, and what it kept closed would be open"""
+        shipped = slurp(self.dir + "/mir4ge/server.conf")
+        for text, where in (("location ~ \\.bak$ { deny all; }", "deny all"), ("auth_basic x;", "auth_basic x"),
+                            ("location /x { return 404; }", "return 404"),
+                            ("add_header X-Frame-Options DENY;", "add_header X-Frame-Options"),
+                            ("location /up/ { alias /srv/up/; }", "location /up/"),
+                            ("location = /.env { root html; }", "root html"),
+                            ("access_log logs/mine.log combined;", "access_log logs/mine.log"),
+                            ("include /dev/null;", "include /dev/null")):
+            with self.subTest(text=text):
+                self.write("mir4ge/server.conf", shipped + "\n" + text + "\n")
+                self.write("nginx.conf", self.HEAD % MODULE + " server { listen 18990; include mir4ge/server.conf; } }\n")
+                self.good()
+                before = self.tree()
+                self.assertRegex(self.run_tool("--apply", status=1), r"mir4ge/server\.conf:\d+: " + where)
+                self.assertEqual(self.tree(), before)
+        # a project of that name, with the owner's sites in it
+        self.write("mir4ge/server.conf", shipped)
+        self.write("srv/mir4ge/shop.conf", "server { listen 18990; }\n")
+        self.write("nginx.conf", self.HEAD % MODULE + " include srv/mir4ge/*.conf; }\n")
+        self.assertRegex(self.run_tool("--apply", status=1), r"shop\.conf:1: server")
 
 
 if __name__ == "__main__":

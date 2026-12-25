@@ -52,7 +52,7 @@ jobs:
       - run: make examples
 
 
-  # the README's installation and UPGRADING.md, on a clean Debian
+  # the README's installation, UPGRADING.md and TROUBLESHOOTING.md, on a clean Debian
   install:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

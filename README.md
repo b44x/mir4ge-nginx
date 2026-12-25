@@ -39,6 +39,7 @@ protect a login, and does not replace updates. Begin with a
 | look up a directive | [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html), or [below](#directives) |
 | watch it | [Grafana dashboard, alerts and exporter](contrib/prometheus) |
 | know what it costs and what it stops | [benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html), and the [test for your own site](tests/efficacy) |
+| solve a problem, or take it out | [When something is wrong](TROUBLESHOOTING.md) |
 | update, or go back | [Upgrading](UPGRADING.md) |
 | report or change something | [Contributing](CONTRIBUTING.md), [security](SECURITY.md) |
 
@@ -105,7 +106,7 @@ mkdir -p /etc/nginx/mir4ge
 cd ../mir4ge
 cp conf/*.conf /etc/nginx/mir4ge/
 cp -r rules fake /etc/nginx/mir4ge/
-cp tools/mir4ge-init /usr/local/bin/
+cp tools/mir4ge-init tools/mir4ge-remove /usr/local/bin/
 mir4ge-init                      # unique decoys and secret traps
 ```
 
@@ -116,7 +117,7 @@ or exchanged file, not a nginx.org that was taken over.
 
 **Build it again whenever nginx gets a new version number**, before
 restarting: nginx does not start with a module built for another one
-([how](UPGRADING.md#put-a-new-module-in-place): the steps above are for a first
+([how](TROUBLESHOOTING.md#build-the-module-again): the steps above are for a first
 installation, and would replace your settings and decoys). The
 bundled rules need PCRE. A build without it supports exact and prefix traps
 and 404 counting only: leave out regex traps, `mir4ge_ua` and `mir4ge_sig`.
