@@ -7,6 +7,7 @@ Each directory runs as it is and can be copied. You need Docker with Compose.
 | [`compose`](compose) | a static site: start here |
 | [`reverse-proxy`](reverse-proxy) | mir4ge in front of your application |
 | [`behind-proxy`](behind-proxy) | mir4ge between a load balancer, CDN or Traefik and your application |
+| [`nginx-proxy-manager`](nginx-proxy-manager) | several services at home behind Nginx Proxy Manager |
 | [`wordpress`](wordpress) | WordPress with PHP-FPM and MariaDB |
 
 [`nginx.conf`](nginx.conf) and [`static-site.conf`](static-site.conf) are for
@@ -23,44 +24,79 @@ docker compose up -d
 Open `http://127.0.0.1:8080`. Another port: `PORT=8081 docker compose up -d`.
 Only this machine can reach it. To publish a site, add a certificate and
 `listen 443 ssl` to `conf.d/site.conf`, or put it behind a proxy that does TLS.
-With a proxy in front, take over what [`behind-proxy`](behind-proxy) does:
-`compose` and `wordpress` use the tarpit and see only the proxy's address.
+With a proxy in front, take over what [`behind-proxy`](behind-proxy) does about
+addresses and caches: `compose` and `wordpress` would see only the proxy.
 
-## The first day: a dry run
+## The first days: detect
 
-The examples refuse nobody at first. They log who would have been banned:
+The examples refuse nobody at first. They serve decoys and log who takes them:
 
 ```sh
-curl -i http://127.0.0.1:8080/.env          # 403 from nginx: a real one stays safe
-docker compose logs nginx | grep 'banned=yes dry_run=on'
+curl -i http://127.0.0.1:8080/.env          # a decoy, made for this installation
+docker compose logs nginx | grep 'mir4ge: '
 ```
 
-After a day of real visitors, look through these lines. Is somebody in them
+After some days of real visitors, look through these lines. Is somebody in them
 who was only visiting? [Keeping visitors in](../README.md#keeping-visitors-in)
 says what to change.
 
-Then switch it on: in `conf.d/site.conf` change `mir4ge_dry_run on;` to `off`,
-and
+### Before you write `block-docker`
+
+Does mir4ge see who is who? Open the site from two places, say from home and from a
+phone on mobile data, and look:
+
+```sh
+docker compose logs --no-log-prefix nginx | grep -oE '^[0-9a-f.:]+ - .* mir4ge=[a-z_]+' | awk '{print $1, $NF}' | sort | uniq -c
+```
+
+You should find both addresses. If everybody has the same private one, such as
+`172.18.0.1`, Docker hides your visitors (Docker Desktop, rootless Docker, IPv6
+without an IPv6 network), or a proxy is in front that `conf.d/site.conf` does not
+know. mir4ge cannot tell them apart then: stay in `detect`. `block-docker` would ban
+nobody. Plain `block` would **close the site to everybody** with the first scanner,
+because all of them share that address.
+
+**Do you have a `mir4ge_allow` in a location?** It replaces the list of the server, and
+with it what `block-docker` lets in. Add `include mir4ge/allow-private.conf;` to that
+location, or the address all visitors share can be banned there:
+
+```sh
+docker compose exec nginx nginx -T 2>/dev/null | grep -nE '^# configuration file|location|mir4ge_allow|allow-private'
+```
+
+**Does your site have IPv6?** Look from there as well. Docker without an IPv6 network
+shows those visitors with its own address, and `block-docker` bans none of them. Give
+Docker an IPv6 network, or publish the port on IPv4 only: `"0.0.0.0:80:80"`.
+
+(In `nginx-proxy-manager` the service is called `mir4ge`, here and below.)
+
+### Switch it on
+
+In `conf.d/site.conf` write `block-docker` in place of `detect`, and
 
 ```sh
 docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload
 ```
 
-Simulated bans do not carry over: everybody starts without points. Now
-`/.env` answers with a decoy, and with the shipped threshold this one request
-bans the address for an hour.
-If that was you, `docker compose restart nginx` forgets all bans.
+Everybody starts without points. Whoever asks for `/.env` now still gets the decoy,
+and its address a 403 for ten minutes. If that was you, `docker compose restart
+nginx` forgets all bans. From this machine itself you will not be banned: Docker
+shows your requests as its own.
 
 A change to `nginx.conf` needs `docker compose up -d --force-recreate nginx`
 instead of a reload.
 
 ## Your real files
 
-mir4ge does not protect files. In a dry run a trap lets the request through,
-and a trap knows only the names on its list. That is why each `site.conf`
-denies dot files, backups, dumps and configuration files with nginx's own
-`deny all`, whatever mir4ge does. Add the names your site has, and keep
-secrets out of the web root in the first place.
+mir4ge does not protect files: it knows only the names on its list, and in
+`detect` lets every request through. That is why each `site.conf` denies dot
+files, backups, dumps and configuration files with nginx's own `deny all`. Add
+the names your site has, and keep secrets out of the web root in the first place.
+
+In front of an application (`reverse-proxy`, `behind-proxy`,
+`nginx-proxy-manager`) this covers the top of the site only. Further down, such
+names can be files people keep there: a `.git` folder synced to Nextcloud, or
+`.env.example` in a Gitea repository.
 
 ## What stays, what goes
 
@@ -78,11 +114,15 @@ line `MIR4GE_IMAGE=...` in a file `.env` next to `compose.yaml` to keep it.
 ## Your application (`reverse-proxy`, `behind-proxy`)
 
 Replace the `app` service with yours and set its port in `conf.d/site.conf`.
-Banned clients get a plain 403 (`mir4ge_action deny`). Keep that behind a proxy:
-the tarpit holds the proxy's connections, and when it drops them, a proxy may
-take nginx for down and [refuse other visitors](../README.md#behind-a-reverse-proxy-use-deny),
-or send the request again. In a local test Traefik 3.8.2 sent every blocked GET
-twice, and each once with `deny`; it did not repeat POSTs.
+WebSockets and large uploads pass, 20 at a time for each visitor (`limit_conn`): a slow
+upload holds a connection of the application. Slow downloads do too, and have no limit
+here.
+
+`block-docker` answers with a plain 403. Keep that behind a proxy: the tarpit holds the
+proxy's connections, and when it drops them, a proxy may take nginx for down and
+[refuse other visitors](../README.md#behind-a-reverse-proxy-use-deny), or send the request
+again. In a local test Traefik 3.8.2 sent every blocked GET twice, and each once with
+`deny`; it did not repeat POSTs.
 
 The answers of mir4ge carry `Cache-Control: no-store`, so that a cache in front
 does not give one client's ban to the next visitor. If your CDN is set to ignore
@@ -98,6 +138,54 @@ things matter, and `behind-proxy` shows both:
 The proxy has to add the client to `X-Forwarded-For` or replace the header.
 If you skip `set_real_ip_from`, all your visitors are one client, and the
 first scanner gets everybody banned.
+
+## Nginx Proxy Manager
+
+One mir4ge for all your services, behind the Nginx Proxy Manager that keeps your
+names and certificates. It stays the image it is.
+
+1. `docker compose up -d` in `nginx-proxy-manager`, then make your account at
+   `http://127.0.0.1:8181`.
+2. Add a proxy host for each name: forward to `10.213.84.3`, port `80`, with
+   *Websockets Support* on. Leave *Cache Assets* off. Certificates work as ever.
+3. Put your services into `compose.yaml` and their names into the list at the top
+   of `conf.d/site.conf`.
+
+**You run Nginx Proxy Manager already?** Your `compose.yaml` stays as it is, and
+nothing goes through mir4ge until you say so:
+
+1. Copy `add-to-existing.yaml` next to your `compose.yaml` as
+   `compose.override.yaml`, and `nginx.conf` and the directories `conf.d` and
+   `npm` with it. In the copy, change `npm:` to the name your service has. Do you
+   have files of your own in its `/data/nginx/custom`? Then leave out the two lines
+   `volumes`, and add the last line of `npm/server_proxy.conf` to your
+   `server_proxy.conf` there.
+2. Put one service into the list in `conf.d/site.conf`, with the host and port its
+   proxy host has now. Begin with one you can do without.
+3. `docker compose up -d`. This restarts Nginx Proxy Manager once. All proxy hosts
+   work as before.
+4. In Nginx Proxy Manager, change that proxy host to `10.213.84.3`, port `80`. The
+   address and not the name `mir4ge`, or all visitors look like one. Does the
+   service work, with its app and its uploads? Then the next one.
+
+To go back, change the proxy host back: the services never moved. To be rid of it,
+delete the four things you copied and `docker compose up -d --remove-orphans`. Its two
+volumes, with names that end in `_mir4ge-fake` and `_mir4ge-local`, stay until you
+remove them with `docker volume rm`.
+
+Uploads above 2000 MB are refused by Nginx Proxy Manager itself.
+
+Before `block-docker`, look [who is who](#before-you-write-block-docker), with the
+service name `mir4ge` in the command.
+
+**Keep `npm/server_proxy.conf`.** Without it Nginx Proxy Manager believes the
+header `X-Real-IP` when a private address sends it. Anybody in your network could
+then claim to be somebody else and get them banned.
+
+A ban on one service is a ban on all of them. Files and sync clients are fine:
+opening `.env.example` in Gitea or syncing a `.git` folder to Nextcloud scores
+nothing. If you want a service left alone altogether, give it a `server` block of
+its own without mir4ge.
 
 ## WordPress
 
@@ -139,6 +227,6 @@ container `127.0.0.1:8080` is nobody. It goes away with a real host name.
 
 ## Tests
 
-`make examples` starts all four as described here, with the image built from
+`make examples` starts all of them as described here, with the image built from
 this checkout. Each run uses names, ports and a network of its own and removes
 only those.
