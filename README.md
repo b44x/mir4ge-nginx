@@ -740,10 +740,10 @@ and let programs act only on an access log with fixed fields: the JSON line unde
 
 ## Upgrading
 
-Versions 0.1.5 to 0.1.9 have the same module. 0.1.9 narrows two traps that
-banned owners of files in Gitea or Nextcloud: take its `rules/`.
+0.1.9 has a new module, the first since 0.1.5, and narrows two traps that banned
+owners of files in Gitea or Nextcloud: take its `rules/`, too.
 
-From an older version, replace the module or the image, run `mir4ge-init` again
+Replace the module or the image, run `mir4ge-init` again
 and **restart** nginx: a reload keeps the module it has loaded. What else
 changes is in [UPGRADING.md](https://github.com/b44x/mir4ge-nginx/blob/main/UPGRADING.md).
 
