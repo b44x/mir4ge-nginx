@@ -62,6 +62,11 @@ Copy the new `rules/`, or use the new image, then reload. Do not copy `conf/http
 `conf/server.conf` over yours if you changed them: they are the same as before,
 and your settings would be gone.
 
+Copy `tools/mir4ge-init` too and run it once, then reload nginx (a container does so
+when it starts). About every second installation had a decoy `/.git/HEAD` as old as
+the package or the image, so with the same `ETag` as many others: one request was
+enough to recognise mir4ge. Your decoys and secret traps stay.
+
 A server whose addresses are people's own files from the top down (a WebDAV
 share at `/`) still meets these traps: set `mir4ge off` in that location.
 

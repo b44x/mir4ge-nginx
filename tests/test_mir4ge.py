@@ -2412,6 +2412,29 @@ class Init(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
 
+    def test_git_head_is_as_old_as_the_config(self):
+        """nginx makes the ETag of a file's age: that of the image would be the
+        same on every site"""
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        head, config = (os.path.join(d, "fake", n) for n in ("git-HEAD.txt", "git-config.txt"))
+        shipped = slurp(head)
+        for _ in range(40):                         # until the branch is the shipped one
+            with open(head, "w") as f:
+                f.write(shipped)
+            self.init(d, force=True)
+            self.assertEqual(os.stat(head).st_mtime_ns, os.stat(config).st_mtime_ns)
+            if slurp(head) == shipped:
+                break
+        self.assertEqual(slurp(head), shipped)
+        # an installation of before is mended, and nothing else in it changes
+        os.utime(head)
+        secrets = slurp(os.path.join(d, "local/secret-traps.conf"))
+        self.init(d)
+        self.assertEqual(os.stat(head).st_mtime_ns, os.stat(config).st_mtime_ns)
+        self.assertEqual((slurp(head), slurp(os.path.join(d, "local/secret-traps.conf"))), (shipped, secrets))
+
     def test_unique_decoys_and_secret_traps_that_load(self):
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
