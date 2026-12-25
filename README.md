@@ -277,9 +277,10 @@ They are looked at whole, so padding or extra headers in front of a payload
 do not hide it; nginx already limits their size
 (`large_client_header_buffers`). Every pattern runs with match limits, and
 one that hits them counts as no match and is not run again on that request.
-**Set `pcre_jit on;` before you write patterns of your own**, here or in a trap:
-without it one with `.*` in the middle can take a third of a second for one long
-request, and other visitors wait.
+**Set `pcre_jit on;` before you write patterns of your own**, here or in a trap, and
+test them with long input. Without it one with `.*` in the middle took a third of a
+second for a single long request in a local test, and other visitors wait. The JIT
+helps with many patterns, not with all.
 
 The first matching rule counts. A request whose signature gets its client
 banned is refused, unless in a dry run. `name` (letters, digits, `.`, `_`, `-`, up

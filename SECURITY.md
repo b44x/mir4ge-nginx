@@ -25,11 +25,14 @@ security advisories of the repository, with steps to reproduce.
   other path.
 - **No blind spots, bounded work.** Signatures look at the whole query
   string and every header, so padding cannot hide a payload; nginx bounds
-  their size. The shipped patterns take a millisecond at most. **Patterns of
-  your own need `pcre_jit on;`** in the main configuration: every pattern has
-  match and memory limits, but without the JIT they hold for each start
-  position alone, and one like `<.*x.*>` can keep a worker busy for a third of
-  a second per request. The tarpit holds a bounded number of
+  their size. The shipped patterns took about a
+  millisecond or less in local tests. **Set `pcre_jit on;` before you write
+  patterns of your own**: every pattern has match and memory limits, but
+  without the JIT they hold for each start position alone. In a local test one
+  request of 8 KB, made for the pattern `<.*script.*>`, kept a worker busy for
+  0.37 s without it and for about a millisecond with it. That is no limit and
+  no promise: it depends on the pattern, the PCRE library and the build of
+  nginx. Test your patterns with long input. The tarpit holds a bounded number of
   requests per worker and lets them go within a second when nginx reloads
   or shuts down.
 - **Safe logs.** Request data is escaped and truncated before it is logged.
