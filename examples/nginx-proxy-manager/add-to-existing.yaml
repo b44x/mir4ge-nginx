@@ -1,6 +1,6 @@
 # For a Nginx Proxy Manager you already run.  Your compose.yaml stays as it is:
-# copy this file next to it as compose.override.yaml, with nginx.conf and conf.d/
-# from here, and run "docker compose up -d".  Nothing goes through mir4ge until
+# copy this file next to it as compose.override.yaml, with nginx.conf, bypass.conf,
+# conf.d/ and npm/ from here, and run "docker compose up -d".  Nothing goes through mir4ge until
 # you change a proxy host.
 #
 # Does your project have a compose.override.yaml already?  Add this to it.
@@ -26,6 +26,24 @@ services:
     networks:
       default: {}           # to reach your services by their names
       edge: {ipv4_address: 10.213.84.3}     # where your proxy hosts forward to
+
+  # nginx without mir4ge, for the day something is wrong; off until you call it:
+  # ../README.md, "Everything is down"
+  bypass:
+    image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
+    profiles: [bypass]
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 20m, max-file: "5"}}
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ./bypass.conf:/etc/nginx/nginx.conf:ro
+      # only to test the configuration of mir4ge from here
+      - ./nginx.conf:/etc/nginx/mir4ge.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - mir4ge-local:/etc/nginx/mir4ge/local:ro
+    networks:
+      default: {}
+      edge: {ipv4_address: 10.213.84.3}     # the address of mir4ge: one of the two
 
 networks:
   # outside the ranges Docker gives out by itself.  Taken on your network?

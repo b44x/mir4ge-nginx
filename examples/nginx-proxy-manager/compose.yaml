@@ -40,6 +40,24 @@ services:
       edge: {ipv4_address: 10.213.84.3}
       inside:
 
+  # nginx without mir4ge, for the day something is wrong; off until you call it:
+  # ../README.md, "Everything is down"
+  bypass:
+    image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
+    profiles: [bypass]
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ./bypass.conf:/etc/nginx/nginx.conf:ro
+      # only to test the configuration of mir4ge from here
+      - ./nginx.conf:/etc/nginx/mir4ge.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - mir4ge-local:/etc/nginx/mir4ge/local:ro
+    networks:
+      edge: {ipv4_address: 10.213.84.3}     # the address of mir4ge: one of the two
+      inside:
+
   # stand-ins that answer every path; put your services here.  They need no
   # "ports": nobody should get to them past npm and mir4ge
   cloud:

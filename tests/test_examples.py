@@ -156,7 +156,7 @@ class Site:
         return self.compose("exec", "-T", self.service, "cat", "/etc/nginx/mir4ge/fake/env.txt")
 
     def close(self):
-        self.compose("down", "-v", "--remove-orphans", check=False)
+        self.compose("--profile", "*", "down", "-v", "--remove-orphans", check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -424,6 +424,127 @@ class BehindProxy(ReverseProxy):
                          .strip().removeprefix(":0"), "")
 
 
+class BehindCDN(unittest.TestCase):
+    """client -> CDN -> load balancer -> nginx with mir4ge -> application, set up
+    as the guide says.  "cdn" and "front" are nginx, each adding the address it
+    sees to X-Forwarded-For; clients are the loopback addresses of either."""
+
+    V6 = "2001:db8:cd::"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.site = site = Site("behind-proxy", "cdn")
+        cls.addClassCleanup(site.close)
+        cls.outer = "198.18.%d." % random.randrange(1, 255)             # not private: nothing lets it in by itself
+        shutil.copytree(site.dir + "/front", site.dir + "/cdn")
+        with open(site.dir + "/cdn/default.conf") as f:
+            conf = f.read()
+        with open(site.dir + "/cdn/default.conf", "w") as f:
+            f.write(conf.replace("http://nginx;", "http://front;"))
+        with open(site.dir + "/compose.override.yaml", "w") as f:
+            f.write("""
+services:
+  cdn:
+    image: nginx:1.30
+    volumes: ["./cdn:/etc/nginx/conf.d:ro"]
+    depends_on: [front]
+    networks: {outer: {ipv4_address: %s2}}
+  front:
+    networks: {outer: {ipv4_address: %s3}}
+networks: {outer: {ipam: {config: [{subnet: %s0/24}]}}}
+""" % ((cls.outer,) * 3))
+        site.start()
+
+    def edit(self, change):
+        path = self.site.dir + "/conf.d/site.conf"
+        with open(path) as f:
+            text = f.read()
+        new = change(text)
+        self.assertNotEqual(new, text)
+        with open(path, "w") as f:
+            f.write(new)
+
+    def fresh(self):
+        self.site.compose("restart", "nginx")
+        end = time.time() + 30
+        while self.site.get(9, "/")[0] != 200:
+            self.assertLess(time.time(), end)
+            time.sleep(.5)
+
+    def through(self, name, client, path, *args, to="127.0.0.1"):
+        """STATUS for a client that comes to NAME"""
+        return int(self.site.compose("exec", "-T", name, "curl", "-g", "-s", "-m", "3", "-o", "/dev/null", "-A", UA,
+                                     *(["--interface", "127.0.0.%d" % client] if client else []), *args,
+                                     "-w", "%{http_code}", "http://%s%s" % (to, path), check=False)[-3:])
+
+    def as_front(self, forwarded, path):
+        """what the load balancer sends for a client far away"""
+        return self.through("front", 0, path, "-H", "X-Forwarded-For: " + forwarded, to="nginx")
+
+    def test_1_without_the_ranges_all_are_the_cdn(self):
+        """what the guide warns of, and how its command shows it"""
+        self.site.block()
+        self.site.get(20, "/.git/index")
+        self.assertEqual(self.site.get(21, "/")[0], 403)
+        with open(os.path.join(ROOT, "examples", "README.md")) as f:
+            command = re.search(r"docker compose logs --no-log-prefix nginx \| grep .*", f.read()).group(0)
+        out = subprocess.run(["sh", "-c", command], cwd=self.site.dir, env=self.site.env, capture_output=True,
+                             text=True).stdout
+        self.assertRegex(out, r"(?m)^ *\d+ %s2 mir4ge=" % re.escape(self.outer))
+
+    def test_2_the_ranges(self):
+        def ranges(text):
+            text, n = re.subn(r"(?m)^( *)#((?:set_real_ip_from|mir4ge_allow) (?:198\.18\.0\.0/24|%s/48);)$" % self.V6,
+                              r"\1\2", text)
+            self.assertEqual(n, 4)
+            return text.replace("198.18.0.0/24", self.outer + "0/24")
+        self.edit(ranges)
+        self.site.compose("exec", "-T", "nginx", "nginx", "-t")
+        self.fresh()
+        self.assertEqual(self.site.get(30, "/.git/index")[0], 404)
+        self.assertEqual(self.site.get(30, "/")[0], 403)
+        self.assertEqual(self.site.get(31, "/")[0], 200)
+
+    def test_3_nobody_writes_an_address(self):
+        """through the CDN, and past it"""
+        for name, client in (("cdn", 40), ("front", 42)):
+            with self.subTest(way=name):
+                for forged in ("127.0.0.77", "127.0.0.77, %s2" % self.outer, "%s2, 127.0.0.77" % self.outer,
+                               "unknown", "127.0.0.77, x", ", ,", "2001:db8:1:2::77"):
+                    self.through(name, client, "/.git/index", "-H", "X-Forwarded-For: " + forged)
+                self.assertEqual(self.through(name, client, "/"), 403)
+                self.assertEqual(self.through(name, client, "/", "-H", "X-Forwarded-For: 127.0.0.78"), 403)
+                self.assertEqual(self.through(name, client + 1, "/"), 200)
+        self.assertEqual(self.through("cdn", 77, "/"), 200)
+        self.assertFalse(self.site.log(r"key=(?:127\.0\.0\.77|2001:db8:1:2::)", 0))
+
+    def test_4_from_the_addresses_of_the_cdn(self):
+        """the exception the guide names"""
+        self.through("cdn", 0, "/.git/index", "-H", "X-Forwarded-For: 127.0.0.88", to="front")
+        self.assertEqual(self.through("cdn", 88, "/"), 403)
+
+    def test_5_without_the_header(self):
+        """a health check of the load balancer: it is let in, and stays in"""
+        for _ in range(3):
+            self.through("front", 0, "/.git/index", to="nginx")
+        self.assertEqual(self.through("front", 0, "/", to="nginx"), 200)
+        self.as_front(self.outer + "2", "/.git/index")                  # nor the CDN itself
+        self.assertEqual(self.as_front(self.outer + "2", "/"), 200)
+        self.assertEqual(self.site.get(50, "/")[0], 200)
+
+    def test_6_ipv6(self):
+        cdn = self.V6 + "7"
+        self.assertEqual(self.as_front("2001:db8:1:2::5, " + cdn, "/"), 200)
+        self.as_front("2001:db8:1:2::5, " + cdn, "/.git/index")
+        self.assertEqual(self.as_front("2001:db8:1:2::9, " + cdn, "/"), 403)    # the same /64
+        self.assertEqual(self.as_front("2001:db8:1:2::5, %s2" % self.outer, "/"), 403)
+        self.assertEqual(self.as_front("2001:db8:1:3::5, " + cdn, "/"), 200)
+        self.as_front("192.0.2.9, " + cdn, "/.git/index")
+        self.assertEqual(self.as_front("192.0.2.9, %s2" % self.outer, "/"), 403)
+        self.assertEqual(self.as_front("192.0.2.10, " + cdn, "/"), 200)
+        self.assertFalse(self.site.log(r"key=" + self.V6, 0))
+
+
 class NginxProxyManager(BehindProxy):
     """With the real thing, set up through its interface's own API."""
 
@@ -541,6 +662,55 @@ class NginxProxyManager(BehindProxy):
         self.site.compose("restart", "npm")
         self.up()
 
+    def test_b_everything_is_down(self):
+        """the commands of the guide, with a mir4ge that does not start"""
+        with open(os.path.join(ROOT, "examples", "README.md")) as f:
+            section = f.read().split("### Everything is down\n")[1].split("\n## ")[0]
+        around, why, back = re.findall(r"```sh\n(.*?)```", section, re.S)
+
+        def run(command):
+            p = subprocess.run(["bash", "-c", command], cwd=self.site.dir, env=self.site.env, capture_output=True, text=True)
+            return p.returncode, p.stdout + p.stderr
+        path = self.site.dir + "/conf.d/site.conf"
+        with open(path) as f:
+            good = f.read()
+        with open(path, "w") as f:
+            f.write(good.replace("server {", "server {{", 1))
+        self.site.compose("restart", "mir4ge")
+        time.sleep(3)
+        for self.site.host in self.HOSTS:
+            self.assertIn(self.site.get(60, "/")[0], (0, 502, 504))
+        start = time.time()
+        code, out = run("set -e\n" + around)
+        self.assertEqual(code, 0, out)
+        names = set()
+        for self.site.host in self.HOSTS:
+            while self.site.get(60, "/")[0] != 200:
+                self.assertLess(time.time(), start + 60)
+                time.sleep(.5)
+            body = self.site.get(60, "/")[1]
+            self.assertIn("X-Real-Ip: 127.0.0.60", body)
+            names.add(re.search(r"Hostname: (\S+)", body).group(1))
+            self.assertEqual(self.site.get(60, "/.env")[0], 403)         # still closed, and nobody is banned
+            self.assertEqual(self.site.get(60, "/")[0], 200)
+        self.assertEqual(len(names), 2)
+        self.site.host = self.HOSTS[0]
+        self.test_9_websocket()
+        code, out = run(why)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(re.findall(r"\[emerg\].*site\.conf", out)) > 1, True, out)
+        with open(path, "w") as f:
+            f.write(good)
+        code, out = run(why)
+        self.assertEqual(code, 0, out)
+        self.assertIn("test is successful", out)
+        self.assertEqual(self.site.get(61, "/")[0], 200)                 # all that time
+        code, out = run("set -e\n" + back)
+        self.assertEqual(code, 0, out)
+        self.up()
+        self.assertEqual(self.site.get(62, "/.env")[1], self.site.decoy())
+        self.assertNotIn("bypass", self.site.compose("--profile", "bypass", "ps", "-a", "--format", "{{.Service}}"))
+
     def test_9_the_command_of_the_readme_shows_who_is_seen(self):
         with open(os.path.join(ROOT, "examples", "README.md")) as f:
             command = re.search(r"docker compose logs --no-log-prefix nginx \| grep .*", f.read()).group(0)
@@ -650,10 +820,11 @@ volumes: {data: , certs: }
         # 1 to 3
         shutil.copy(example + "/add-to-existing.yaml", mine + "/compose.override.yaml")
         shutil.copy(example + "/nginx.conf", mine)
+        shutil.copy(example + "/bypass.conf", mine)
         shutil.copytree(example + "/conf.d", mine + "/conf.d")
         shutil.copytree(example + "/npm", mine + "/npm")
         for path, a, b in ((mine + "/compose.override.yaml", "\n  npm: ", "\n  proxy-manager: "),
-                           (mine + "/conf.d/site.conf", "cloud.example.com   cloud:80", "photos.example.net photos:80")):
+                           (mine + "/conf.d/services.conf", "cloud.example.com   cloud:80", "photos.example.net photos:80")):
             with open(path) as f:
                 text = f.read()
             self.assertEqual(text.count(a), 1)
@@ -677,9 +848,9 @@ volumes: {data: , certs: }
         site.host = "diary.example.net"
         self.assertEqual(site.get(7, "/", "-u", "anna:pw")[0], 404)
         # the two with HTTPS and with a password, through mir4ge as well
-        with open(mine + "/conf.d/site.conf") as f:
+        with open(mine + "/conf.d/services.conf") as f:
             text = f.read()
-        with open(mine + "/conf.d/site.conf", "w") as f:
+        with open(mine + "/conf.d/services.conf", "w") as f:
             f.write(text.replace("photos.example.net photos:80;", "photos.example.net photos:80;"
                                  " music.example.net music:80; diary.example.net diary:80;"))
         site.compose("exec", "-T", "mir4ge", "nginx", "-s", "reload")
@@ -691,6 +862,15 @@ volumes: {data: , certs: }
         self.assertEqual(site.get(24, "/.env")[0], 401)
         self.assertEqual(site.get(24, "/.env", "-u", "anna:pw")[1], site.decoy())
 
+        # the way around: the two others do not notice
+        site.compose("stop", "mir4ge")
+        site.compose("--profile", "bypass", "up", "-d", "--no-deps", "bypass")
+        works("photos", False)
+        rest(27)
+        site.compose("--profile", "bypass", "rm", "-sf", "bypass")
+        site.compose("up", "-d", "mir4ge")
+        works("photos", True)
+
         # back, and out
         forward("music", "music", music)
         forward("photos", "photos", photos)
@@ -699,12 +879,15 @@ volumes: {data: , certs: }
         rest(25)
         os.remove(mine + "/compose.override.yaml")
         os.remove(mine + "/nginx.conf")
+        os.remove(mine + "/bypass.conf")
         shutil.rmtree(mine + "/conf.d")
         shutil.rmtree(mine + "/npm")
         site.compose("up", "-d", "--remove-orphans")
         # what the guide says stays, by its own name
         left = ["%s_mir4ge-%s" % (site.env["COMPOSE_PROJECT_NAME"], n) for n in ("fake", "local")]
         subprocess.run(["docker", "volume", "rm", *left], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "network", "rm", site.env["COMPOSE_PROJECT_NAME"] + "_edge"], check=True,
+                       stdout=subprocess.DEVNULL)
         site.host, end = "photos.example.net", time.time() + 60
         while site.get(10, "/")[0] != 200:
             self.assertLess(time.time(), end)

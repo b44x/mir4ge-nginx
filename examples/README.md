@@ -128,16 +128,44 @@ The answers of mir4ge carry `Cache-Control: no-store`, so that a cache in front
 does not give one client's ban to the next visitor. If your CDN is set to ignore
 that header, tell it not to cache 403 and 404.
 
-Behind another proxy, mir4ge has to know which address is the client's. Two
-things matter, and `behind-proxy` shows both:
+Behind another proxy, mir4ge has to know which address is the client's. Three
+things matter, and `behind-proxy` shows them:
 
 - `set_real_ip_from` names your proxy and nobody else. If it trusts more,
   clients choose the address mir4ge sees and can get others banned;
-- nothing reaches nginx past the proxy: it has no published port.
+- nothing reaches nginx past the proxy: it has no published port;
+- `mir4ge_allow` names the proxy too. When it asks without the header, as health checks
+  do, mir4ge sees the proxy itself, and must not ban it.
 
 The proxy has to add the client to `X-Forwarded-For` or replace the header.
 If you skip `set_real_ip_from`, all your visitors are one client, and the
 first scanner gets everybody banned.
+
+### A CDN in front of it
+
+client → CDN → load balancer → nginx with mir4ge: now `X-Forwarded-For` reads
+`client, CDN`, and with the load balancer alone in `set_real_ip_from`, mir4ge would
+take a server of the CDN for the client and **ban everybody who comes through it**.
+`block-docker` does not help: these addresses are not private. So, in
+`conf.d/site.conf`:
+
+1. Name **all** ranges your CDN publishes, IPv4 and IPv6, with `set_real_ip_from`.
+   `real_ip_recursive on` is there already: it goes back through the header to the
+   first address that is none of them.
+2. Name the same ranges with `mir4ge_allow`. Your own `mir4ge_allow` in a `location`
+   needs them again.
+3. Look whether each of the two on the way **adds** the address it sees to
+   `X-Forwarded-For`. Then it does no harm when a client sends such a header itself,
+   or goes to the load balancer without the CDN: the last address that is none of these
+   counts, and that is the one it really came from. The exception: who can send requests
+   from the CDN's own addresses, such as a program another customer runs there, can write
+   any address. If your CDN offers a certificate or a secret to prove that a request came
+   through your account, let the load balancer ask for it.
+4. Do not use a header of the CDN alone, such as `CF-Connecting-IP`, unless your load
+   balancer lets in nobody but the CDN. Anybody else could write it.
+5. Before `block-docker`, look [who is who](#before-you-write-block-docker). An address
+   of the CDN in that list means a range is missing. Look again when the CDN announces
+   new ranges: with a missing one, visitors who come through it share an address.
 
 ## Nginx Proxy Manager
 
@@ -148,19 +176,19 @@ names and certificates. It stays the image it is.
    `http://127.0.0.1:8181`.
 2. Add a proxy host for each name: forward to `10.213.84.3`, port `80`, with
    *Websockets Support* on. Leave *Cache Assets* off. Certificates work as ever.
-3. Put your services into `compose.yaml` and their names into the list at the top
-   of `conf.d/site.conf`.
+3. Put your services into `compose.yaml` and their names into the list
+   `conf.d/services.conf`.
 
 **You run Nginx Proxy Manager already?** Your `compose.yaml` stays as it is, and
 nothing goes through mir4ge until you say so:
 
 1. Copy `add-to-existing.yaml` next to your `compose.yaml` as
-   `compose.override.yaml`, and `nginx.conf` and the directories `conf.d` and
-   `npm` with it. In the copy, change `npm:` to the name your service has. Do you
+   `compose.override.yaml`, and `nginx.conf`, `bypass.conf` and the directories
+   `conf.d` and `npm` with it. In the copy, change `npm:` to the name your service has. Do you
    have files of your own in its `/data/nginx/custom`? Then leave out the two lines
    `volumes`, and add the last line of `npm/server_proxy.conf` to your
    `server_proxy.conf` there.
-2. Put one service into the list in `conf.d/site.conf`, with the host and port its
+2. Put one service into the list `conf.d/services.conf`, with the host and port its
    proxy host has now. Begin with one you can do without.
 3. `docker compose up -d`. This restarts Nginx Proxy Manager once. All proxy hosts
    work as before.
@@ -169,14 +197,49 @@ nothing goes through mir4ge until you say so:
    service work, with its app and its uploads? Then the next one.
 
 To go back, change the proxy host back: the services never moved. To be rid of it,
-delete the four things you copied and `docker compose up -d --remove-orphans`. Its two
-volumes, with names that end in `_mir4ge-fake` and `_mir4ge-local`, stay until you
-remove them with `docker volume rm`.
+change all of them back, delete the five things you copied and
+`docker compose up -d --remove-orphans`. Its two volumes, with names that end in
+`_mir4ge-fake` and `_mir4ge-local`, and the network that ends in `_edge` stay until you
+remove them with `docker volume rm` and `docker network rm`.
+
+### Everything is down
+
+mir4ge stands in front of all services you sent through it: when it does not run, they
+do not answer (`502`). This puts a plain nginx in its place, with the same address and
+the same list. Nothing has to be changed in Nginx Proxy Manager:
+
+```sh
+docker compose stop mir4ge
+docker compose --profile bypass up -d --no-deps bypass
+```
+
+Your services are back, without mir4ge, also after a reboot. Now take your time:
+
+```sh
+docker compose logs --tail 20 mir4ge
+docker compose --profile bypass exec bypass nginx -t -c /etc/nginx/mir4ge.conf
+```
+
+The first says why it stopped, the second whether your files are right now. Then back:
+
+```sh
+docker compose --profile bypass rm -sf bypass
+docker compose up -d mir4ge
+```
+
+`mir4ge` runs, but everybody gets 403? Write `detect` in place of `block-docker` in
+`conf.d/site.conf`, and reload it as [above](#switch-it-on). Neither helps? Then it is not mir4ge:
+look at `docker compose logs --tail 20 npm` and at the service itself.
+
+Try the first two blocks once while all is well.
 
 Uploads above 2000 MB are refused by Nginx Proxy Manager itself.
 
 Before `block-docker`, look [who is who](#before-you-write-block-docker), with the
 service name `mir4ge` in the command.
+
+**Scanners that ask for your bare address** instead of a name get the default page of
+Nginx Proxy Manager. mir4ge does not see them, and does not ban them either.
 
 **Keep `npm/server_proxy.conf`.** Without it Nginx Proxy Manager believes the
 header `X-Real-IP` when a private address sends it. Anybody in your network could
