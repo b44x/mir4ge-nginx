@@ -81,7 +81,9 @@ sum by (site) (rate(mir4ge_refusals_total{job="mir4ge"}[5m]))
 
 Compare mechanisms over the last hour. The result is an estimate based on
 scrapes. Keep simulated and enforced bans separate. A 404 burst counts as
-one detection even when many files were missing.
+one detection even when many files were missing. The mechanism `notfound` is
+unverified: it comes from the NGINX error log, where a request can add lines. So
+are the others for a site where `mir4ge_exporter_detections_verified` is 0.
 
 ```promql
 sum by (site, mode, mechanism) (

@@ -9,12 +9,20 @@ User-Agent ever becomes a label or appears in the output.
 
     mir4ge_exporter.py --log site=/var/log/nginx/mir4ge.json \\
         [--mode site=enforce|dry] \\
+        [--detections site=access] \\
         [--errorlog site=/var/log/nginx/error.log --errorlog-level site=warn] \\
         [--listen 127.0.0.1:9842] [--state /var/lib/mir4ge-exporter/state.json]
 
 The access log must be written with escape=json (the README's mir4ge_json
 format).  Field names default to that format and can be mapped
 (--field event=mir4ge ...).
+
+Where detections (mir4ge_detections_total) come from: with --detections
+site=access from the field "mechanism" of the access log, which holds nothing a
+client wrote.  Without it from the error log, where anybody can add lines
+(nginx copies the path of a missing file there, line breaks included): then
+mir4ge_exporter_detections_verified is 0.  Bursts of 404s are only ever in the
+error log.
 
 Mode of a line (label mode: enforce, dry, unknown), in order:
   1. its status when that settles it: dry_trap and dry_ban are dry, trap and
@@ -55,6 +63,7 @@ EVENTS = {"pass", "allow", "scored", "trap", "ban", "dry_trap", "dry_ban"}
 SITE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 MODES = ("enforce", "dry", "unknown")
 MECHANISMS = ("trap", "ua", "sig", "notfound")
+VERIFIABLE = ("trap", "ua", "sig")     # in the access log, too
 OUTCOMES = ("403", "444", "499", "other")
 MODE_VALUES = {"enforce": "enforce", "off": "enforce",
                "dry": "dry", "dry_run": "dry", "observe": "dry", "on": "dry"}
@@ -62,16 +71,19 @@ STATUS_MODE = {"dry_trap": "dry", "dry_ban": "dry", "trap": "enforce", "ban": "e
 LEVELS = ("debug", "info", "notice", "warn", "error", "crit", "alert", "emerg")
 COMPLETE_LEVELS = {"debug", "info", "notice", "warn"}
 LEVEL_RE = re.compile(rb"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[([a-z]+)\] ")
-# The module's line, from its start: what a client sends can only appear
-# after it (URI and User-Agent escaped by the module) or in nginx's context
-# of other messages (", client: ..., referrer: ..."), never in this position.
+# The module's line, from its start.  What a client sends is escaped in the
+# module's own lines and comes after this.  But nginx writes the path of a
+# missing file into the error log as it is, line breaks included: anybody can
+# forge such a line, and so raise the counts taken from this log.  With
+# --detections site=access only "notfound" is taken from here.
 DETECTION_RE = re.compile(
     rb"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[warn\] \d+#\d+: \*\d+ "
     rb"mir4ge: (trap|ua|sig|notfound) key=[0-9A-Fa-f.:/]+ score=\d+/\d+ banned=(yes|no)"
     rb"( dry_run=on)?( canary=yes)? rule=\"")
 DETECTION_TEXT = re.compile(rb"mir4ge: (?:trap|ua|sig|notfound) key=")
 DEFAULT_FIELDS = {"event": "mir4ge", "ban_state": "ban", "canary": "canary",
-                  "status": "status", "mode": "mode", "time": "time"}
+                  "status": "status", "mode": "mode", "time": "time",
+                  "mechanism": "mechanism"}
 ERROR_REASONS = ("missing", "permission", "not_regular", "read_error", "internal")
 GAP_REASONS = ("truncated", "rotated_while_stopped", "changed_while_stopped",
                "stopped_during_rotation", "state_lost", "replaced_while_unreadable",
@@ -82,6 +94,7 @@ HEAD = 256            # bytes of a file's start, and before our place in it, tha
                       # is still the file we read
 CHUNK = 65536
 STALL = 30            # seconds without a finished round: the file hangs
+MAX_RETIRED = 8                 # rotated files kept open for one log
 
 
 C, G = "counter", "gauge"
@@ -93,7 +106,9 @@ METRICS = {
     "mir4ge_events_total": (C, True, "Access log lines with a mir4ge status, by status and mode."),
     "mir4ge_canary_matches_total": (C, True, "Requests in which a canary signature matched."),
     "mir4ge_canary_last_seen_timestamp_seconds": (G, False, "Log time of the latest canary match."),
-    "mir4ge_detections_total": (C, True, "Scoring events in the error log, by what caught the client."),
+    "mir4ge_detections_total": (C, True, "Scoring events, by what caught the client."),
+    "mir4ge_exporter_detections_verified": (G, False, "1: trap, ua and sig detections come from the access log, where clients cannot add lines; 0: from the error log, where they can. notfound is never verified."),
+    "mir4ge_exporter_events_without_mechanism_total": (C, False, "Hits whose access log line has no mechanism field, though --detections says access, since the exporter started."),
     "mir4ge_ban_state_unknown_total": (C, True, "Requests mir4ge could not record because the zone was full."),
     "mir4ge_notfound_ban_starts_complete": (G, False, "Whether bans by 404 bursts are fully counted since the exporter started."),
     "mir4ge_exporter_events_without_time_total": (C, True, "Canary matches whose log time was missing or unusable."),
@@ -137,6 +152,7 @@ class Counters:
     def __init__(self):
         self.lock = threading.Lock()
         self.c = {}
+        self.verified = set()         # sites whose detections come from the access log
 
     def inc(self, name, labels, n=1):
         key = series(name, labels)
@@ -246,6 +262,8 @@ class Reader:
         self.head_k, self.head = 0, ""
         self.tail = b""                  # the last HEAD bytes before pos()
         self.last_data = time.monotonic()
+        self.retired_at = 0.0            # when another file took its place
+        self.late = False                # written long after that: nginx did not reopen
 
     def pos(self):
         return self.off - len(self.buf)  # end of the last complete line
@@ -332,9 +350,16 @@ class Source:
         c.set("mir4ge_exporter_source_up", lab, int(self.reading()))
         c.set("mir4ge_exporter_source_complete", lab, int(self.complete()))
         c.set("mir4ge_exporter_source_behind", lab, int(self.behind))
-        c.set("mir4ge_exporter_source_retired_files", lab, len(self.retired))
+        c.set("mir4ge_exporter_source_retired_files", lab, len(self.draining()))
         if self.last_gap:
             c.set("mir4ge_exporter_source_last_gap_timestamp_seconds", lab, self.last_gap)
+
+    def draining(self):
+        """Rotated files nginx writes, or may write any moment.  Not those kept
+        only because the new file is still empty: a quiet night."""
+        now = time.monotonic()
+        return [r for r in self.retired
+                if r.late or now - max(r.last_data, r.retired_at) < self.rotate_wait]
 
     # -- reading ----------------------------------------------------------
     def drain(self, r, handle):
@@ -380,9 +405,22 @@ class Source:
         """The path holds another file now: keep reading the old one while
         nginx may still write it (until it reopens its logs)."""
         if self.cur:
+            self.cur.retired_at = time.monotonic()
             self.retired.append(self.cur)
             self.cur = None
             self.count("mir4ge_exporter_source_rotations_total", self.labels)
+
+    def let_go(self, now, handle):
+        """Closes rotated files that are quiet, once nginx writes a newer one.
+        Silence alone tells nothing: on a quiet site the next line may come in an
+        hour, and go to the old file if nginx was not told to reopen it."""
+        for r in list(self.retired):
+            newer = self.retired[self.retired.index(r) + 1:] + ([self.cur] if self.cur else [])
+            if now - r.last_data >= self.rotate_wait and (
+                    any(x.off for x in newer) or len(self.retired) > MAX_RETIRED):
+                self.drain(r, handle)
+                r.close()
+                self.retired.remove(r)
 
     def poll(self, handle):
         """One round: True if this file has more to read at once."""
@@ -406,19 +444,17 @@ class Source:
                 place = {"ino": self.cur.ino, "off": self.cur.pos(), "skipping": self.cur.skipping,
                          "head_k": self.cur.head_k, "head": self.cur.head,
                          "tail_k": len(self.cur.tail), "tail": hashlib.sha256(self.cur.tail).hexdigest(),
-                         "draining": bool(self.retired), "gap": self.last_gap}
+                         "draining": bool(self.draining()), "gap": self.last_gap}
             counts, self.round = self.round, {}
             self.ledger.apply(counts, self.key, place)
             self.publish()
 
     def _poll(self, handle):
         now, more = time.monotonic(), False
-        for r in list(self.retired):
+        for r in self.retired:
+            had = r.off
             more = self.drain(r, handle) or more
-            if now - r.last_data >= self.rotate_wait:
-                self.drain(r, handle)
-                r.close()
-                self.retired.remove(r)
+            r.late = r.late or (r.off != had and now - r.retired_at >= self.rotate_wait)
         if self.cur:
             # the file we follow, before reading on: truncated (copytruncate)
             # or rewritten in place since the last round?
@@ -428,6 +464,7 @@ class Source:
                 self.cur.start_at(0)
                 self.cur.head_k, self.cur.head, self.cur.tail = 0, "", b""
             more = self.drain(self.cur, handle) or more
+        self.let_go(now, handle)
 
         try:
             st = os.stat(self.path)
@@ -547,7 +584,7 @@ def line_mode(site, ev, rec, fields, declared, count):
     return claimed or "unknown"
 
 
-def parse_access(site, line, fields, count, declared=None, live=None):
+def parse_access(site, line, fields, count, declared=None, live=None, detect=False):
     try:
         rec = json.loads(line, object_pairs_hook=_object)
         if not isinstance(rec, dict):
@@ -569,6 +606,16 @@ def parse_access(site, line, fields, count, declared=None, live=None):
                      {"site": site, "mode": mode, "source": "access_log"})
     elif ban == "unknown":
         count("mir4ge_ban_state_unknown_total", {"site": site})
+    if detect:
+        # one hit for each judged request that a rule matched; a client banned
+        # before has no rule, as in the error log
+        mechanism = str(rec.get(fields["mechanism"], ""))
+        if mechanism in ("trap", "ua", "sig"):
+            count("mir4ge_detections_total", {
+                "site": site, "mode": mode,
+                "mechanism": mechanism, "ban_started": "yes" if ban == "new" else "no"})
+        elif live and (ban == "new" or ev in ("trap", "dry_trap", "scored")):
+            live.inc("mir4ge_exporter_events_without_mechanism_total", {"site": site})
     if str(rec.get(fields["canary"], "")) == "1":
         count("mir4ge_canary_matches_total", {"site": site, "mode": mode})
         at = log_time(rec.get(fields["time"]))
@@ -595,7 +642,7 @@ def log_time(v):
     return int(t) if t and 0 < t <= time.time() + 60 else None
 
 
-def parse_error(site, line, count):
+def parse_error(site, line, count, only_notfound=False):
     lv = LEVEL_RE.match(line)
     level = lv.group(1).decode() if lv else "other"
     count("mir4ge_exporter_errorlog_lines_total",
@@ -607,6 +654,8 @@ def parse_error(site, line, count):
         count("mir4ge_exporter_errorlog_unmatched_total", {"site": site})
         return
     mechanism, banned = m.group(1).decode(), m.group(2).decode()
+    if only_notfound and mechanism != "notfound":
+        return
     mode = "dry" if m.group(3) else "enforce"
     count("mir4ge_detections_total",
           {"site": site, "mode": mode, "mechanism": mechanism, "ban_started": banned})
@@ -650,13 +699,14 @@ class State:
             return ()
 
     def load(self, sites):
-        """(counts, places, canary times); ({}, {}, {}) at first; None when
-        the file is damaged, which is then set aside as FILE.bad."""
+        """(counts, places, canary times, sites whose detections were all counted
+        from the access log); all empty at first; None when the file is damaged,
+        which is then set aside as FILE.bad."""
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             self.seen = ()
-            return {}, {}, {}
+            return {}, {}, {}, set()
         except OSError as e:           # readable counts may be there: do not replace them
             sys.exit(f"cannot read the state file {self.path}: {e.strerror}")
         try:
@@ -687,8 +737,10 @@ class State:
                 raise ValueError("place")
             canary = {(s, m): t for s, m, t in data["canary"]
                       if s in sites and m in MODES and type(t) is int}
+            # not in the file of an earlier version: those counted from the error log
+            verified = {s for s in data.get("verified", []) if s in sites}
             self.live.set("mir4ge_exporter_state_last_save_timestamp_seconds", {}, written)
-            return counts, places, canary
+            return counts, places, canary, verified
         except OSError as e:
             sys.exit(f"cannot read the state file {self.path}: {e.strerror}")
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -709,7 +761,7 @@ class State:
             canary = [[dict(lab)["site"], dict(lab)["mode"], v] for (n, lab), v in self.live.copy().items()
                       if n == "mir4ge_canary_last_seen_timestamp_seconds"]
             data = {"counts": [[n, dict(lab), v] for (n, lab), v in sorted(counts.items())],
-                    "places": places, "canary": canary}
+                    "places": places, "canary": canary, "verified": sorted(self.live.verified)}
             raw = json.dumps({"version": STATE_VERSION, "sha256": digest(data), "data": data}).encode()
             tmp, ours = self.path + ".tmp", False
             try:
@@ -764,7 +816,7 @@ def valid_place(p):
             and all(isinstance(p.get(k), bool) for k in ("draining", "skipping")))
 
 
-def zeros(sources, declared):
+def zeros(sources, declared, verified=()):
     """Every series a site can be expected to have, at zero: Prometheus sees
     an increase only from a value it has seen."""
     out = {}
@@ -795,6 +847,10 @@ def zeros(sources, declared):
         for mode in ("enforce", "dry") + (() if site in declared else ("unknown",)):
             z("mir4ge_ban_starts_observed_total", site=site, mode=mode, source="access_log")
             z("mir4ge_canary_matches_total", site=site, mode=mode)
+            if site in verified:
+                for m in VERIFIABLE:
+                    for b in ("yes", "no"):
+                        z("mir4ge_detections_total", site=site, mode=mode, mechanism=m, ban_started=b)
             for ev in LABELS["event"]:
                 if STATUS_MODE.get(ev, mode) == mode:
                     z("mir4ge_events_total", site=site, mode=mode, event=ev)
@@ -810,6 +866,9 @@ def parse_args(argv):
                     help="site=level: the error_log level of that file, from nginx -T")
     ap.add_argument("--mode", action="append", default=[],
                     help="site=enforce|dry: every location logging here runs in that mode")
+    ap.add_argument("--detections", action="append", default=[],
+                    help="site=access: count detections from the access log's field \"mechanism\", "
+                         "which clients cannot forge (default: error)")
     ap.add_argument("--field", action="append", default=[], help="key=json_name")
     ap.add_argument("--listen", default="127.0.0.1:9842")
     ap.add_argument("--state")
@@ -835,8 +894,9 @@ def build(a, live):
         if k not in fields or not v:
             sys.exit(f"bad --field {kv!r}")
         fields[k] = v
-    declared, levels = {}, {}
+    declared, levels, detections = {}, {}, {}
     for opt, table, allowed in (("--mode", declared, ("enforce", "dry")),
+                                ("--detections", detections, ("access", "error")),
                                 ("--errorlog-level", levels, LEVELS)):
         for kv in getattr(a, opt[2:].replace("-", "_")):
             k, _, v = kv.partition("=")
@@ -861,8 +921,12 @@ def build(a, live):
     if not any(kind == "access" for kind, _, _ in specs_all):
         sys.exit("nothing to read: give --log site=path")
     sites = {site for _, site, _ in specs_all}
+    for site in detections:
+        if ("access", site) not in kinds:
+            sys.exit(f"--detections {site}=...: there is no --log for {site}")
+    live.verified = {site for site, where in detections.items() if where == "access"}
     ledger, state = Ledger(bool(a.state)), None
-    loaded = ({}, {}, {})
+    loaded = ({}, {}, {}, set())
     if a.state:
         state = State(a.state, live)
         try:
@@ -878,7 +942,15 @@ def build(a, live):
             if state.lockfd is not None:
                 os.close(state.lockfd)
             raise
-    counts, places, canary = loaded or ({}, {}, {})
+    counts, places, canary, was_verified = loaded or ({}, {}, {}, set())
+    # What strangers may have raised cannot be called verified later: such counts begin
+    # again at 0, which Prometheus takes for a restart.  Nothing else of the site does.
+    for site in sorted(live.verified - was_verified):
+        old = [k for k in counts if k[0] == "mir4ge_detections_total" and dict(k[1])["site"] == site
+               and dict(k[1])["mechanism"] in VERIFIABLE]
+        if any([counts.pop(k) for k in old]):
+            print(f"{site}: detections counted from the error log so far are dropped, "
+                  "those from the access log begin at 0", file=sys.stderr)
     sources = []
     for kind, site, path in specs_all:
         saved = places.get(f"{kind}\t{site}\t{path}")
@@ -891,10 +963,15 @@ def build(a, live):
                               rotate_wait=a.rotate_wait, interval=a.interval))
     if counts:
         ledger.shown = dict(counts)        # on disk already
-    ledger.counts = {**zeros(sources, declared), **counts}
+    ledger.counts = {**zeros(sources, declared, live.verified), **counts}
     ledger.places = {s.key: places[s.key] for s in sources if s.key in places}
     for (site, mode), t in canary.items():
         live.raise_to("mir4ge_canary_last_seen_timestamp_seconds", {"site": site, "mode": mode}, t)
+    for site in sites:
+        if site in live.verified or any(k == "error" and s == site for k, s, _ in specs_all):
+            live.set("mir4ge_exporter_detections_verified", {"site": site}, int(site in live.verified))
+    for site in live.verified:
+        live.inc("mir4ge_exporter_events_without_mechanism_total", {"site": site}, 0)
     for site, level in levels.items():
         live.set("mir4ge_exporter_errorlog_declared_info", {"site": site, "level": level}, 1)
     for site, mode in declared.items():
@@ -903,9 +980,10 @@ def build(a, live):
 
 
 def handler(s, fields, declared, live):
+    verified = s.site in live.verified
     if s.kind == "access":
-        return lambda line: parse_access(s.site, line, fields, s.count, declared, live)
-    return lambda line: parse_error(s.site, line, s.count)
+        return lambda line: parse_access(s.site, line, fields, s.count, declared, live, verified)
+    return lambda line: parse_error(s.site, line, s.count, verified)
 
 
 def page(sources, levels, ledger, state, live):

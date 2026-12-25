@@ -46,7 +46,59 @@ using, and its workers crash at once. The README said `cp` until 0.1.8. Here the
 file is written beside the old one and then takes its name, so nginx goes on with
 the old one until the restart.
 
-## From 0.1.5 or later
+## To 0.1.9
+
+**The module is new, the first change since 0.1.5: restart nginx.** A reload is not
+enough. nginx goes on with the module it has in memory, says nothing about it, and
+everything looks as if the update were done.
+
+- You built it yourself: build the new one and [put it in place](#put-a-new-module-in-place).
+  The steps there restart nginx and keep the old module to go back to.
+- Docker: take the new image and `docker compose up -d`, which makes a new container.
+
+The restart forgets all bans and scores. No directive, variable or log format
+changes. What the module does differently:
+
+- a zone that is full lets clients without a ban go first, however many bans there
+  are. A crowd of addresses, each with one missing page, could push out active bans.
+  The limit is in the [README](README.md#mir4ge_zone);
+- with `error_page 404 =200` and an application behind it, a request that tripped a
+  trap and a signature at once got no answer at all, and with `=302` a redirect
+  without an address. It gets a 404 now;
+- clients that hang up at once no longer hold their place in the tarpit;
+- a reload that changes `ipv6_prefix` of a zone is refused. Restart nginx for that, or
+  give the zone another name. `nginx -t` does not notice, the error log does.
+
+Two traps of `rules/traps-common.conf` changed as well: they
+matched `.env`, `.git`, `.docker` and files such as `config.php.bak` anywhere in
+a path and so banned people who opened or synced their own files in Gitea,
+Nextcloud or over WebDAV. They now match at the top of a site and up to three deep
+below the directories scanners try (`/app/.env`, `/api/v1/.git/config`). What is
+not a trap any more: these names below any other directory, such as
+`/uploads/.env`, `/files/.git/config` or `/wp-content/plugins/x/.env`. On six public
+word lists of scanners that is 3 of about 1100 paths; scanners you meet may differ.
+A path that matters to you can be a trap of your own: `mir4ge_trap /uploads/.env;`.
+
+Copy the new `rules/` before you restart; the new image has them. Do not copy `conf/http.conf` and
+`conf/server.conf` over yours if you changed them: they are the same as before,
+and your settings would be gone.
+
+Copy `tools/mir4ge-init` too and run it once before the restart (a container does so
+when it starts). About every second installation had a decoy `/.git/HEAD` as old as
+the package or the image, so with the same `ETag` as many others: one request was
+enough to recognise mir4ge. Your decoys and secret traps stay.
+
+The Prometheus exporter can now count what caught a client from the access log,
+where strangers cannot add lines, as they can in the error log. Add the field
+`mechanism` to your `mir4ge_json` format as shown under
+[Variables](README.md#variables), reload nginx, then start the exporter with
+`--detections SITE=access`. Without that it counts as before, and
+`mir4ge_exporter_detections_verified` is 0.
+
+A server whose addresses are people's own files from the top down (a WebDAV
+share at `/`) still meets these traps: set `mir4ge off` in that location.
+
+## From 0.1.5 to 0.1.8
 
 Nothing to do. The module, the rules and the default configuration are the
 same.

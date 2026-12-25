@@ -20,10 +20,14 @@ groups:
           summary: "{{ $labels.site }}: far more refused requests than usual"
           description: mir4ge is refusing them. Look at what started the bans, and whether visitors complain.
 
-      # Many bans by 404s can also be your own missing files.
+      # Many bans by 404s can also be your own missing files.  And strangers can
+      # raise this count: it comes from the nginx error log, where a request can
+      # add lines.  Look into the access log before you act on it.
       - alert: Mir4ge404BansMany
         expr: sum by (job, site) (increase(mir4ge_ban_starts_observed_total{source="error_log",mode="enforce"}[1h])) > 20  # yours
         labels: {severity: info}
         annotations:
           summary: "{{ $labels.site }}: many bans by bursts of 404s"
-          description: A scan, or missing files of your own banning visitors. The error log has the paths (notfound).
+          description: >-
+            A scan, or missing files of your own banning visitors. The error log has the
+            paths (notfound). Unverified: strangers can add lines to that log.

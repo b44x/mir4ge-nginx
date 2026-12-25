@@ -137,7 +137,8 @@ typedef struct {
 typedef struct {
     ngx_rbtree_t                 rbtree;
     ngx_rbtree_node_t            sentinel;
-    ngx_queue_t                  queue;
+    ngx_queue_t                  queue;       /* not banned, by last seen */
+    ngx_queue_t                  bans;        /* in no order */
     time_t                       nomem_logged;
 } ngx_http_mir4ge_shctx_t;
 
@@ -832,7 +833,11 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
             if (ctx->refuse && r->content_handler) {
                 r->error_page = 1;
-                return (ngx_int_t) r->err_status;     /* 4xx or 5xx */
+
+                /* "error_page 404 =200 @app": not a status to refuse with */
+                return (r->err_status >= NGX_HTTP_BAD_REQUEST)
+                       ? (ngx_int_t) r->err_status
+                       : (ngx_int_t) ctx->refuse;
             }
 
             return NGX_DECLINED;
@@ -948,6 +953,15 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
             + (ngx_msec_t) ngx_random() % (mcf->tarpit_delay / 2 + 1);
 
     ctx->tarpit_end = ngx_current_msec + delay;
+
+    /* as limit_req does: a client may have left already, with no event due */
+
+    if (r->connection->read->ready) {
+        ngx_post_event(r->connection->read, &ngx_posted_events);
+
+    } else if (ngx_handle_read_event(r->connection->read, 0) != NGX_OK) {
+        return NGX_HTTP_CLOSE;
+    }
 
     r->read_event_handler = ngx_http_test_reading;
     r->write_event_handler = ngx_http_mir4ge_tarpit_handler;
@@ -1856,11 +1870,7 @@ ngx_http_mir4ge_lookup(ngx_http_mir4ge_zone_t *zone,
     mn = ngx_http_mir4ge_find(zone, ctx->key, ctx->key_len, ctx->hash);
 
     if (mn && mn->ban_until > now) {
-        /* keep active offenders away from the eviction end of the queue */
         mn->last = now;
-        ngx_queue_remove(&mn->queue);
-        ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
-
         *score = mn->score;
         return NGX_HTTP_MIR4GE_BANNED;
     }
@@ -2033,6 +2043,9 @@ ngx_http_mir4ge_refresh(ngx_http_mir4ge_zone_t *zone,
         mn->ban_until = 0;
         mn->score = 0;
         mn->last = now;
+
+        ngx_queue_remove(&mn->queue);
+        ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
     }
 }
 
@@ -2044,7 +2057,6 @@ ngx_http_mir4ge_add(ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_node_t *mn,
     ngx_http_mir4ge_refresh(zone, mn, now);
 
     ngx_queue_remove(&mn->queue);
-    ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
 
     mn->score = ngx_min(mn->score + delta, NGX_HTTP_MIR4GE_THRESHOLD_MAX);
     mn->last = now;
@@ -2053,19 +2065,29 @@ ngx_http_mir4ge_add(ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_node_t *mn,
 
     if (mn->score >= zone->threshold) {
         mn->ban_until = now + zone->ban_time;
+        ngx_queue_insert_head(&zone->sh->bans, &mn->queue);
         return NGX_HTTP_MIR4GE_BANNED_NOW;
     }
+
+    ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
 
     return NGX_HTTP_MIR4GE_SCORED;
 }
 
 
 /*
- * Normally frees up to two stale entries (not banned, outside the scoring
- * window) from the least recently seen end of the queue.  When the zone is
- * out of memory ("force"), it frees the oldest clients that are not banned
- * first, so that a crowd of merely suspicious clients cannot wash active
- * bans out of the zone; only if it finds none does it free a banned one.
+ * Normally looks at the two oldest entries of either kind and frees those that
+ * are stale: clients outside the scoring window, and bans that are over.
+ *
+ * When the zone is out of memory ("force"), clients that are not banned go
+ * first, however many bans there are, so that a crowd of merely suspicious
+ * clients cannot wash active bans out of the zone.  A ban that is not over is
+ * only freed when the zone holds nothing but bans, and then the one that ends
+ * first of those looked at.
+ *
+ * Nothing is assumed about the order in which bans end: "ban=" may change with
+ * a reload, and workers read the clock before they take the lock.  So a ban that
+ * is looked at and not over goes to the other end, and all get their turn.
  */
 
 static void
@@ -2073,61 +2095,67 @@ ngx_http_mir4ge_expire(ngx_http_mir4ge_zone_t *zone, time_t now,
     ngx_uint_t force)
 {
     ngx_uint_t               n, freed;
-    ngx_queue_t             *q, *prev;
-    ngx_http_mir4ge_node_t  *mn;
+    ngx_queue_t             *q;
+    ngx_http_mir4ge_node_t  *mn, *first;
 
-    if (!force) {
+    freed = 0;
 
-        for (n = 0; n < NGX_HTTP_MIR4GE_EXPIRE_N; n++) {
+    while (freed < (force ? NGX_HTTP_MIR4GE_EVICT_N : NGX_HTTP_MIR4GE_EXPIRE_N)
+           && !ngx_queue_empty(&zone->sh->queue))
+    {
+        q = ngx_queue_last(&zone->sh->queue);
+        mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
 
-            if (ngx_queue_empty(&zone->sh->queue)) {
-                return;
-            }
-
-            q = ngx_queue_last(&zone->sh->queue);
-            mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
+        if (!force) {
 
             if (mn->nf_period) {
                 if ((ngx_msec_int_t) (ngx_current_msec - mn->nf_last)
                     < (ngx_msec_int_t) mn->nf_period)
                 {
-                    return;
+                    break;
                 }
 
-            } else if (mn->ban_until > now || now - mn->last < zone->window) {
-                return;
+            } else if (now - mn->last < zone->window) {
+                break;
             }
-
-            ngx_http_mir4ge_free(zone, mn);
         }
 
+        ngx_http_mir4ge_free(zone, mn);
+        freed++;
+    }
+
+    if (force && freed) {
         return;
     }
 
     freed = 0;
-    q = ngx_queue_last(&zone->sh->queue);
+    first = NULL;
 
     for (n = 0;
-         n < NGX_HTTP_MIR4GE_EVICT_SCAN
-         && q != ngx_queue_sentinel(&zone->sh->queue)
+         n < (force ? NGX_HTTP_MIR4GE_EVICT_SCAN : NGX_HTTP_MIR4GE_EXPIRE_N)
+         && !ngx_queue_empty(&zone->sh->bans)
          && freed < NGX_HTTP_MIR4GE_EVICT_N;
          n++)
     {
-        prev = ngx_queue_prev(q);
+        q = ngx_queue_last(&zone->sh->bans);
         mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
 
         if (mn->ban_until <= now) {
             ngx_http_mir4ge_free(zone, mn);
             freed++;
+            continue;
         }
 
-        q = prev;
+        if (first == NULL || mn->ban_until < first->ban_until) {
+            first = mn;
+        }
+
+        ngx_queue_remove(q);
+        ngx_queue_insert_head(&zone->sh->bans, q);
     }
 
-    if (freed == 0 && !ngx_queue_empty(&zone->sh->queue)) {
-        q = ngx_queue_last(&zone->sh->queue);
-        ngx_http_mir4ge_free(zone,
-                             ngx_queue_data(q, ngx_http_mir4ge_node_t, queue));
+    if (force && freed == 0 && first) {
+        ngx_http_mir4ge_free(zone, first);
     }
 }
 
@@ -2385,6 +2413,20 @@ ngx_http_mir4ge_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     zone = shm_zone->data;
 
     if (ozone) {
+        /*
+         * Entries hold the masked address only: read with another prefix,
+         * the ban of one network would be that of another.
+         */
+
+        if (ozone->ipv6_prefix != zone->ipv6_prefix) {
+            ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, 0,
+                          "mir4ge_zone \"%V\" has ipv6_prefix=%ui while "
+                          "previously it had %ui: give it another name or "
+                          "restart nginx", &shm_zone->shm.name,
+                          zone->ipv6_prefix, ozone->ipv6_prefix);
+            return NGX_ERROR;
+        }
+
         /* reload: keep the scores and bans gathered so far */
         zone->sh = ozone->sh;
         zone->shpool = ozone->shpool;
@@ -2411,6 +2453,7 @@ ngx_http_mir4ge_init_zone(ngx_shm_zone_t *shm_zone, void *data)
                     ngx_http_mir4ge_rbtree_insert_value);
 
     ngx_queue_init(&zone->sh->queue);
+    ngx_queue_init(&zone->sh->bans);
 
     len = sizeof(" in mir4ge zone \"\"") + shm_zone->shm.name.len;
 

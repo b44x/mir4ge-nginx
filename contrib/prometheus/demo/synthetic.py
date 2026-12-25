@@ -90,6 +90,7 @@ def history(path):
         for site, (mode, _) in SITES.items():
             put("mir4ge_exporter_site_mode_declared_info", (("mode", mode), ("site", site)), 1, t)
             put("mir4ge_notfound_ban_starts_complete", (("site", site),), 1, t)
+            put("mir4ge_exporter_detections_verified", (("site", site),), 1, t)
             for kind in ("access", "error"):
                 for name in ("up", "complete"):
                     put(f"mir4ge_exporter_source_{name}", (("kind", kind), ("site", site)), 1, t)
@@ -113,17 +114,17 @@ def logs(directory):
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
             err = time.strftime("%Y/%m/%d %H:%M:%S", time.gmtime(now))
 
-            def access(status, event, ban, canary="0"):
+            def access(status, event, ban, canary="0", mechanism=""):
                 files[(site, "json")].write(json.dumps({
                     "time": stamp, "ip": f"198.51.100.{rng.randrange(1, 255)}", "status": status, "mir4ge": event,
-                    "score": "10", "ban": ban, "canary": canary, "upstream": int(mode == "dry")}) + "\n")
+                    "score": "10", "ban": ban, "canary": canary, "mechanism": mechanism, "upstream": int(mode == "dry")}) + "\n")
             for m, banned, is_canary in found:
                 ip, ban, can = f"203.0.113.{rng.randrange(1, 255)}", "new" if banned else "none", "1" if is_canary else "0"
                 if m == "trap":
-                    access(404, "trap" if mode == "enforce" else "dry_trap", ban, can)
+                    access(404, "trap" if mode == "enforce" else "dry_trap", ban, can, m)
                 elif m != "notfound":
                     access(403 if banned and mode == "enforce" else 200,
-                           "ban" if banned and mode == "enforce" else "scored", ban, can)
+                           "ban" if banned and mode == "enforce" else "scored", ban, can, m)
                 files[(site, "error")].write(
                     f'{err} [warn] 7#7: *{rng.randrange(1, 99999)} mir4ge: {m} key={ip} score=10/10 '
                     f'banned={"yes" if banned else "no"}{" dry_run=on" if mode == "dry" else ""}'

@@ -176,9 +176,54 @@ fz_check(ngx_http_mir4ge_zone_t *zone)
 
         in_queue++;
         FZ_CHECK(in_queue <= fz_shm_size / sizeof(ngx_http_mir4ge_node_t));
+        FZ_CHECK(mn->ban_until == 0);
+    }
+
+    for (q = ngx_queue_last(&zone->sh->bans);
+         q != ngx_queue_sentinel(&zone->sh->bans);
+         q = ngx_queue_prev(q))
+    {
+        FZ_CHECK(ngx_queue_next(ngx_queue_prev(q)) == q);
+        mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
+
+        FZ_CHECK(ngx_http_mir4ge_find(zone, mn->addr, mn->len, mn->node.key)
+                 == mn);
+
+        in_queue++;
+        FZ_CHECK(in_queue <= fz_shm_size / sizeof(ngx_http_mir4ge_node_t));
+
+        /* only bans, over or not, in any order */
+        FZ_CHECK(mn->ban_until != 0);
     }
 
     FZ_CHECK(in_tree == in_queue);
+}
+
+
+/* bans that are not over, bans that are, and the rest */
+
+static void
+fz_count(ngx_http_mir4ge_zone_t *zone, time_t now, ngx_uint_t *n)
+{
+    ngx_queue_t             *q;
+    ngx_http_mir4ge_node_t  *mn;
+
+    n[0] = n[1] = n[2] = 0;
+
+    for (q = ngx_queue_head(&zone->sh->bans);
+         q != ngx_queue_sentinel(&zone->sh->bans);
+         q = ngx_queue_next(q))
+    {
+        mn = ngx_queue_data(q, ngx_http_mir4ge_node_t, queue);
+        n[mn->ban_until <= now]++;
+    }
+
+    for (q = ngx_queue_head(&zone->sh->queue);
+         q != ngx_queue_sentinel(&zone->sh->queue);
+         q = ngx_queue_next(q))
+    {
+        n[2]++;
+    }
 }
 
 
@@ -230,7 +275,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint32_t                 policy[3], hash;
     ngx_int_t                rc;
     ngx_str_t                key;
-    ngx_uint_t               score, baseline;
+    ngx_uint_t               score, baseline, was[3], is[3];
     ngx_queue_t             *q;
     ngx_shm_zone_t           shm_zone;
     ngx_http_mir4ge_ctx_t    ctx;
@@ -313,12 +358,32 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             ngx_current_msec += (ngx_msec_t) b * 97;
             break;
 
-        case 4:     /* workers' clocks disagree a little */
+        case 4:     /* workers' clocks disagree a little; a reload, "ban=" */
             ngx_current_msec -= (ngx_msec_t) (a % 8);
+            now -= a % 3;
+
+            if (b & 1) {
+                zone.ban_time = 1 + b % 120;
+            }
             break;
 
         default:    /* the zone runs out of memory */
+            fz_count(&zone, now, was);
             ngx_http_mir4ge_expire(&zone, now, a & 1);
+            fz_count(&zone, now, is);
+
+            if (!(a & 1) || was[2]) {
+                /* no ban ends early while there is anything else */
+                FZ_CHECK(is[0] == was[0]);
+
+            } else if (was[0] + was[1] <= NGX_HTTP_MIR4GE_EVICT_SCAN) {
+                /* nor while there is one that is over */
+                FZ_CHECK(is[0] == was[0] - (was[0] && !was[1]));
+                FZ_CHECK(!was[1] || is[1] < was[1]);
+            }
+
+            FZ_CHECK(!(a & 1) || was[0] + was[1] + was[2] == 0
+                     || is[0] + is[1] + is[2] < was[0] + was[1] + was[2]);
             break;
         }
 
@@ -327,8 +392,11 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* free everything: the slab must be back to its state after setup */
 
-    while (!ngx_queue_empty(&zone.sh->queue)) {
-        q = ngx_queue_head(&zone.sh->queue);
+    while (!ngx_queue_empty(&zone.sh->queue)
+           || !ngx_queue_empty(&zone.sh->bans))
+    {
+        q = ngx_queue_empty(&zone.sh->queue) ? ngx_queue_head(&zone.sh->bans)
+                                             : ngx_queue_head(&zone.sh->queue);
         ngx_http_mir4ge_free(&zone,
                              ngx_queue_data(q, ngx_http_mir4ge_node_t, queue));
     }

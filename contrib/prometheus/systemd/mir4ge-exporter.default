@@ -3,6 +3,8 @@
 #
 # "mysite" is the name shown in Prometheus.  Give --log, --errorlog,
 # --errorlog-level and --mode again for each further site.  --mode is
-# "enforce", or "dry" where mir4ge_dry_run is on.
+# "enforce", or "dry" where mir4ge_dry_run is on (detect.conf).  --detections
+# needs the field "mechanism" in the log: see mir4ge_json in the main README.
 MIR4GE_EXPORTER_ARGS="--log mysite=/var/log/nginx/mir4ge.json --mode mysite=enforce \
+ --detections mysite=access \
  --errorlog mysite=/var/log/nginx/error.log --errorlog-level mysite=warn"

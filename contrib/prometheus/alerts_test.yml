@@ -18,6 +18,7 @@ tests:
       - {eval_time: 40m, alertname: Mir4geCountsNotSaved}
       - {eval_time: 40m, alertname: Mir4geLogNotReopened}
       - {eval_time: 40m, alertname: Mir4geLogGap}
+      - {eval_time: 40m, alertname: Mir4geModeWrong}
       - {eval_time: 40m, alertname: Mir4geCanaryMatched}
       - {eval_time: 40m, alertname: Mir4geZoneFull}
 
@@ -66,14 +67,27 @@ tests:
     interval: 1m
     input_series:
       - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
-      - {series: 'mir4ge_exporter_source_gaps_total{job="mir4ge",instance="a:1",site="shop",kind="access",reason="truncated"}', values: "0x10 1x50"}
-      - {series: 'mir4ge_exporter_source_gaps_total{job="other",instance="a:1",site="shop",kind="access",reason="truncated"}', values: "0x60"}
+      - {series: 'mir4ge_exporter_source_last_gap_timestamp_seconds{job="mir4ge",instance="a:1",site="shop",kind="access"}', values: "_x10 600x50"}
+      - {series: 'mir4ge_exporter_source_last_gap_timestamp_seconds{job="mir4ge",instance="a:1",site="blog",kind="access"}', values: "_x40 600x20"}
     promql_expr_test:
       - expr: ALERTS{alertname="Mir4geLogGap",alertstate="firing"}
         eval_time: 15m
         exp_samples:
-          - {labels: 'ALERTS{alertname="Mir4geLogGap",alertstate="firing",instance="a:1",job="mir4ge",kind="access",reason="truncated",severity="info",site="shop"}', value: 1}
+          - {labels: 'ALERTS{alertname="Mir4geLogGap",alertstate="firing",instance="a:1",job="mir4ge",kind="access",severity="info",site="shop"}', value: 1}
       - {expr: 'ALERTS{alertname="Mir4geLogGap"}', eval_time: 40m, exp_samples: []}
+      - {expr: 'ALERTS{alertname="Mir4geLogGap"}', eval_time: 45m, exp_samples: []}
+
+  - name: a dry run switched off while the exporter still says dry
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x100"}
+      - {series: 'mir4ge_exporter_mode_conflicts_total{job="mir4ge",instance="a:1",site="blog"}', values: "0x10 0+2x10 20x80"}
+      - {series: 'mir4ge_exporter_mode_conflicts_total{job="mir4ge",instance="a:1",site="shop"}', values: "0x100"}
+    promql_expr_test:
+      - expr: count by (alertname, site) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples: [{labels: '{alertname="Mir4geModeWrong",site="blog"}', value: 1}]
+      - {expr: 'ALERTS', eval_time: 90m, exp_samples: []}
 
   # test time starts at 0: a timestamp of 1200 is 20 minutes in
   - name: a canary alerts from its first sample, once, and not when an old log is read
@@ -88,3 +102,35 @@ tests:
         exp_samples: [{labels: '{alertname="Mir4geCanaryMatched",site="shop"}', value: 1}]
       - {expr: 'ALERTS', eval_time: 36m, exp_samples: []}
       - {expr: 'ALERTS', eval_time: 42m, exp_samples: []}
+
+  - name: a log format without the mechanism, and one with it
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x60"}
+      - {series: 'mir4ge_exporter_events_without_mechanism_total{job="mir4ge",instance="a:1",site="shop"}', values: "0x5 1+1x55"}
+      - {series: 'mir4ge_exporter_events_without_mechanism_total{job="mir4ge",instance="a:1",site="docs"}', values: "0x60"}
+    promql_expr_test:
+      - expr: ALERTS{alertname="Mir4geMechanismMissing",alertstate="firing"}
+        eval_time: 40m
+        exp_samples:
+          - {labels: 'ALERTS{alertname="Mir4geMechanismMissing",alertstate="firing",instance="a:1",job="mir4ge",severity="warning",site="shop"}', value: 1}
+
+  - name: one single line is enough, and one that was there at the first scrape
+    interval: 1m
+    input_series:
+      - {series: 'up{job="mir4ge",instance="a:1"}', values: "1x200"}
+      - {series: 'mir4ge_exporter_events_without_mechanism_total{job="mir4ge",instance="a:1",site="once"}', values: "0x5 1x195"}
+      - {series: 'mir4ge_exporter_events_without_mechanism_total{job="mir4ge",instance="a:1",site="first"}', values: "_x5 1x195"}
+      - {series: 'mir4ge_exporter_events_without_mechanism_total{job="mir4ge",instance="a:1",site="fine"}', values: "0x200"}
+      - {series: 'mir4ge_exporter_mode_conflicts_total{job="mir4ge",instance="a:1",site="once"}', values: "0x5 1x195"}
+      - {series: 'mir4ge_exporter_mode_conflicts_total{job="mir4ge",instance="a:1",site="first"}', values: "_x5 1x195"}
+      - {series: 'mir4ge_exporter_mode_conflicts_total{job="mir4ge",instance="a:1",site="fine"}', values: "0x200"}
+    promql_expr_test:
+      - expr: count by (alertname, site) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples:
+          - {labels: '{alertname="Mir4geMechanismMissing",site="once"}', value: 1}
+          - {labels: '{alertname="Mir4geMechanismMissing",site="first"}', value: 1}
+          - {labels: '{alertname="Mir4geModeWrong",site="once"}', value: 1}
+          - {labels: '{alertname="Mir4geModeWrong",site="first"}', value: 1}
+      - {expr: 'ALERTS', eval_time: 80m, exp_samples: []}

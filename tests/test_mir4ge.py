@@ -950,6 +950,52 @@ class ShippedRules(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict(path), "pass")
 
+    def test_applications_that_hold_other_peoples_files(self):
+        """A code forge, a file cloud or a WebDAV share has files of these
+        names in its URLs, and their owners open them."""
+        for path in (
+                # Gitea, Forgejo, Gogs, GitLab, cgit
+                "/anna/shop/src/branch/main/.env.example",
+                "/anna/shop/src/branch/main/.env",
+                "/anna/shop/raw/branch/main/.docker/config.json",
+                "/anna/shop/src/commit/1f2e3d/deploy/docker-compose.yml.dist",
+                "/anna/shop/src/branch/main/phpunit.xml.dist",
+                "/anna/shop/src/tag/v1/conf/app.ini.tmp",
+                "/team/shop/-/blob/main/.env.example",
+                "/team/shop/-/raw/main/.aws/config",
+                "/shop.git/tree/.env.example",
+                "/anna/shop.git/info/refs?service=git-upload-pack",
+                "/anna/shop/src/branch/main/.github/workflows/ci.yml",
+                # Nextcloud, ownCloud and other WebDAV
+                "/remote.php/dav/files/anna/project/.git/config",
+                "/remote.php/dav/files/anna/project/.git/HEAD",
+                "/remote.php/dav/files/anna/project/.git/objects/1f/2e",
+                "/remote.php/dav/files/anna/.ssh/known_hosts",
+                "/remote.php/dav/files/anna/notes/config.php.bak",
+                "/remote.php/dav/files/anna/notes/list.json~",
+                "/remote.php/webdav/project/.svn/entries",
+                "/remote.php/webdav/.env",
+                "/public.php/dav/files/token/project/.env",
+                "/dav/project/.git/index", "/webdav/.env",
+                # file browsers
+                "/files/.env", "/files/project/.git/config",
+                "/api/resources/project/.env", "/api/raw/site/index.php.bak",
+                "/browse/router.conf.old", "/s/token/settings.yml.old"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict(path), "pass")
+
+    def test_traps_below_the_directories_scanners_try(self):
+        for path in ("/api/.env", "/app/.env", "/backend/.env", "/laravel/.env",
+                     "/public/.env", "/admin/.env.production", "/src/.env",
+                     "/www/.git/config", "/html/.git/HEAD", "/wp-content/.env",
+                     "/app/config/.env", "/api/v1/.env", "/var/www/.env",
+                     "/app/.ssh/id_rsa", "/APP/.ENV",
+                     "/admin/config.php.bak", "/includes/config.php~",
+                     "/config/database.yml.old", "/app/config/settings.ini.bak",
+                     "/wp-content/../.env", "//api//.env"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdict(path), "dry_trap")
+
     def test_packs_for_chosen_sites(self):
         def verdict(path):
             ip = fresh_ip()
@@ -1601,12 +1647,15 @@ class StaticSite(unittest.TestCase):
         self.assertEqual(request(STATIC, "/", ip)[0], 200)
 
 
+UA = "Mozilla/5.0 (mir4ge-test)"
+
+
 class JsonLog(unittest.TestCase):
     """The JSON log of the README: fixed fields, nothing a client wrote,
     and whether the request went to the application."""
 
     FIELDS = ["time", "ip", "status", "mir4ge", "score", "ban", "canary",
-              "upstream"]
+              "mechanism", "upstream"]
 
     def records(self, name, ip, count):
         """Records of log NAME for client IP, once COUNT of them are in."""
@@ -1648,6 +1697,10 @@ class JsonLog(unittest.TestCase):
                        "status", "mir4ge", "ban", "upstream"),
             [(404, "trap", "new", 0), (403, "ban", "active", 0)])
 
+        # what caught them, as the error log has it
+        self.assertEqual(self.brief(self.records("all.json", ip, 6)[4:], "mechanism"),
+                         [("trap",), ("",)])
+
         # the README's filter keeps the events only
         self.assertEqual(self.brief(self.records("events.json", ip, 2),
                                     "mir4ge"), [("trap",), ("ban",)])
@@ -1660,6 +1713,23 @@ class JsonLog(unittest.TestCase):
                        "score", "ban", "canary", "upstream"),
             [(405, "", "", "", "", 0)])
         self.assertEqual(self.records("events.json", ip, 0), [])
+
+
+    def test_mechanism_agrees_with_the_error_log(self):
+        """the exporter counts from either: one hit, one line, the same word"""
+        for port, path, ua in (
+                (MAIN, "/.env", UA), (MAIN, "/low", UA), (MAIN, "/", "sqlmap/1.8"), (MAIN, "/", "LowUA"),
+                (MAIN, "/?x=LowSig", UA), (BEHAVE, "/?q=%24%7Bjndi:x%7D", UA), (DRY, "/.env", UA),
+                (DRY, "/", "sqlmap/1.8"), (RULES, "/?q=%24%7Bjndi:x%7D", UA), (RULES, "/app/.env", UA),
+                (MAIN, "/", UA), (MAIN, "/missing", UA)):
+            with self.subTest(port=port, path=path, ua=ua):
+                ip = fresh_ip()
+                request(port, path, ip, ua=ua)
+                got = self.records("all.json", ip, 1)[0]
+                said = re.findall(r"mir4ge: (\w+) key=%s score=\d+/\d+ banned=(\w+)" % re.escape(ip),
+                                  read("error.log"))
+                self.assertEqual([(got["mechanism"], "yes" if got["ban"] == "new" else "no")]
+                                 if got["mechanism"] else [], said)
 
 
 class Tarpit(unittest.TestCase):
@@ -2365,6 +2435,29 @@ class Init(unittest.TestCase):
                            env=env, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
+
+    def test_git_head_is_as_old_as_the_config(self):
+        """nginx makes the ETag of a file's age: that of the image would be the
+        same on every site"""
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        head, config = (os.path.join(d, "fake", n) for n in ("git-HEAD.txt", "git-config.txt"))
+        shipped = slurp(head)
+        for _ in range(40):                         # until the branch is the shipped one
+            with open(head, "w") as f:
+                f.write(shipped)
+            self.init(d, force=True)
+            self.assertEqual(os.stat(head).st_mtime_ns, os.stat(config).st_mtime_ns)
+            if slurp(head) == shipped:
+                break
+        self.assertEqual(slurp(head), shipped)
+        # an installation of before is mended, and nothing else in it changes
+        os.utime(head)
+        secrets = slurp(os.path.join(d, "local/secret-traps.conf"))
+        self.init(d)
+        self.assertEqual(os.stat(head).st_mtime_ns, os.stat(config).st_mtime_ns)
+        self.assertEqual((slurp(head), slurp(os.path.join(d, "local/secret-traps.conf"))), (shipped, secrets))
 
     def test_unique_decoys_and_secret_traps_that_load(self):
         prefix = make_prefix()
@@ -3178,6 +3271,214 @@ class Init(unittest.TestCase):
         self.assertEqual(slurp(robots),
                          "Sitemap: /s.xml\n\nUser-agent: *\n"
                          + "".join("Disallow: %s\n" % p for p in traps()))
+
+
+class Zones(unittest.TestCase):
+    """Bans in a zone that is full, tarpits of clients that left, and what a
+    reload may change.  Each case has an nginx of its own."""
+
+    HEAD = """
+load_module %s;
+daemon off; worker_processes 1; error_log logs/error.log info; pid logs/z.pid;
+events { worker_connections 1024; }
+http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;
+%s
+}
+"""
+
+    def write(self, http):
+        with open(os.path.join(self.prefix, "conf/z.conf"), "w") as f:
+            f.write(self.HEAD % (MODULE, http))
+
+    @contextlib.contextmanager
+    def nginx(self, http):
+        self.prefix = make_prefix()
+        self.proc = None
+        try:
+            self.start(http)
+            yield
+        finally:
+            if self.proc:
+                self.stop()
+            shutil.rmtree(self.prefix, True)
+
+    def start(self, http, port=18994):
+        self.write(http)
+        with open(os.path.join(self.prefix, "logs/stderr.log"), "wb") as err:
+            self.proc = subprocess.Popen([NGINX, "-p", self.prefix, "-c", "conf/z.conf"], stderr=err)
+        deadline = time.time() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                return
+            except OSError:
+                self.assertLess(time.time(), deadline)
+                self.assertIsNone(self.proc.poll(), slurp(os.path.join(self.prefix, "logs/stderr.log")))
+                time.sleep(0.1)
+
+    def stop(self):
+        self.proc.send_signal(signal.SIGQUIT)
+        try:
+            self.proc.wait(15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        logs = slurp(os.path.join(self.prefix, "logs/stderr.log")) + slurp(os.path.join(self.prefix, "logs/error.log"))
+        logs = "\n".join(l for l in logs.split("\n") if "has ipv6_prefix=" not in l)
+        self.assertEqual(log_problems(logs), [], [l for l in logs.split("\n") if "[emerg]" in l])
+
+    def workers(self):
+        with open("/proc/%d/task/%d/children" % (self.proc.pid, self.proc.pid)) as f:
+            return set(f.read().split())
+
+    def reload(self, http, works=True):
+        before = self.workers()
+        self.write(http)
+        self.proc.send_signal(signal.SIGHUP)
+        if not works:
+            time.sleep(1.5)
+            self.assertEqual(self.workers(), before)
+            return
+        deadline = time.time() + 15
+        while self.workers() & before or not self.workers():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.1)
+
+    def many(self, path, addresses):
+        conn = http.client.HTTPConnection("127.0.0.1", 18994, timeout=20)
+        for ip in addresses:
+            conn.request("GET", path, headers={"X-Forwarded-For": ip})
+            conn.getresponse().read()
+        conn.close()
+
+    FULL = """
+    mir4ge_zone zone=z:64k threshold=10 ban=%s window=10m;
+    server { listen 127.0.0.1:18994;
+        location / { mir4ge zone=z; mir4ge_action deny; mir4ge_trap /.git/; mir4ge_trap /five score=5;
+                     mir4ge_notfound 50/10s score=1; root html; try_files /none =404; } }
+    server { listen 127.0.0.1:18995; mir4ge zone=z; mir4ge_action deny; root html; try_files /plainfile =404; }
+"""
+
+    def banned(self, addresses):
+        return sum(request(18995, "/", ip)[0] == 403 for ip in addresses)
+
+    @staticmethod
+    def net(n, count):
+        return ["10.%d.%d.%d" % (n, i >> 8, i & 255) for i in range(count)]
+
+    def test_a_crowd_does_not_push_bans_out(self):
+        bans = self.net(1, 150)
+        for path in ("/none", "/five"):
+            with self.subTest(path=path):
+                with self.nginx(self.FULL % "1h"):
+                    self.many("/.git/x", bans)
+                    self.assertEqual(self.banned(bans), 150)
+                    self.many(path, self.net(2, 3000))
+                    self.assertEqual(self.banned(bans), 150)
+
+    def test_bans_of_two_lengths(self):
+        """after a reload with another "ban=": those that are over go, wherever
+        they are"""
+        long, short = self.net(1, 150), self.net(3, 200)
+        for first, second in (("1h", "1s"), ("1s", "1h")):
+            with self.subTest(first=first):
+                with self.nginx(self.FULL % first):
+                    self.many("/.git/x", long if first == "1h" else short)
+                    self.reload(self.FULL % second)
+                    self.many("/.git/x", short if first == "1h" else long)
+                    time.sleep(2.1)
+                    self.many("/.git/x", self.net(4, 100))
+                    self.assertEqual(self.banned(long), 150)
+
+    def test_a_zone_full_of_bans_takes_new_ones(self):
+        with self.nginx(self.FULL % "1h"):
+            self.many("/.git/x", self.net(1, 3000))
+            last = self.net(5, 20)
+            self.many("/.git/x", last)
+            self.assertEqual(self.banned(last), 20)
+
+    def test_error_pages_with_another_status(self):
+        """refused is refused, and the application does not see it"""
+        # what "error_page 404 ... @app" makes of a missing page and of a trap,
+        # and whether the application is asked about the trap
+        want = {"=200": (200, 200, True), "=302": (302, 302, True), "": (404, 404, True), "=": (200, 404, False)}
+        for status, protocol in itertools.product(want, ("1.1", "2") if HTTP2 else ("1.1",)):
+            with self.subTest(status=status, protocol=protocol):
+                missing, trap, asked = want[status]
+                with self.nginx("""
+    log_format app '$request_uri';
+    mir4ge_zone zone=z:64k;
+    server { listen 127.0.0.1:18994; %s mir4ge zone=z; mir4ge_action deny; mir4ge_trap /.git/; mir4ge_sig jndi;
+        error_page 404 %s @app; location @app { proxy_pass http://127.0.0.1:18995; }
+        location ~ /\\. { return 404; } location / { root html; } }
+    server { listen 127.0.0.1:18995; access_log logs/app.log app; root html; try_files /plainfile =404; }
+""" % ("http2 on;" if protocol == "2" else "", status)):
+                    def ask(path, ip):
+                        if protocol == "1.1":
+                            r = request(18994, path, ip)
+                        else:
+                            with H2(18994) as c:
+                                r = c.get(path, ip)
+                        self.assertGreater(len(r[2]), 0, path)          # never without an answer
+                        return r[0]
+                    self.assertEqual(ask("/.none", "10.9.0.1"), missing)
+                    self.assertEqual(ask("/.git/a", "10.9.0.2"), trap)
+                    self.assertEqual(ask("/.git/a?x=jndi", "10.9.0.3"), 404)
+                    self.assertEqual(ask("/.last", "10.9.0.4"), missing)
+                    # the requests before and after are in the log: it is no accident
+                    # that the refused one is not
+                    log, deadline = os.path.join(self.prefix, "logs/app.log"), time.time() + 5
+                    while "/.last" not in slurp(log) and time.time() < deadline:
+                        time.sleep(0.05)
+                    self.assertEqual(slurp(log).split(), ["/.none"] + ["/.git/a"] * asked + ["/.last"])
+
+    def test_a_client_that_left_holds_no_place_in_the_tarpit(self):
+        for listen, wait in (("127.0.0.1:18994", 0), ("127.0.0.1:18994", 0.05), ("127.0.0.1:18994 deferred", 0.05)):
+            with self.subTest(listen=listen, wait=wait):
+                with self.nginx("""
+    mir4ge_zone zone=z:64k; mir4ge_tarpit delay=60s max=5 overflow=deny;
+    server { listen %s; mir4ge zone=z; mir4ge_action tarpit; mir4ge_trap /.git/; root html; }
+""" % listen):
+                    request(18994, "/.git/x", "10.9.0.1")
+                    for _ in range(20):
+                        s = socket.create_connection(("127.0.0.1", 18994))
+                        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.0.1\r\n\r\n")
+                        time.sleep(wait)
+                        s.close()
+                    time.sleep(0.5)                         # much less than the delay
+                    held = []
+                    for _ in range(5):                      # all five places are free
+                        s = socket.create_connection(("127.0.0.1", 18994))
+                        s.settimeout(0.3)
+                        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.0.1\r\n\r\n")
+                        with self.assertRaises(socket.timeout):
+                            s.recv(1)
+                        held.append(s)
+                    self.assertEqual(request(18994, "/", "10.9.0.1")[0], 403)          # and the sixth is not
+                    for s in held:
+                        s.close()
+
+    def test_another_ipv6_prefix_needs_another_zone(self):
+        conf = """
+    mir4ge_zone zone=%s:64k ban=1h ipv6_prefix=%d;
+    server { listen 127.0.0.1:18994; mir4ge zone=%s; mir4ge_action deny; mir4ge_trap /.git/; root html;
+             try_files /plainfile =404; }
+"""
+        bad, other, free = "2001:db8:5::1", "2001:db8:6:9::1", "2001:db8:5:77::1"
+        look = lambda: [request(18994, "/", ip)[0] for ip in (bad, other, free)]
+        with self.nginx(conf % ("z", 64, "z")):
+            for ip in (bad, other):
+                request(18994, "/.git/x", ip)
+            self.assertEqual(look(), [403, 403, 200])
+            self.reload(conf % ("z", 64, "z"))
+            self.assertEqual(look(), [403, 403, 200])
+            self.reload(conf % ("z", 48, "z"), works=False)
+            self.assertEqual(look(), [403, 403, 200])
+            self.assertIn("has ipv6_prefix=48 while previously it had 64", slurp(os.path.join(self.prefix, "logs/error.log")))
+            self.reload(conf % ("y", 48, "y"))              # a new name: a new start
+            self.assertEqual(look(), [200, 200, 200])
+            request(18994, "/.git/x", bad)
+            self.assertEqual(look(), [403, 200, 403])       # one /48 now
 
 
 class LogProblems(unittest.TestCase):

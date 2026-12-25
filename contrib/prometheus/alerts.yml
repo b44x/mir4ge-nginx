@@ -50,11 +50,42 @@ groups:
           description: The log was rotated but nginx was not told to reopen it. Add nginx -s reopen to the rotation.
 
       - alert: Mir4geLogGap
-        expr: sum by (job, instance, site, kind, reason) (increase(mir4ge_exporter_source_gaps_total[15m])) > 0
+        # not increase(): a counter that begins at 1 has not increased
+        expr: time() - mir4ge_exporter_source_last_gap_timestamp_seconds < 900
         labels: {severity: info}
         annotations:
           summary: Lines of the {{ $labels.kind }} log of {{ $labels.site }} may be missing or counted twice
-          description: "Reason: {{ $labels.reason }}. Do not rely on the counts around this time."
+          description: >-
+            mir4ge_exporter_source_gaps_total has the reason. Do not rely on the
+            counts around this time.
+
+      - alert: Mir4geModeWrong
+        expr: >-
+          increase(mir4ge_exporter_mode_conflicts_total[1h]) > 0
+          or (mir4ge_exporter_mode_conflicts_total > 0
+          unless mir4ge_exporter_mode_conflicts_total offset 1h)
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }} does not run in the mode the exporter was told"
+          description: >-
+            Its log and --mode of the exporter contradict each other, as after a
+            dry run was switched off. The dashboard hides refusals of a site it
+            believes to be dry. Change --mode and restart the exporter.
+
+      # Without this, a site told to count from the access log would show no
+      # detections at all and look quiet.
+      - alert: Mir4geMechanismMissing
+        # one line is enough, also the first after a start: that is no increase
+        expr: >-
+          increase(mir4ge_exporter_events_without_mechanism_total[1h]) > 0
+          or (mir4ge_exporter_events_without_mechanism_total > 0
+          unless mir4ge_exporter_events_without_mechanism_total offset 1h)
+        labels: {severity: warning}
+        annotations:
+          summary: The access log of {{ $labels.site }} does not say what caught clients
+          description: >-
+            --detections says "access" for this site, but its log format has no field
+            "mechanism". Detections by traps, signatures and User-Agents are not counted.
 
       # The time comes from the log line, so old lines read late do not alert.
       - alert: Mir4geCanaryMatched
@@ -63,8 +94,9 @@ groups:
         annotations:
           summary: Somebody sent {{ $labels.site }} a secret from a decoy file
           description: >-
-            Find canary=yes in the nginx error log. The secret opens nothing;
-            it shows that a decoy was read. A planted link can make a
+            Find "canary":"1" in the JSON access log. Not in the error log:
+            strangers can add lines there. The secret opens nothing; it shows
+            that a decoy was read. A planted link can make a
             visitor's browser send it too.
 
       - alert: Mir4geZoneFull
