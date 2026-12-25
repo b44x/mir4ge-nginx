@@ -399,7 +399,9 @@ BEGIN {
     for (i in f) lists[f[i]] = 1
     split("mir4ge_status mir4ge_score mir4ge_rule mir4ge_ban_state mir4ge_canary_hit", f, " ")
     for (i in f) { gone_var[f[i]] = 1; own_var[f[i]] = 1 }
-    gone_format["mir4ge"] = 1
+    # contrib/fail2ban/hits.conf; the two are never empty, so a header with them is the owner's
+    gone_var["mir4ge_client"] = gone_var["mir4ge_hit"] = 1
+    gone_format["mir4ge"] = gone_format["mir4ge_hits"] = 1
     while ((getline line < names_file) > 0) {
         split(line, f, " ")
         if (f[1] == "format") gone_format[f[2]] = 1

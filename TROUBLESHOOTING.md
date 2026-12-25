@@ -154,7 +154,7 @@ keeps them out. Look there, and let them back in:
 ```sh
 fail2ban-client status mir4ge
 grep ' 192.0.2.7 ' /var/log/nginx/mir4ge-hits.log | tail      # why
-fail2ban-client set mir4ge unbanip 192.0.2.7                  # IPv6: 2001:db8:1:2::/64
+fail2ban-client set mir4ge unbanip 192.0.2.7                  # let them back in
 ```
 
 Then see to the cause: [Keeping visitors in](README.md#keeping-visitors-in).

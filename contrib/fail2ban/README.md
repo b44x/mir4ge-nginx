@@ -8,7 +8,8 @@ that outlive a restart of nginx.
 | | mir4ge alone, `block.conf` | `detect.conf` with fail2ban |
 |---|---|---|
 | the ban starts | with the next request | when fail2ban has read the log, about a second later |
-| covers | the sites of this nginx | ports 80 and 443 of this server |
+| covers | the sites that share the zone | ports 80 and 443 of this server: **all its sites**, whoever they belong to |
+| IPv6 | the network of the client, a /64 unless `ipv6_prefix` says otherwise | the one address |
 | behind a proxy or CDN | works, with the realip module | **does nothing**: the firewall sees the proxy |
 | one hit | bans | does not: two in ten minutes do |
 | undo | restart nginx: all bans | `fail2ban-client set mir4ge unbanip ADDRESS` |
@@ -17,6 +18,10 @@ that outlive a restart of nginx.
 ban addresses that never reach your firewall; without it, it would ban your proxy,
 and all visitors with it. nginx in Docker with a published port is not
 covered here either: that traffic does not pass the chain fail2ban fills.
+
+**On a server with sites of several owners use `block.conf` with a
+[zone for each](../../README.md#detect-then-block), not this.** A firewall cannot
+tell the sites apart.
 
 ## Set it up
 
@@ -49,14 +54,12 @@ this directory:
 
 ```sh
 install -m 644 filter-mir4ge.conf /etc/fail2ban/filter.d/mir4ge.conf
-install -m 644 action-mir4ge-nftables.conf /etc/fail2ban/action.d/mir4ge-nftables.conf
 install -m 644 jail-mir4ge.conf /etc/fail2ban/jail.d/mir4ge.conf
 fail2ban-client -t && systemctl restart fail2ban
 ```
 
 Your own addresses first: `ignoreip` in the section `[DEFAULT]` of
-`/etc/fail2ban/jail.local` holds for this jail too, as for all others. IPv6 goes
-there as a /64 network. To see what it would have done with the log you have:
+`/etc/fail2ban/jail.local` holds for this jail too, as for all others. To see what it would have done with the log you have:
 
 ```sh
 fail2ban-regex /var/log/nginx/mir4ge-hits.log mir4ge
@@ -72,7 +75,7 @@ The log above holds only what nginx and mir4ge found out themselves.
 ```sh
 fail2ban-client status mir4ge                  # who is banned
 fail2ban-client set mir4ge unbanip 192.0.2.7   # let one back in
-fail2ban-client set mir4ge unbanip 2001:db8:1:2::/64   # the network: a single address does nothing
+fail2ban-client set mir4ge unbanip 2001:db8:1:2::7
 grep ' 192.0.2.7 ' /var/log/nginx/mir4ge-hits.log   # why
 ```
 
@@ -86,7 +89,10 @@ fail2ban-client unban --all && fail2ban-client stop mir4ge
 starts again. `--all` means the bans of your other jails too, such as the one for SSH.
 Once the cause is found, `systemctl restart fail2ban` switches the jail on again.
 
-IPv6 clients are banned by their /64 network, as mir4ge counts them.
+**IPv6 is banned one address at a time.** mir4ge counts a whole network as one client,
+and which one depends on `ipv6_prefix`. A log line cannot say that, so fail2ban bans
+less, never more. The price: a scanner that changes its address within its network
+gets two hits with each. Where that matters, use `block.conf`.
 
 ## A message for the rare ones
 
@@ -113,8 +119,7 @@ is missing, and then your other jails, such as the one for SSH, are gone as well
 
 ```sh
 fail2ban-client stop mir4ge
-rm /etc/fail2ban/jail.d/mir4ge.conf /etc/fail2ban/filter.d/mir4ge.conf \
-   /etc/fail2ban/action.d/mir4ge-nftables.conf
+rm /etc/fail2ban/jail.d/mir4ge.conf /etc/fail2ban/filter.d/mir4ge.conf
 systemctl restart fail2ban
 ```
 

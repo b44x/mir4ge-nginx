@@ -7,6 +7,7 @@ commands of README.md, scanned from other containers.
 Needs Docker.  Names are unique to a run, and only they are removed.
 """
 
+import ipaddress
 import os
 import re
 import subprocess
@@ -41,7 +42,7 @@ class Fail2ban(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        docker("network", "create", RUN)
+        docker("network", "create", "--ipv6", "--subnet", "fd%s:%s:%s:1::/64" % (RUN[-2:], RUN[-6:-2], RUN[-10:-6]), RUN)
         cls.addClassCleanup(docker, "network", "rm", RUN, check=False)
         for name in ("server", "scanner", "office", "visitor"):
             docker("run", "-d", "--name", RUN + "-" + name, "--network", RUN,
@@ -50,11 +51,14 @@ class Fail2ban(unittest.TestCase):
             cls.addClassCleanup(docker, "rm", "-f", "-v", RUN + "-" + name, check=False)
         cls.ip = {n: docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                             RUN + "-" + n).strip() for n in ("server", "scanner", "office", "visitor")}
+        cls.ip6 = {n: docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}",
+                             RUN + "-" + n).strip() for n in ("server", "scanner", "visitor")}
         sh("apt-get update -qq >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq"
            " fail2ban nftables >/dev/null 2>&1; rm -f /var/log/nginx/*; mir4ge-init >/dev/null 2>&1;"
            " rm -f /etc/fail2ban/jail.d/defaults-debian.conf; cp /src/hits.conf /etc/nginx/mir4ge/")
         sh("sed -i 's#mir4ge/http.conf#mir4ge/modes.conf#; s#mir4ge/server.conf#mir4ge/detect.conf#;"
            " s#^error_log.*#error_log /var/log/nginx/error.log warn;#;"
+           " s#listen .*80;#listen 80; listen [::]:80;#;"
            " s#location / {#location /files/ { root /usr/share/nginx/html; }\\n        location / {#;"
            " /access_log/d' /etc/nginx/nginx.conf")
         with open(os.path.join(HERE, "README.md")) as f:
@@ -68,10 +72,10 @@ class Fail2ban(unittest.TestCase):
         cls.breadcrumb = sh("sed -n 's/^mir4ge_trap \\(\\/[^ ]*\\) .*/\\1/p'"
                             " /etc/nginx/mir4ge/local/breadcrumbs.conf").strip()
 
-    def get(self, who, path, *args):
+    def get(self, who, path, *args, host=None):
         out = docker("exec", RUN + "-" + who, "curl", "-g", "-s", "-m", "2", "-o", "/dev/null", "-A", UA,
                      "--path-as-is", "-w", "%{http_code}", *args,
-                     "http://%s%s" % (self.ip["server"], path), check=False)
+                     "http://%s%s" % (host or self.ip["server"], path), check=False)
         return int(out[-3:])
 
     def banned(self, jail="mir4ge"):
@@ -107,6 +111,7 @@ class Fail2ban(unittest.TestCase):
         for path in ("/.git/index", "/backup.zip"):
             self.get("scanner", path)
         self.wait(ip)
+        sh("fail2ban-client set mir4ge unbanip " + ip)
 
     def test_2_missing_pages_and_the_office(self):
         for who, path in (("visitor", "/old-%d.jpg"), ("office", "/.env?%d")):
@@ -120,16 +125,34 @@ class Fail2ban(unittest.TestCase):
         self.assertIn("mir4ge: notfound", sh("cat /var/log/nginx/error.log"))
         self.assertNotIn(self.ip["visitor"], sh("cat /var/log/nginx/mir4ge-hits.log"))
 
-    def test_3_ipv6_is_banned_by_network(self):
-        line = "2026-12-25T00:00:00+00:00 mir4ge 2001:db8:1:2::/64 dry_trap canary=0 rule=trap:/.env"
-        self.assertEqual(self.regex(line), ["2001:db8:1:2::/64"])
-        sh("fail2ban-client set mir4ge banip 2001:db8:1:2::/64")
-        end = time.time() + 10
-        while "2001:db8:1:2::/64" not in sh("nft list ruleset"):
-            self.assertLess(time.time(), end, sh("tail -20 /var/log/fail2ban.log"))
-            time.sleep(.3)
-        sh("fail2ban-client set mir4ge unbanip 2001:db8:1:2::/64")
-        self.assertNotIn("2001:db8:1:2::", sh("nft list ruleset"))
+    def test_3_ipv6_one_address_never_more(self):
+        """in the firewall, for real: whatever network mir4ge counts as one
+        client, only the address that asked is kept out, and it can be let in"""
+        self.assertEqual(self.regex("2026-12-25T00:00:00+00:00 mir4ge 2001:db8:1:2::/64 dry_trap canary=0"
+                                    " rule=trap:/.env"), [])             # a network: nobody
+        server, scanner = self.ip6["server"], self.ip6["scanner"]
+        zone = "/etc/nginx/mir4ge/modes.conf"
+        for prefix in (64, 128, 48, 65):
+            with self.subTest(prefix=prefix):
+                sh("nginx -s stop; sleep 1; cp %s /tmp/modes; sed -i 's/^mir4ge_zone zone=mir4ge_detect.*window=10m/&"
+                   " ipv6_prefix=%d/' %s; nginx" % (zone, prefix, zone))
+                self.assertEqual(self.get("scanner", "/", host="[%s]" % server), 200)
+                for path in ("/.git/a", "/.git/b"):
+                    self.get("scanner", path, host="[%s]" % server)
+                self.wait(scanner)
+                self.assertEqual([ip for ip in self.banned() if ":" in ip], [scanner])
+                key = re.findall(r"mir4ge: trap key=(\S+:\S+) ", sh("cat /var/log/nginx/error.log"))[-1]
+                self.assertEqual(ipaddress.ip_network(key).prefixlen, prefix)
+                self.assertIn(ipaddress.ip_address(scanner), ipaddress.ip_network(key))
+                self.assertEqual(self.get("scanner", "/", host="[%s]" % server), 0)
+                # in the same /64
+                self.assertEqual(ipaddress.ip_network(scanner + "/64", False),
+                                 ipaddress.ip_network(self.ip6["visitor"] + "/64", False))
+                self.assertEqual(self.get("visitor", "/", host="[%s]" % server), 200)
+                sh(block("Every day").splitlines()[2].replace("2001:db8:1:2::7", scanner))
+                self.assertEqual(self.get("scanner", "/", host="[%s]" % server), 200)
+                self.assertNotIn(scanner, sh("nft list ruleset"))
+                sh("nginx -s stop; sleep 1; cp /tmp/modes %s; nginx" % zone)
 
     def test_4_nobody_writes_another_address_into_the_log(self):
         """Lines as they would have to look, sent through everything nginx or
@@ -200,20 +223,20 @@ for line in (hit, err, "\\n" + hit + "\\n", "\\r\\n" + err + "\\r\\n", '", clien
     def test_5b_damaged_lines_ban_nobody_else(self):
         """cut anywhere, joined, or mixed up: the address that is there, or none"""
         whole = "2026-12-25T00:00:00+00:00 mir4ge 192.0.2.117 dry_trap canary=0 rule=trap:/.env"
-        six = "2026-12-25T00:00:00+00:00 mir4ge 2001:db8:1:2::/64 dry_trap canary=0 rule=trap:/.env"
+        six = "2026-12-25T00:00:00+00:00 mir4ge 2001:db8:1:2::117 dry_trap canary=0 rule=trap:/.env"
         lines, allowed = [], {}
-        for line, ip in ((whole, "192.0.2.117"), (six, "2001:db8:1:2::/64")):
+        for line, ip in ((whole, "192.0.2.117"), (six, "2001:db8:1:2::117")):
             for n in range(1, len(line)):
                 lines += [line[:n], line[n:]]
             for a, b in (("192.0.2.117 ", ""), ("192.0.2.117", "192.0.2.117.5"),
-                         ("192.0.2.117", "-"), ("/64 ", " "), ("mir4ge ", ""), (" dry_trap", ""), ("canary=0 ", ""),
+                         ("192.0.2.117", "-"), ("::117 ", "::/64 "), ("mir4ge ", ""), (" dry_trap", ""), ("canary=0 ", ""),
                          (" ", "  "), ("rule=", ""), ("2026-", "")):
                 lines.append(line.replace(a, b))
             lines += [line[:40] + line, "\0" * 20 + line, line.replace(" ", "\t")]
         sh("cat > /tmp/l.log", stdin="\n".join(lines) + "\n")
         out = sh("fail2ban-regex -v --print-all-matched /tmp/l.log mir4ge")
         found = set(re.findall(r"^\|\s+(\S+)\s+\w{3} \w{3} \d\d", out, re.M))
-        self.assertLessEqual(found, {"192.0.2.117", "2001:db8:1:2::/64", "2001:db8:1:2::"}, found)
+        self.assertLessEqual(found, {"192.0.2.117", "2001:db8:1:2::117"}, found)
         # half a line, as fail2ban may see it while nginx writes: nothing until its end is there
         before = self.banned()
         now = sh("date -u +%Y-%m-%dT%H:%M:%S+00:00").strip()
