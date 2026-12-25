@@ -51,6 +51,17 @@ jobs:
           persist-credentials: false
       - run: make examples
 
+
+  # the README's installation and UPGRADING.md, on a clean Debian
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B tests/test_install.py
+
   # the dashboard's queries and the alerts, with Prometheus' own promtool
   monitoring:
     runs-on: ubuntu-24.04

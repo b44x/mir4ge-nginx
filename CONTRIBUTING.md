@@ -26,6 +26,7 @@ You need Docker, and Python 3 for some tests.
 | the module, `rules/`, `conf/`, `tools/mir4ge-init` | `make test`; for parsing, matching or the shared zone also `make fuzz` |
 | `Dockerfile`, `examples/nginx.conf` | `make smoke` |
 | `examples/` | `make examples` |
+| the installation in `README.md`, `UPGRADING.md` | `python3 tests/test_install.py` |
 | `contrib/prometheus/` | `python3 contrib/prometheus/test_exporter.py`, `test_monitoring.py`, `test_service.py` |
 | `tests/efficacy/` | `python3 tests/efficacy/test_efficacy.py` |
 | `README.md`, `docs/`, other guides | `make docs docs-check` (needs pandoc) |

@@ -99,7 +99,7 @@ cd nginx-$V
 ./configure --with-compat --add-dynamic-module=../mir4ge
 make modules
 mkdir -p /usr/lib/nginx/modules
-cp objs/ngx_http_mir4ge_module.so /usr/lib/nginx/modules/
+install -m 644 objs/ngx_http_mir4ge_module.so /usr/lib/nginx/modules/
 
 mkdir -p /etc/nginx/mir4ge
 cd ../mir4ge
@@ -115,7 +115,9 @@ is not certified: the keys come from nginx.org as well, so this finds a damaged
 or exchanged file, not a nginx.org that was taken over.
 
 **Build it again whenever nginx gets a new version number**, before
-restarting: nginx does not start with a module built for another one. The
+restarting: nginx does not start with a module built for another one
+([how](UPGRADING.md#put-a-new-module-in-place): the steps above are for a first
+installation, and would replace your settings and decoys). The
 bundled rules need PCRE. A build without it supports exact and prefix traps
 and 404 counting only: leave out regex traps, `mir4ge_ua` and `mir4ge_sig`.
 
@@ -124,6 +126,7 @@ start there. Then:
 
 ```nginx
 load_module modules/ngx_http_mir4ge_module.so;
+pcre_jit on;
 
 error_log /var/log/nginx/error.log warn;    # replaces the line that is there
 
@@ -191,9 +194,12 @@ included, and nginx warns about it. One request still adds up the points
 of its trap, User-Agent rule and signatures. A 10 MB zone holds about 80 000
 entries on a typical 64-bit build. Each client can have one score entry
 and one entry per active 404 counter in each mode. When the zone fills up,
-nginx evicts older entries, preferring those without an active ban: many
-addresses getting 404s push out the partial scores of others sooner, so
+nginx evicts older entries. Those without a ban should go first, but it only looks at
+the oldest 64: many addresses, each with a 404 or a few points, push out active
+bans too. Nobody is banned wrongly by that, a scanner only comes back sooner. So
 size the zone for your traffic. Scores and bans survive `nginx -s reload`.
+**Changing `ipv6_prefix` needs a restart**, or a new name for the zone: after a
+reload the old bans would count for other networks.
 
 ### mir4ge
 
@@ -262,6 +268,9 @@ They are looked at whole, so padding or extra headers in front of a payload
 do not hide it; nginx already limits their size
 (`large_client_header_buffers`). Every pattern runs with match limits, and
 one that hits them counts as no match and is not run again on that request.
+**Set `pcre_jit on;` before you write patterns of your own**, here or in a trap:
+without it one with `.*` in the middle can take a third of a second for one long
+request, and other visitors wait.
 
 The first matching rule counts. A request whose signature gets its client
 banned is refused, unless in a dry run. `name` (letters, digits, `.`, `_`, `-`, up
@@ -707,8 +716,12 @@ The event is `trap`, `ua`, `sig`, `notfound` or `blocked`. A request that
 carried a canary has `canary=yes` after `banned=`, before the fields the
 client wrote.
 
-Everything taken from the request is escaped (`\xHH`) and cut at 256 bytes,
-so requests cannot forge log lines or send escape sequences to your terminal.
+In these lines, everything taken from the request is escaped (`\xHH`) and cut at
+256 bytes. **The error log as a whole can still be forged:** nginx copies the path
+of a missing file into its own messages as it is, line breaks included, so anybody
+can add a line that looks like one of mir4ge's. Read it to find out what happened,
+and let programs act only on an access log with fixed fields: the JSON line under
+[Variables](#variables).
 
 ## Upgrading
 
@@ -773,7 +786,8 @@ Prepare the configuration before you restart nginx with the old module:
   missing pages a second, 50 at once) is caught only by traps and
   signatures.
 - Anyone can make a visitor's browser ask for a trap, with an `<img>` on
-  another site: that visitor's address is banned for `ban=`. Secret trap
+  another site, or in a comment on your own if users can post pictures by
+  address: that visitor's address is banned for `ban=`. Secret trap
   paths are in your public `robots.txt`. Whoever read the decoy can do the
   same with a canary or the breadcrumb: a link or an `<img>` with a token in
   its query string, a page that sends its full address as `Referer`

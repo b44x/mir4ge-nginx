@@ -25,9 +25,11 @@ security advisories of the repository, with steps to reproduce.
   other path.
 - **No blind spots, bounded work.** Signatures look at the whole query
   string and every header, so padding cannot hide a payload; nginx bounds
-  their size. Every pattern runs with match and memory limits, and one that
-  hits them is not run again on that request, so a costly regular
-  expression cannot stall a worker. The tarpit holds a bounded number of
+  their size. The shipped patterns take a millisecond at most. **Patterns of
+  your own need `pcre_jit on;`** in the main configuration: every pattern has
+  match and memory limits, but without the JIT they hold for each start
+  position alone, and one like `<.*x.*>` can keep a worker busy for a third of
+  a second per request. The tarpit holds a bounded number of
   requests per worker and lets them go within a second when nginx reloads
   or shuts down.
 - **Safe logs.** Request data is escaped and truncated before it is logged.
