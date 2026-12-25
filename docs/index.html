@@ -108,7 +108,7 @@
 curl -i http://127.0.0.1:8080/.env
 curl -i http://127.0.0.1:8080/</code></pre><button type="button">Copy</button></div>
       <p>The last request should wait 15–30 seconds, then end with an empty reply. Stop the container with <kbd>Ctrl+C</kbd>.</p>
-      <p>Before deploying, <a href="configuration.html#client-addresses">check the client IP behind your proxy</a> and test with <code>mir4ge_dry_run on;</code>. Tarpits hold connections open. <a href="configuration.html#known-limitations">Read the limitations ↗</a></p>
+      <p>Before deploying, <a href="configuration.html#client-addresses">check the client IP behind your proxy</a> and test with <code>mir4ge_dry_run on;</code>. Behind a reverse proxy, use <code>mir4ge_action deny;</code> in place of the tarpit: a proxy can take its dropped connections for a server that is down and <a href="configuration.html#behind-a-reverse-proxy-use-deny">refuse other visitors for a while</a>. <a href="configuration.html#known-limitations">Read the limitations ↗</a></p>
     </section>
   </main>
   <footer class="wrap"><span>mir4ge by <a href="https://github.com/b44x">Michell Hoduń</a></span><a href="https://github.com/b44x/mir4ge-nginx">GitHub ↗</a><a href="https://github.com/b44x/mir4ge-nginx/releases">Releases ↗</a><a href="https://github.com/b44x/mir4ge-nginx/security">Security ↗</a><a href="https://github.com/b44x/mir4ge-nginx/blob/main/LICENSE">BSD-2-Clause ↗</a></footer>

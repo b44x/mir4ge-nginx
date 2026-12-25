@@ -154,8 +154,10 @@ error log, then switch it off: [Keeping visitors in](#keeping-visitors-in) says
 what to look for. To watch it in Grafana, with alerts, see
 [`contrib/prometheus`](contrib/prometheus).
 
-> **Behind a load balancer or CDN?** Read [Client addresses](#client-addresses)
-> first. Without it you would ban your own proxy.
+> **Behind a reverse proxy, load balancer or CDN?** Read
+> [Client addresses](#client-addresses) first: without it you would ban your own
+> proxy. And [use `deny`](#behind-a-reverse-proxy-use-deny) in place of the tarpit
+> that `server.conf` sets, or one banned client may take the site away from others.
 
 ## How it works
 
@@ -357,15 +359,37 @@ a while, then drops the connection: to the scanner the site just looks
 slow and broken, and it wastes its time.
 
 Over HTTP/2, `close` and the end of the tarpit reset the request's stream,
-as `return 444` does, and leave the connection open: other clients on a
-shared connection, such as a CDN's or a proxy's, are not affected.
+as `return 444` does, and leave the connection open for the other requests on
+it.
 
-Behind a proxy that caps its connections to nginx (HAProxy `maxconn`, nginx
-`max_conns`), a request in the tarpit holds one of those slots: use `deny`
-there, or the tarpit lets scanners take them. A proxy may also send a request
-again when its connection was dropped (nginx: `proxy_next_upstream`). In a
-local test Traefik 3.8.2 sent every GET that ended in the tarpit twice, and
-each once with `deny`; it did not repeat POSTs.
+#### Behind a reverse proxy, use `deny`
+
+`tarpit` and `close` end a request without an answer. A proxy can take that for
+a server that is down, and send nobody there for a while:
+
+- **Other visitors can lose the site.** In a local test nginx 1.30.9, with its
+  default `max_fails` and `fail_timeout`, passed requests on to two servers with
+  mir4ge 0.1.9 and `server.conf`. A client banned on both sent six ordinary
+  requests at once, one time. Another client, asking once a second for 50
+  seconds, got 12 to 18 answers `502` in three runs; with `close`, 11 in each;
+  with `deny`, none. With only one server behind the proxy there were none
+  either: nginx does not take the last one out. This is one setup on one
+  machine. Other proxies were not tested for it: what yours does depends on how
+  it checks its servers and when it tries again.
+- **Slots.** Where the proxy caps its connections to nginx (HAProxy `maxconn`,
+  nginx `max_conns`), a request in the tarpit holds one of them.
+- **Repeats.** A proxy may send a request again when its connection was dropped
+  (nginx: `proxy_next_upstream`). In a local test Traefik 3.8.2 sent every GET
+  that ended in the tarpit twice, and each once with `deny`; it did not repeat
+  POSTs.
+
+`server.conf` sets the tarpit. In your copy, `mir4ge/server.conf`, change that
+line to `mir4ge_action deny;`, then `nginx -t` and reload. A second
+`mir4ge_action` next to the `include` does not work: nginx refuses it as a
+duplicate. With the Docker image, write the lines of the file into your `server`
+block instead of the `include`, as the
+[example](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
+does.
 
 A ban's 403 has no `Cache-Control`. If a CDN or a proxy in front caches answers,
 add `no-store` as the [examples](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
@@ -619,8 +643,8 @@ Behind a CDN or a load balancer:
 - `set_real_ip_from` lists the CDN's published ranges, kept up to date,
   at http or server level;
 - `mir4ge_action deny`: the tarpit and `close` hold or drop the proxy's
-  connections, not the scanner's, and the proxy may [repeat](#mir4ge_action)
-  what they drop;
+  connections, not the scanner's. The proxy may repeat what they drop, or take
+  nginx for down and [refuse other visitors](#behind-a-reverse-proxy-use-deny);
 - `mir4ge_allow` the proxy's own health checks if they ever ask for a
   trap path.
 

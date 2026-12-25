@@ -79,8 +79,9 @@ line `MIR4GE_IMAGE=...` in a file `.env` next to `compose.yaml` to keep it.
 
 Replace the `app` service with yours and set its port in `conf.d/site.conf`.
 Banned clients get a plain 403 (`mir4ge_action deny`). Keep that behind a proxy:
-the tarpit holds the proxy's connections, and a proxy may send a request again
-when the tarpit drops it. In a local test Traefik 3.8.2 sent every blocked GET
+the tarpit holds the proxy's connections, and when it drops them, a proxy may
+take nginx for down and [refuse other visitors](../README.md#behind-a-reverse-proxy-use-deny),
+or send the request again. In a local test Traefik 3.8.2 sent every blocked GET
 twice, and each once with `deny`; it did not repeat POSTs.
 
 The answers of mir4ge carry `Cache-Control: no-store`, so that a cache in front
