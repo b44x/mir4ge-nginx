@@ -15,8 +15,8 @@ its new requests in place of passing them to your application.**
   that open nothing. Whoever tries one of them later gives themselves away.
 - **A ban** covers the address in all nginx workers. The scanner gets a 403, or
   waits in a tarpit until its connection is dropped. How many points it takes,
-  and how long it lasts, is yours to set; as shipped, one trap is enough for an
-  hour. In a dry run nobody is refused, only logged.
+  and how long it lasts, is yours to set. You begin with a mode that only takes
+  notes ([detect](#detect-then-block)).
 
 Bursts of missing pages, attack payloads in URLs and headers, and scanner
 User-Agents count as well.
@@ -62,6 +62,9 @@ curl -i http://127.0.0.1:8080/        # hangs in the tarpit, then nothing
 ```
 
 You have banned yourself, for an hour: restart the container to get back in.
+(This is the strictest set of rules. On a site of your own you begin with
+[detect](#detect-then-block), which bans nobody, and `block` is ten minutes and a
+plain 403.)
 
 For a site of your own, take one of the [examples](examples). They start with
 `docker compose up -d`, begin with a dry run and keep their decoys. First stop
@@ -132,11 +135,10 @@ pcre_jit on;
 error_log /var/log/nginx/error.log warn;    # replaces the line that is there
 
 http {
-    include mir4ge/http.conf;
+    include mir4ge/modes.conf;
 
     server {
-        include mir4ge/server.conf;
-        # mir4ge_dry_run on;     # first day: only log, block nothing
+        include mir4ge/detect.conf;     # later: mir4ge/block.conf
         ...
     }
 }
@@ -150,15 +152,72 @@ says nothing about mir4ge. The access log still has the refused requests (403,
 `http.conf` adds the rule and the state of the ban. Which 404s started a ban
 is only ever in the error log, at `warn`.
 
-Run with `mir4ge_dry_run on` for a day, look at the `mir4ge:` lines in the
-error log, then switch it off: [Keeping visitors in](#keeping-visitors-in) says
-what to look for. To watch it in Grafana, with alerts, see
+To watch it in Grafana, with alerts, see
 [`contrib/prometheus`](contrib/prometheus).
+
+### Detect, then block
+
+| | `detect.conf` | `block.conf` |
+|---|---|---|
+| decoys | served | served |
+| who took them, who came back | in the log, with the rule | in the log; the rule until the ban starts |
+| a client that hits a trap | goes on as before | gets 403 for ten minutes |
+| your site | sees every request | does not see those of banned clients |
+| missing pages | logged when they come in bursts | not counted |
+
+Begin with `detect`. **mir4ge bans nobody in that mode**, however many points
+they collect, because it is a [dry run](#mir4ge_dry_run). That holds for every
+location that does not set `mir4ge_dry_run off` or a mode of its own.
+**Other programs still can.** One that reads mir4ge's lines and acts on them, such as
+fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for nginx only.
+
+**It hides nothing you really have.** Is there an `/api/.env` or a `backup.sql` in
+your site, nginx hands it out in `detect`, as it did before. Look for such files
+first, mir4ge or not:
+
+```sh
+find /var/www -maxdepth 5 \( -name '.env*' -o -name .git -o -name '*.sql*' -o -name '*.bak' -o -name '*.key' \)
+```
+
+After some days, look at who was noted:
+
+```sh
+grep -hE 'mir4ge: (trap|ua|sig) ' /var/log/nginx/error.log
+zgrep -hE 'mir4ge: (trap|ua|sig) ' /var/log/nginx/*error.log*     # older ones too
+```
+
+A site with an `error_log` of its own has them there. In `block`, each of these
+lines counts its `score`, and 10 points ban the address. Is there somebody in
+them who only used your site? [Keeping visitors in](#keeping-visitors-in) says
+what to do. Then write `block` in place of `detect`, `nginx -t` and reload. What
+`detect` noted does not count there: everybody starts without points, except
+who was banned in `block` less than ten minutes ago.
+
+`nginx -t` warns that no rule bans on its own in the zone `mir4ge_detect`. That
+is meant.
+
+`http.conf` with `server.conf`, the set of earlier versions (tarpit, an hour,
+missing pages count), stays as it is. Moving over is up to you: put `modes.conf`
+in place of `http.conf`, then change one server after the other.
+
+A mode of your own, say for each customer, so that a ban on one site leaves
+the others open:
+
+```nginx
+# in http
+mir4ge_zone zone=customer1:5m threshold=10 ban=5m window=10m;
+
+# in that server, in place of detect.conf or block.conf
+mir4ge zone=customer1;
+mir4ge_action deny;
+include mir4ge/ruleset.conf;
+```
 
 > **Behind a reverse proxy, load balancer or CDN?** Read
 > [Client addresses](#client-addresses) first: without it you would ban your own
-> proxy. And [use `deny`](#behind-a-reverse-proxy-use-deny) in place of the tarpit
-> that `server.conf` sets, or one banned client may take the site away from others.
+> proxy. `block` answers with a plain 403, as it should there. `server.conf` sets the
+> tarpit: [use `deny`](#behind-a-reverse-proxy-use-deny) in its place, or one banned
+> client may take the site away from others.
 
 ## How it works
 
@@ -336,6 +395,10 @@ allowlist in effect at `@app` determines whether an existing ban applies.
 If `@app` enforces the ban and the client is absent from its list, nginx
 applies the target's `mir4ge_action` (403 with the default `deny`).
 The redirect does not score the request again.
+
+**A list replaces the outer one.** A server with a `mir4ge_allow` of its own does
+not see those in `http`, nor a location those of its server, and nginx does not
+warn. Repeat them.
 
 There is no unban command. To restore access, allow the client in each
 relevant location and reload nginx. The ban stays in the zone until it
@@ -590,7 +653,9 @@ look different from a real site:
   `ADMIN_PATH` or `DJANGO_ADMIN_URL`) that nothing else names, and
   `local/breadcrumbs.conf` traps it (`trap:breadcrumb`, score 1000):
   whoever asks for it read the decoy and acted on it, perhaps from another
-  address than the one that read it. Rewritten from `fake/env.txt` on every
+  address than the one that read it. While an address is banned, its hit on the
+  breadcrumb is logged as any refused request, without the rule (a canary still
+  has `canary=yes`): to watch for this, use [detect](https://github.com/b44x/mir4ge-nginx#detect-then-block). Rewritten from `fake/env.txt` on every
   run; the trap is that path and what is under it, not every path it
   begins, and a value without a letter and a digit or shorter than 8
   characters (`/v2`, `/admin`) gets no trap. Never put a real path there.
@@ -667,6 +732,12 @@ real_ip_recursive on;
 If `set_real_ip_from` trusts everybody, any client can claim any address:
 dodge bans, pose as an allowed address, or get somebody else banned.
 
+**In a container, Docker may be such a proxy.** With Docker Desktop, rootless Docker
+or IPv6 without an IPv6 network all visitors come from one address of Docker's. One
+scanner then closes the site to everybody. Include `mir4ge/block-docker.conf` and
+not `block.conf`, add `mir4ge/allow-private.conf` to every location that has a
+`mir4ge_allow` of its own, and [look who is who](https://github.com/b44x/mir4ge-nginx/tree/main/examples#before-you-write-block-docker).
+
 Behind a CDN or a load balancer:
 
 - `set_real_ip_from` lists the CDN's published ranges, kept up to date,
@@ -683,12 +754,14 @@ mir4ge bans addresses, not people: a visitor can be banned for what their
 browser was made to ask for, or for what somebody else behind the same
 address did. What is on depends on how you set it up:
 
-| | the module alone | quick start (`conf/`) |
-|---|---|---|
-| ban | `ban=1h`, `threshold=10` | the same |
-| banned clients get | 403 (`deny`) | the tarpit |
-| 404 counter | off | `mir4ge_notfound 50/10s score=5` |
-| traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s secret traps and canaries |
+| | the module alone | `server.conf`, the Docker image | `block.conf` |
+|---|---|---|---|
+| ban | `ban=1h`, `threshold=10` | the same | `ban=10m`, `threshold=10` |
+| banned clients get | 403 (`deny`) | the tarpit | 403 |
+| 404 counter | off | `mir4ge_notfound 50/10s score=5` | off |
+| traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s secret traps and canaries | the same |
+
+`detect.conf` has the same rules and bans nobody.
 
 **Start with a dry run.** Where it is on, nobody is refused, and the error log
 says who would have been banned, and why:
@@ -704,6 +777,9 @@ server {
 grep -E 'mir4ge: (trap|ua|sig|notfound) .* banned=yes dry_run=on' /var/log/nginx/error.log
 ```
 
+(In `detect.conf` nobody reaches the threshold, so look for `mir4ge: ` alone, as
+[above](https://github.com/b44x/mir4ge-nginx#detect-then-block).)
+
 These lines are written at `warn`: the error log lacks them unless `error_log`
 names that level or a lower one (`error_log /var/log/nginx/error.log warn;`;
 without a level it is `error`). An access log with the mir4ge
@@ -717,11 +793,13 @@ requests an internal redirect or a subrequest takes there from a location in
 dry run: a client banned in that zone is refused
 ([details](#mir4ge_dry_run)). For a pure observation, leave no such location.
 
-**A shorter ban** gives a wrongly banned address its access back sooner. In
-`mir4ge/http.conf`:
+**A shorter ban** gives a wrongly banned address its access back sooner. Edit the
+`ban=` of your zone: in `mir4ge/modes.conf` for `block.conf`, in `mir4ge/http.conf`
+for `server.conf`. With Docker, where these files are in the image, make
+[a mode of your own](https://github.com/b44x/mir4ge-nginx#detect-then-block) in your `conf.d` instead:
 
 ```nginx
-mir4ge_zone zone=mir4ge:10m threshold=10 ban=5m window=10m;
+mir4ge_zone zone=mine:10m threshold=10 ban=5m window=10m;
 ```
 
 Scanners get it back sooner too. After each ban, a scanner that is still
@@ -729,6 +807,12 @@ there reaches your application again until its next trap, signature or 404
 burst: with `ban=5m` that can be twelve times an hour, with `ban=1h` once.
 How many requests that is depends on its speed and on how soon it hits
 something. After a reload, bans that had started keep their old end.
+
+**Files you offer yourself.** Some sites really have a trap's name at the top:
+`/docker-compose.yml` or `/Dockerfile` to download, `/composer.json`, `/backup.zip`,
+a page called `/shell` or `/vpns/`, a WebDAV share that begins at `/`. Whoever fetches it is noted, or banned in
+`block`. `detect` shows this before anybody is refused. Then turn mir4ge off for
+that one path: `location = /docker-compose.yml { mir4ge off; }`.
 
 **Missing files of your own**, such as old galleries or images users deleted,
 count as 404s like a scanner's guesses. Turn the counter off where they are,

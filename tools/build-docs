@@ -10,7 +10,9 @@ from docs.benchmarks import generate
 
 root = Path(__file__).resolve().parents[1]
 output = root / "docs/configuration.html"
-files = ("examples/nginx.conf", "conf/http.conf", "conf/server.conf", "examples/static-site.conf")
+files = ("examples/nginx.conf", "conf/modes.conf", "conf/detect.conf", "conf/block.conf",
+         "conf/block-docker.conf", "conf/allow-private.conf", "conf/ruleset.conf",
+         "conf/http.conf", "conf/server.conf", "examples/static-site.conf")
 escape = html.escape
 
 

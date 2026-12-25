@@ -46,6 +46,16 @@ using, and its workers crash at once. The README said `cp` until 0.1.8. Here the
 file is written beside the old one and then takes its name, so nginx goes on with
 the old one until the restart.
 
+## To 0.2.0
+
+The module is the one of 0.1.10, so a reload is enough. From an older version, do what
+[0.1.10](#to-0110) and [0.1.9](#to-019) ask for first: these can need a restart. Nothing of what you have
+changes by itself: `http.conf` with `server.conf` stays as it is.
+
+New, if you want them, are the [modes](README.md#detect-then-block): copy `modes.conf`,
+`detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
+`ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`. The Docker image has them.
+
 ## To 0.1.10
 
 Nothing in your configuration has to change, and no default does.
