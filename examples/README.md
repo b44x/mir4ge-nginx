@@ -143,6 +143,10 @@ first scanner gets everybody banned.
 
 ### A CDN in front of it
 
+**An address of your CDN says that a request came through the CDN. It does not say
+through whose account.** Other customers of the CDN use the same addresses, so what is
+below keeps your visitors apart from each other; it does not keep strangers out.
+
 client → CDN → load balancer → nginx with mir4ge: now `X-Forwarded-For` reads
 `client, CDN`, and with the load balancer alone in `set_real_ip_from`, mir4ge would
 take a server of the CDN for the client and **ban everybody who comes through it**.
@@ -157,9 +161,9 @@ take a server of the CDN for the client and **ban everybody who comes through it
 3. Look whether each of the two on the way **adds** the address it sees to
    `X-Forwarded-For`. Then it does no harm when a client sends such a header itself,
    or goes to the load balancer without the CDN: the last address that is none of these
-   counts, and that is the one it really came from. The exception: who can send requests
-   from the CDN's own addresses, such as a program another customer runs there, can write
-   any address. If your CDN offers a certificate or a secret to prove that a request came
+   counts, and that is the one it really came from. The exception is the one above: a
+   program that another customer runs at the CDN can send you any header, and so any
+   address. If your CDN offers a certificate or a secret to prove that a request came
    through your account, let the load balancer ask for it.
 4. Do not use a header of the CDN alone, such as `CF-Connecting-IP`, unless your load
    balancer lets in nobody but the CDN. Anybody else could write it.
