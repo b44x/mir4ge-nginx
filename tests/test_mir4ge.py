@@ -3458,6 +3458,28 @@ http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip
                     for s in held:
                         s.close()
 
+    def test_another_ipv6_prefix_needs_another_zone(self):
+        conf = """
+    mir4ge_zone zone=%s:64k ban=1h ipv6_prefix=%d;
+    server { listen 127.0.0.1:18994; mir4ge zone=%s; mir4ge_action deny; mir4ge_trap /.git/; root html;
+             try_files /plainfile =404; }
+"""
+        bad, other, free = "2001:db8:5::1", "2001:db8:6:9::1", "2001:db8:5:77::1"
+        look = lambda: [request(18994, "/", ip)[0] for ip in (bad, other, free)]
+        with self.nginx(conf % ("z", 64, "z")):
+            for ip in (bad, other):
+                request(18994, "/.git/x", ip)
+            self.assertEqual(look(), [403, 403, 200])
+            self.reload(conf % ("z", 64, "z"))
+            self.assertEqual(look(), [403, 403, 200])
+            self.reload(conf % ("z", 48, "z"), works=False)
+            self.assertEqual(look(), [403, 403, 200])
+            self.assertIn("has ipv6_prefix=48 while previously it had 64", slurp(os.path.join(self.prefix, "logs/error.log")))
+            self.reload(conf % ("y", 48, "y"))              # a new name: a new start
+            self.assertEqual(look(), [200, 200, 200])
+            request(18994, "/.git/x", bad)
+            self.assertEqual(look(), [403, 200, 403])       # one /48 now
+
 
 class LogProblems(unittest.TestCase):
     """What counts as a sanitizer report of mir4ge's."""

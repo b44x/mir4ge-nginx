@@ -2413,6 +2413,20 @@ ngx_http_mir4ge_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     zone = shm_zone->data;
 
     if (ozone) {
+        /*
+         * Entries hold the masked address only: read with another prefix,
+         * the ban of one network would be that of another.
+         */
+
+        if (ozone->ipv6_prefix != zone->ipv6_prefix) {
+            ngx_log_error(NGX_LOG_EMERG, shm_zone->shm.log, 0,
+                          "mir4ge_zone \"%V\" has ipv6_prefix=%ui while "
+                          "previously it had %ui: give it another name or "
+                          "restart nginx", &shm_zone->shm.name,
+                          zone->ipv6_prefix, ozone->ipv6_prefix);
+            return NGX_ERROR;
+        }
+
         /* reload: keep the scores and bans gathered so far */
         zone->sh = ozone->sh;
         zone->shpool = ozone->shpool;

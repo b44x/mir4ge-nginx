@@ -205,8 +205,10 @@ early, even while a ban that is over is still in it. Nobody is banned wrongly by
 that, a scanner only comes back sooner. Size the zone for your traffic.
 
 Scores and bans survive `nginx -s reload`.
-**Changing `ipv6_prefix` needs a restart**, or a new name for the zone: after a
-reload the old bans would count for other networks.
+**Changing `ipv6_prefix` needs a restart**, or a new name for the zone: the old bans
+would count for other networks. nginx refuses such a reload and goes on with the
+configuration it has. `nginx -t` does not notice, so look into the error log after
+the reload.
 
 ### mir4ge
 
