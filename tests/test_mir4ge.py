@@ -3273,6 +3273,131 @@ class Init(unittest.TestCase):
                          + "".join("Disallow: %s\n" % p for p in traps()))
 
 
+class Zones(unittest.TestCase):
+    """Bans in a zone that is full, tarpits of clients that left, and what a
+    reload may change.  Each case has an nginx of its own."""
+
+    HEAD = """
+load_module %s;
+daemon off; worker_processes 1; error_log logs/error.log info; pid logs/z.pid;
+events { worker_connections 1024; }
+http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;
+%s
+}
+"""
+
+    def write(self, http):
+        with open(os.path.join(self.prefix, "conf/z.conf"), "w") as f:
+            f.write(self.HEAD % (MODULE, http))
+
+    @contextlib.contextmanager
+    def nginx(self, http):
+        self.prefix = make_prefix()
+        self.proc = None
+        try:
+            self.start(http)
+            yield
+        finally:
+            if self.proc:
+                self.stop()
+            shutil.rmtree(self.prefix, True)
+
+    def start(self, http, port=18994):
+        self.write(http)
+        with open(os.path.join(self.prefix, "logs/stderr.log"), "wb") as err:
+            self.proc = subprocess.Popen([NGINX, "-p", self.prefix, "-c", "conf/z.conf"], stderr=err)
+        deadline = time.time() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                return
+            except OSError:
+                self.assertLess(time.time(), deadline)
+                self.assertIsNone(self.proc.poll(), slurp(os.path.join(self.prefix, "logs/stderr.log")))
+                time.sleep(0.1)
+
+    def stop(self):
+        self.proc.send_signal(signal.SIGQUIT)
+        try:
+            self.proc.wait(15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        logs = slurp(os.path.join(self.prefix, "logs/stderr.log")) + slurp(os.path.join(self.prefix, "logs/error.log"))
+        logs = "\n".join(l for l in logs.split("\n") if "has ipv6_prefix=" not in l)
+        self.assertEqual(log_problems(logs), [], [l for l in logs.split("\n") if "[emerg]" in l])
+
+    def workers(self):
+        with open("/proc/%d/task/%d/children" % (self.proc.pid, self.proc.pid)) as f:
+            return set(f.read().split())
+
+    def reload(self, http, works=True):
+        before = self.workers()
+        self.write(http)
+        self.proc.send_signal(signal.SIGHUP)
+        if not works:
+            time.sleep(1.5)
+            self.assertEqual(self.workers(), before)
+            return
+        deadline = time.time() + 15
+        while self.workers() & before or not self.workers():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.1)
+
+    def many(self, path, addresses):
+        conn = http.client.HTTPConnection("127.0.0.1", 18994, timeout=20)
+        for ip in addresses:
+            conn.request("GET", path, headers={"X-Forwarded-For": ip})
+            conn.getresponse().read()
+        conn.close()
+
+    FULL = """
+    mir4ge_zone zone=z:64k threshold=10 ban=%s window=10m;
+    server { listen 127.0.0.1:18994;
+        location / { mir4ge zone=z; mir4ge_action deny; mir4ge_trap /.git/; mir4ge_trap /five score=5;
+                     mir4ge_notfound 50/10s score=1; root html; try_files /none =404; } }
+    server { listen 127.0.0.1:18995; mir4ge zone=z; mir4ge_action deny; root html; try_files /plainfile =404; }
+"""
+
+    def banned(self, addresses):
+        return sum(request(18995, "/", ip)[0] == 403 for ip in addresses)
+
+    @staticmethod
+    def net(n, count):
+        return ["10.%d.%d.%d" % (n, i >> 8, i & 255) for i in range(count)]
+
+    def test_a_crowd_does_not_push_bans_out(self):
+        bans = self.net(1, 150)
+        for path in ("/none", "/five"):
+            with self.subTest(path=path):
+                with self.nginx(self.FULL % "1h"):
+                    self.many("/.git/x", bans)
+                    self.assertEqual(self.banned(bans), 150)
+                    self.many(path, self.net(2, 3000))
+                    self.assertEqual(self.banned(bans), 150)
+
+    def test_bans_of_two_lengths(self):
+        """after a reload with another "ban=": those that are over go, wherever
+        they are"""
+        long, short = self.net(1, 150), self.net(3, 200)
+        for first, second in (("1h", "1s"), ("1s", "1h")):
+            with self.subTest(first=first):
+                with self.nginx(self.FULL % first):
+                    self.many("/.git/x", long if first == "1h" else short)
+                    self.reload(self.FULL % second)
+                    self.many("/.git/x", short if first == "1h" else long)
+                    time.sleep(2.1)
+                    self.many("/.git/x", self.net(4, 100))
+                    self.assertEqual(self.banned(long), 150)
+
+    def test_a_zone_full_of_bans_takes_new_ones(self):
+        with self.nginx(self.FULL % "1h"):
+            self.many("/.git/x", self.net(1, 3000))
+            last = self.net(5, 20)
+            self.many("/.git/x", last)
+            self.assertEqual(self.banned(last), 20)
+
+
 class LogProblems(unittest.TestCase):
     """What counts as a sanitizer report of mir4ge's."""
 

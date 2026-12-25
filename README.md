@@ -194,10 +194,17 @@ included, and nginx warns about it. One request still adds up the points
 of its trap, User-Agent rule and signatures. A 10 MB zone holds about 80 000
 entries on a typical 64-bit build. Each client can have one score entry
 and one entry per active 404 counter in each mode. When the zone fills up,
-nginx evicts older entries. Those without a ban should go first, but it only looks at
-the oldest 64: many addresses, each with a 404 or a few points, push out active
-bans too. Nobody is banned wrongly by that, a scanner only comes back sooner. So
-size the zone for your traffic. Scores and bans survive `nginx -s reload`.
+nginx lets older entries go, those without a ban first: many addresses, each with a
+404 or a few points, do not push out active bans.
+
+**When nothing but bans is left, any new entry takes the place of one:** a new ban,
+but also the first points of a client, or its first 404. nginx looks at 64 bans then.
+Those that are over go; if none of the 64 is, the one of them that ends first goes,
+though it is still active. So in a zone full of bans a single 404 can end a ban
+early, even while a ban that is over is still in it. Nobody is banned wrongly by
+that, a scanner only comes back sooner. Size the zone for your traffic.
+
+Scores and bans survive `nginx -s reload`.
 **Changing `ipv6_prefix` needs a restart**, or a new name for the zone: after a
 reload the old bans would count for other networks.
 
