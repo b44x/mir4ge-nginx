@@ -3397,6 +3397,41 @@ http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip
             self.many("/.git/x", last)
             self.assertEqual(self.banned(last), 20)
 
+    def test_error_pages_with_another_status(self):
+        """refused is refused, and the application does not see it"""
+        # what "error_page 404 ... @app" makes of a missing page and of a trap,
+        # and whether the application is asked about the trap
+        want = {"=200": (200, 200, True), "=302": (302, 302, True), "": (404, 404, True), "=": (200, 404, False)}
+        for status, protocol in itertools.product(want, ("1.1", "2") if HTTP2 else ("1.1",)):
+            with self.subTest(status=status, protocol=protocol):
+                missing, trap, asked = want[status]
+                with self.nginx("""
+    log_format app '$request_uri';
+    mir4ge_zone zone=z:64k;
+    server { listen 127.0.0.1:18994; %s mir4ge zone=z; mir4ge_action deny; mir4ge_trap /.git/; mir4ge_sig jndi;
+        error_page 404 %s @app; location @app { proxy_pass http://127.0.0.1:18995; }
+        location ~ /\\. { return 404; } location / { root html; } }
+    server { listen 127.0.0.1:18995; access_log logs/app.log app; root html; try_files /plainfile =404; }
+""" % ("http2 on;" if protocol == "2" else "", status)):
+                    def ask(path, ip):
+                        if protocol == "1.1":
+                            r = request(18994, path, ip)
+                        else:
+                            with H2(18994) as c:
+                                r = c.get(path, ip)
+                        self.assertGreater(len(r[2]), 0, path)          # never without an answer
+                        return r[0]
+                    self.assertEqual(ask("/.none", "10.9.0.1"), missing)
+                    self.assertEqual(ask("/.git/a", "10.9.0.2"), trap)
+                    self.assertEqual(ask("/.git/a?x=jndi", "10.9.0.3"), 404)
+                    self.assertEqual(ask("/.last", "10.9.0.4"), missing)
+                    # the requests before and after are in the log: it is no accident
+                    # that the refused one is not
+                    log, deadline = os.path.join(self.prefix, "logs/app.log"), time.time() + 5
+                    while "/.last" not in slurp(log) and time.time() < deadline:
+                        time.sleep(0.05)
+                    self.assertEqual(slurp(log).split(), ["/.none"] + ["/.git/a"] * asked + ["/.last"])
+
 
 class LogProblems(unittest.TestCase):
     """What counts as a sanitizer report of mir4ge's."""

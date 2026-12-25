@@ -833,7 +833,11 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
             if (ctx->refuse && r->content_handler) {
                 r->error_page = 1;
-                return (ngx_int_t) r->err_status;     /* 4xx or 5xx */
+
+                /* "error_page 404 =200 @app": not a status to refuse with */
+                return (r->err_status >= NGX_HTTP_BAD_REQUEST)
+                       ? (ngx_int_t) r->err_status
+                       : (ngx_int_t) ctx->refuse;
             }
 
             return NGX_DECLINED;
