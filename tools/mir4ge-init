@@ -33,7 +33,8 @@
 #       Rewritten on every run, like canaries.conf
 #   local/robots.txt
 #       those paths as "Disallow": polite crawlers stay away, while scanners
-#       and AI agents read robots.txt and go exactly there
+#       and AI agents read robots.txt and go exactly there.  Twice: Google's
+#       crawler for ads does not feel addressed by "User-agent: *"
 #   local/hidden-links.html
 #       invisible links to the same paths, for crawlers that follow links:
 #       paste them into your pages, before </body>
@@ -277,6 +278,23 @@ stamp() {   # stamp FILE: modified 20 to 400 days ago
 }
 
 
+# What local/robots.txt says.  Google's crawlers for ads (AdsBot) obey only a
+# group that names them, and a group that names somebody replaces "*" for them.
+# So they have one of their own, with nothing in it but the trap paths: next to
+# "*" they would also get what the owner adds there, and leave the pages his ads
+# lead to.
+robots_lines() {
+    echo "User-agent: *"
+    for p in $paths; do echo "Disallow: $p"; done
+    [ "${1:-}" = "*" ] || {
+        echo
+        echo "User-agent: AdsBot-Google"
+        echo "User-agent: AdsBot-Google-Mobile"
+        for p in $paths; do echo "Disallow: $p"; done
+    }
+}
+
+
 # --- decoys -------------------------------------------------------------------
 
 generate() {
@@ -413,12 +431,7 @@ done
     done
 } > "$(tmp "$LOCAL/secret-traps.conf")"
 
-{
-    echo "User-agent: *"
-    for p in $paths; do
-        echo "Disallow: $p"
-    done
-} > "$(tmp "$LOCAL/robots.txt")"
+robots_lines > "$(tmp "$LOCAL/robots.txt")"
 
 {
     for p in $paths; do
@@ -444,7 +457,10 @@ done
 # The trap paths go into EVERY group of the file, right after its
 # User-agent lines: a crawler obeys only the most specific group that names
 # it, so a "User-agent: Googlebot" group without them would let Googlebot
-# follow a hidden link into a trap and get banned.  Lines carry no marker
+# follow a hidden link into a trap and get banned.  Whom no group reaches gets
+# one at the end: "*" where the file names only some crawlers, and AdsBot, which
+# does not feel addressed by "*".  They were free to go everywhere before, and
+# still are, but for the traps.  Lines carry no marker
 # (robots.txt is public); lines from earlier runs are recognized by their
 # paths, listed in local/robots-paths.
 
@@ -456,7 +472,14 @@ merge_robots() {
         function emit(  i) {
             for (i = 1; i <= n; i++) print "Disallow: " C[i] eol
         }
+        # the crawler a User-agent line names, without a version
+        function agent(s) {
+            sub(/^[^:]*:[ \t]*/, "", s)
+            if (match(s, /^[a-z_-]+/)) return substr(s, 1, RLENGTH)
+            return s
+        }
         BEGIN {
+            ads = split("AdsBot-Google AdsBot-Google-Mobile", A, " ")
             n = split(cur, C, " ")
             m = split(old, O, " ")
             # with or without the final "/", as 0.1.3 wrote them too
@@ -479,11 +502,17 @@ merge_robots() {
                 p = t
                 sub(/^[^:]*:[ \t]*/, "", p)
                 sub(/[ \t]+$/, "", p)
-                if (p in H) next
+                if (p in H) {
+                    # also of a group with nothing else in it: its lines stay
+                    # its own, and do not go to the group behind it
+                    if (ua) { emit(); ua = 0 }
+                    next
+                }
             }
 
             if (l ~ /^[ \t]*user-agent[ \t]*:/) {
-                ua = 1; seen = 1
+                ua = 1
+                named[agent(l)] = 1
                 print line
                 next
             }
@@ -498,13 +527,21 @@ merge_robots() {
             print line
         }
         END {
-            if (!seen) {
+            if (ua) emit()
+            # a file that names only some crawlers says nothing to the others
+            if (!("*" in named)) {
                 if (NR) print eol
                 print "User-agent: *" eol
                 emit()
-            } else if (ua) {
-                emit()
             }
+            # who names AdsBot-Google may mean the mobile one, too: a group of
+            # its own would free it from rules the owner wrote
+            for (i = 1; i <= ads; i++) {
+                if (tolower(A[i]) in named || tolower(A[1]) in named) continue
+                if (!more++) print eol
+                print "User-agent: " A[i] eol
+            }
+            if (more) emit()
         }
     ' "$ROBOTS" > "$LOCAL/robots.merged"
 
@@ -528,6 +565,15 @@ upgrade_secret_traps() {
     sed "s|$_old|mir4ge_trap \\1 score=1000 name=secret;|" \
         "$LOCAL/secret-traps.conf" > "$(tmp "$LOCAL/secret-traps.conf")"
     echo "mir4ge-init: secret traps now ban at once, named trap:secret"
+}
+
+# local/robots.txt as mir4ge-init wrote it before 0.1.10, without a line for
+# AdsBot.  One that somebody changed is left as it is.
+upgrade_robots() {
+    [ -n "$paths" ] && [ -f "$LOCAL/robots.txt" ] \
+        && [ "$(cat "$LOCAL/robots.txt")" = "$(robots_lines "*")" ] || return 0
+    robots_lines > "$(tmp "$LOCAL/robots.txt")"
+    echo "mir4ge-init: $LOCAL/robots.txt now names Google's AdsBot, too"
 }
 
 # .git/HEAD names the branch .git/config does
@@ -611,6 +657,7 @@ else
         for p in $paths; do echo "$p"; done > "$(tmp "$LOCAL/robots-paths")"
     fi
     upgrade_secret_traps
+    upgrade_robots
     git_head "$DIR/fake/git-config.txt"
     canaries "$DIR/fake/env.txt"
     breadcrumbs "$DIR/fake/env.txt"
