@@ -508,17 +508,19 @@ access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
 
 `upstream` tells the requests mir4ge let through to the application from
 those nginx answered itself. A failed connection counts as 1: it says
-nginx tried, not that the application ran. `upstream_status` is what the
-application answered, empty when it was not asked, and more than one status
-(`502, 200`) when nginx tried more than one server. **A trap with the status 200
-is not a leak by itself:** without an `upstream_status` it is a decoy or a file of
-yours, with one your application answered, maybe with the page it has for
-every address.
+nginx tried, not that the application ran.
+
+`upstream_status` has the status of each attempt to pass the request on
+(`502, 200`), and is empty when there was none. **It does not prove that your
+application answered:** it can be a `502` when nginx could not even select a
+server. To know, pass the id on with `proxy_set_header X-Request-ID $request_id;`,
+let your application log it, and look for the same `request_id` in both logs.
+
+**A trap with the status 200 is not a leak by itself.** It can be a decoy, a file of
+yours, or the page your application has for every address: look what was sent.
 
 `server_name` is the first name of the `server` block in your configuration, not
-what the client asked for. `request_id` is made by nginx, new for each request. With
-`proxy_set_header X-Request-ID $request_id;` your application can log it too, and
-you find the same request in both.
+what the client asked for. `request_id` is made by nginx, new for each request.
 
 `rule` is the pattern of a rule without a name; the traps `mir4ge-init` writes
 are named `secret` and `breadcrumb`. A request that is refused because of an earlier
