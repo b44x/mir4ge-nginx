@@ -2,6 +2,7 @@
 
 IMAGE      ?= mir4ge
 TEST_IMAGE ?= mir4ge-test
+PCRE1_IMAGE ?= mir4ge-test-pcre1
 FUZZ_IMAGE ?= mir4ge-fuzz
 FUZZ_TIME  ?= 60
 SMOKE_PORT ?= 18888
@@ -13,7 +14,7 @@ BUILD_ARGS := $(if $(NGINX),--build-arg NGINX_VERSION=$(NGINX) --build-arg NGINX
 # mir4ge, and only those
 PRUNE = docker image prune -f --filter label=$(1) >/dev/null
 
-.PHONY: test fuzz release smoke examples clean
+.PHONY: test test-pcre1 fuzz release smoke examples clean
 
 ## build nginx + mir4ge with ASan/UBSan and run the test suite
 test:
@@ -24,6 +25,16 @@ test:
 	    --with-compat --add-dynamic-module=/build/mir4ge >/dev/null && \
 	  make modules CC="cc -Wconversion -Wshadow"'
 	docker run --rm $(TEST_IMAGE)
+
+## the same suite with an nginx built with the old PCRE (libpcre.so.3)
+test-pcre1:
+	docker build $(BUILD_ARGS) --build-arg TEST_DEBIAN=bookworm-slim \
+	  --build-arg PCRE_PACKAGE=libpcre3-dev \
+	  --build-arg PCRE_OPTIONS="--without-pcre2 --with-pcre-jit" \
+	  --target test -t $(PCRE1_IMAGE) .
+	$(call PRUNE,mir4ge.build=test)
+	docker run --rm $(PCRE1_IMAGE) sh -ec 'ldd $$NGINX_BIN | grep -F libpcre.so.3'
+	docker run --rm $(PCRE1_IMAGE)
 
 ## libFuzzer with ASan/UBSan: request handling and the shared zone,
 ## FUZZ_TIME seconds each; a crash prints the input that caused it
@@ -70,7 +81,7 @@ smoke: release
 
 clean:
 	-docker rm -f mir4ge-smoke
-	-docker rmi $(IMAGE) $(TEST_IMAGE) $(FUZZ_IMAGE)
+	-docker rmi $(IMAGE) $(TEST_IMAGE) $(PCRE1_IMAGE) $(FUZZ_IMAGE)
 
 .PHONY: docs docs-check
 ## regenerate or verify the GitHub Pages reference and benchmarks
