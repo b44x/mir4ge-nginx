@@ -1433,6 +1433,14 @@ def readme_line(status, ban="none", http=404, canary="-", upstream=0):
                        "canary": canary, "upstream": upstream}) + "\n"
 
 
+def full_line(status, rule="", **more):
+    """The same with the fields it has since 0.1.10."""
+    rec = json.loads(readme_line(status, **more))
+    rec.update(mechanism=rule.split(":")[0], request_id="%032x" % random.getrandbits(128),
+               server_name="shop.example", rule=rule, upstream_status="502, 200" if rec["upstream"] else "")
+    return json.dumps(rec) + "\n"
+
+
 # What the module writes for each kind of request in each mode (from the
 # status table of ngx_http_mir4ge_module.c): the profile, not the parser, is
 # the ground truth of the mode.
@@ -1522,6 +1530,45 @@ class Modes(unittest.TestCase):
         self.assertEqual(get(m, "mir4ge_notfound_ban_starts_complete", site="r"), 0)
         m = metrics(["--log", f"r={p}", "--mode", "r=enforce"])
         self.assertEqual(get(m, "mir4ge_events_total", site="r", mode="enforce", event="scored"), 1)
+
+    def test_the_fields_are_those_of_the_readme(self):
+        """what is copied, what the module's tests log with, what is read here"""
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        def written(name):
+            with open(os.path.join(root, name)) as f:
+                text = re.search(r"log_format mir4ge_json escape=json(.*?);\n", f.read(), re.S)[1]
+            return "".join(re.findall(r"'(.*)'", text))
+        self.assertEqual(written("README.md"), written("tests/nginx.conf"))
+        fields = re.findall(r'"(\w+)":', written("README.md"))
+        self.assertEqual(sorted(json.loads(full_line("trap", "trap:/.env"))), sorted(fields))
+        # the new ones are at the end: whoever reads by place finds the others where they were
+        self.assertEqual(fields[-4:], ["request_id", "server_name", "rule", "upstream_status"])
+
+    def test_the_fields_of_0_1_10_change_no_count(self):
+        """old lines, new lines, and one file with both, as after an update"""
+        kinds = [("trap", dict(ban="new"), "trap:/.env"), ("ban", dict(ban="active", http=403), ""),
+                 ("scored", dict(canary="1"), "sig:canary"), ("dry_trap", dict(http=200, upstream=1), 'trap:^/a(b|\\"c)$'),
+                 ("scored", {}, "ua:mode"), ("dry_ban", dict(http=200, upstream=1), "")]
+        new = [full_line(s, rule, **k) for s, k, rule in kinds * 5]
+        old = []
+        for text in new:                            # as 0.1.9 writes them
+            rec = json.loads(text)
+            for name in ("request_id", "server_name", "rule", "upstream_status"):
+                del rec[name]
+            old.append(json.dumps(rec) + "\n")
+
+        def counts(lines):
+            m = metrics(["--log", "s=" + self.log("s.json", lines), "--detections", "s=access"])
+            return {k: v for k, v in m.items() if not re.search("seconds|bytes|_time|timestamp", k[0])}
+        want = counts(old)
+        self.assertEqual(get(want, "mir4ge_detections_total", site="s", mode="enforce", mechanism="trap",
+                             ban_started="yes"), 5)
+        self.assertEqual(counts(new), want)
+        self.assertEqual(counts(old[:11] + new[11:]), want)
+        # and none of them becomes a label
+        self.assertNotRegex(" ".join(labels for _, labels in counts(new)),
+                            "request_id|server_name|rule=|upstream|shop.example|[0-9a-f]{32}")
 
     def test_own_field_mapping(self):
         lab = [json.dumps({"m4": "dry_ban", "ban": "active", "st": 200, "fs": "cross-site", "canary": "0"}) + "\n",

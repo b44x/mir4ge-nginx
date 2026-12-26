@@ -499,17 +499,34 @@ log_format mir4ge_json escape=json
     '{"time":"$time_iso8601","ip":"$remote_addr","status":$status,'
     '"mir4ge":"$mir4ge_status","score":"$mir4ge_score",'
     '"ban":"$mir4ge_ban_state","canary":"$mir4ge_canary_hit",'
-    '"mechanism":"$mir4ge_mechanism","upstream":$mir4ge_upstream_seen}';
+    '"mechanism":"$mir4ge_mechanism","upstream":$mir4ge_upstream_seen,'
+    '"request_id":"$request_id","server_name":"$server_name",'
+    '"rule":"$mir4ge_rule","upstream_status":"$upstream_status"}';
 
 access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
 ```
 
 `upstream` tells the requests mir4ge let through to the application from
 those nginx answered itself. A failed connection counts as 1: it says
-nginx tried, not that the application ran.
+nginx tried, not that the application ran. `upstream_status` is what the
+application answered, empty when it was not asked, and more than one status
+(`502, 200`) when nginx tried more than one server. **A trap with the status 200
+is not a leak by itself:** without an `upstream_status` it is a decoy or a file of
+yours, with one your application answered, maybe with the page it has for
+every address.
 
-`$mir4ge_rule` holds the pattern of a rule without a name; the traps
-`mir4ge-init` writes are named `secret` and `breadcrumb`.
+`server_name` is the first name of the `server` block in your configuration, not
+what the client asked for. `request_id` is made by nginx, new for each request. With
+`proxy_set_header X-Request-ID $request_id;` your application can log it too, and
+you find the same request in both.
+
+`rule` is the pattern of a rule without a name; the traps `mir4ge-init` writes
+are named `secret` and `breadcrumb`. A request that is refused because of an earlier
+one has none: look for the line of the same address with `"ban":"new"`.
+
+This log has the address of the client, so keep it as short a time as your access
+log. The error log has more: nginx adds the request to each line, with whatever
+was in its query string.
 
 ## Rule packs
 
