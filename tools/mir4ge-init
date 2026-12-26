@@ -454,8 +454,8 @@ robots_lines > "$(tmp "$LOCAL/robots.txt")"
 
 # --- robots.txt ---------------------------------------------------------------
 #
-# The trap paths go into EVERY group of the file, right after its
-# User-agent lines: a crawler obeys only the most specific group that names
+# The trap paths go into EVERY group of the file, in front of its first
+# rule: a crawler obeys only the most specific group that names
 # it, so a "User-agent: Googlebot" group without them would let Googlebot
 # follow a hidden link into a trap and get banned.  Whom no group reaches gets
 # one at the end: "*" where the file names only some crawlers, and AdsBot, which
@@ -464,9 +464,39 @@ robots_lines > "$(tmp "$LOCAL/robots.txt")"
 # (robots.txt is public); lines from earlier runs are recognized by their
 # paths, listed in local/robots-paths.
 
+# Until 0.1.9 the paths also went in front of a Sitemap or Crawl-delay.  Where
+# that stood between two names, the first one lost the rules below it.  Prints
+# such pairs of names: "shared", or "apart" with our lines between them.
+pairs() {   # pairs FILE shared|apart
+    awk -v want="$2" -v old="$(tr '\n' ' ' < "$LOCAL/robots-paths")" '
+        BEGIN { m = split(old, O, " "); for (i = 1; i <= m; i++) H[O[i]] = 1 }
+        {
+            sub(/\r$/, "")
+            l = tolower($0)
+            if (l ~ /^[ \t]*user-agent[ \t]*:/) {
+                sub(/^[^:]*:[ \t]*/, "", l); sub(/[ \t]+$/, "", l)
+                if (other && (ours ? "apart" : "shared") == want) print last " and " l
+                name = 1; ours = other = 0; last = l
+            } else if (l ~ /^[ \t]*(allow|disallow)[ \t]*:/) {
+                p = $0; sub(/^[^:]*:[ \t]*/, "", p); sub(/[ \t]+$/, "", p)
+                if (name && !other && (p in H)) ours = 1
+                else name = ours = other = 0
+            } else if (name && l ~ /:/ && l !~ /^[ \t]*#/) {
+                other = 1
+            }
+        }' "$1" | sort -u
+}
+
 merge_robots() {
     plain_file "$ROBOTS"
     [ -f "$LOCAL/robots.txt.orig" ] || cp "$ROBOTS" "$LOCAL/robots.txt.orig"
+
+    pairs "$LOCAL/robots.txt.orig" shared | while IFS= read -r _pair; do
+        ! pairs "$ROBOTS" apart | grep -qxF -- "$_pair" \
+            || echo "mir4ge-init: before 0.1.10 this separated $_pair, who shared" \
+                    "their rules in $ROBOTS: compare it with" \
+                    "$LOCAL/robots.txt.orig" >&2
+    done
 
     awk -v cur="$paths" -v old="$(tr '\n' ' ' < "$LOCAL/robots-paths")" '
         function emit(  i) {
@@ -517,9 +547,9 @@ merge_robots() {
                 next
             }
 
-            # the rules of a group start at its first line that is not
-            # blank or a comment
-            if (ua && l !~ /^[ \t]*#/ && l !~ /^[ \t]*$/) {
+            # only Allow and Disallow end the list of names: with a Sitemap or
+            # Crawl-delay between them, two names still share what follows
+            if (ua && l ~ /^[ \t]*(allow|disallow)[ \t]*:/) {
                 emit()
                 ua = 0
             }

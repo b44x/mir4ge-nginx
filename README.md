@@ -579,7 +579,8 @@ look different from a real site:
   puts the paths into **every** group of it (a crawler obeys only the most
   specific group naming it: a `User-agent: Googlebot` group without them
   would send Googlebot into a trap), and adds a group for all others where the
-  file names only some crawlers. Run it as often as you like: lines
+  file names only some crawlers. The file as it was before the first run is kept as
+  `local/robots.txt.orig`. Run it as often as you like: lines
   from earlier runs are replaced, nothing else changes, and nothing in the
   file mentions mir4ge. Run as root, it touches only a `robots.txt` nobody
   else can swap for a link or another file: in a directory, and below

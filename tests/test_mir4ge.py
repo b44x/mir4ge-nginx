@@ -3080,6 +3080,11 @@ class Init(unittest.TestCase):
         "both named": "User-agent: *\nUser-agent: AdsBot-Google\nUser-agent: AdsBot-Google-Mobile\nDisallow: /cart/\n",
         "only the mobile one": "User-agent: AdsBot-Google-Mobile\nDisallow: /m/\n\nUser-agent: *\nAllow: /\n",
         "only some": "User-agent: GPTBot\nDisallow: /\n\nUser-agent: CCBot\nDisallow: /\n",
+        "a sitemap between two names": "User-agent: AdsBot-Google\nSitemap: https://a.example/s.xml\n"
+                                       "User-agent: Bingbot\nDisallow: /members/\n",
+        "a delay between two names": "User-agent: Googlebot\nCrawl-delay: 5\n\n# and\nUser-agent: Bingbot\n"
+                                     "Crawl-delay: 9\nDisallow: /members/\nAllow: /members/new\n\nUser-agent: *\nDisallow:\n",
+        "a sitemap behind the last name": "User-agent: *\nDisallow: /cart/\n\nUser-agent: Bingbot\nSitemap: https://a.example/s.xml\n",
         "a shop's": "# we use Shopify\nUser-agent: *\nDisallow: /admin\nDisallow: /cart\n\n"
                     "User-agent: adsbot-google\nDisallow: /checkouts/\n\nUser-agent: Nutch\nDisallow: /\n",
     }
@@ -3130,6 +3135,39 @@ class Init(unittest.TestCase):
                 old = set(re.findall(r"Disallow: (\S+)", seen[2])) - set(re.findall(r"(?i)disallow: *(\S+)", before))
                 self.assertTrue(old)
                 self.assertFalse(old & set(re.findall(r"Disallow: (\S+)", seen[3])))
+
+    def test_robots_an_older_run_took_apart(self):
+        """until 0.1.9 the paths went in front of a Sitemap or Crawl-delay, and
+        whoever stood above it lost the rules below.  What the owner meant is
+        not guessed: the message names the copy from before"""
+        owner = "User-agent: Googlebot\nSitemap: https://a.example/s.xml\nUser-agent: Bingbot\nDisallow: /members/\n"
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d, robots = os.path.join(prefix, "conf/mir4ge"), os.path.join(prefix, "html/robots.txt")
+
+        def run(text=None):
+            if text is not None:
+                with open(robots, "w") as f:
+                    f.write(text)
+            p = subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init"), "--robots", robots, d],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return "robots.txt.orig" in p.stderr
+        self.assertFalse(run(owner))
+        whole = slurp(robots)
+        self.assertEqual(slurp(os.path.join(d, "local/robots.txt.orig")), owner)
+        self.assertIn(("disallow", "/members/"), self.rules(whole, "googlebot"))
+        lines = "".join("Disallow: %s\n" % p for p in self.told(os.path.join(d, "local/robots.txt")))
+        apart = owner.replace("Googlebot\n", "Googlebot\n" + lines).replace("Bingbot\n", "Bingbot\n" + lines)
+        for _ in range(2):                                  # said every time, and left as it is
+            self.assertTrue(run(apart))
+            self.assertEqual(self.rules(slurp(robots), "googlebot"), self.rules(apart, "googlebot"))
+            self.assertTrue(run())
+        self.assertFalse(run(owner))                        # put back as it was: all is well
+        self.assertEqual(slurp(robots), whole)
+        # nothing to say where nobody shared a group
+        self.assertFalse(run("User-agent: *\n%sSitemap: https://a.example/s.xml\n" % lines))
+        self.assertFalse(run())
 
     def test_robots_of_an_older_installation(self):
         """local/robots.txt gets the group with the next run, unless somebody
