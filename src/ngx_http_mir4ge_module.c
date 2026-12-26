@@ -195,7 +195,18 @@ typedef struct {
     ngx_msec_t                   tarpit_delay;
     ngx_uint_t                   tarpit_max;
     ngx_uint_t                   tarpit_overflow;  /* CLOSE or DENY */
+    ngx_array_t                  regexes;     /* ngx_http_mir4ge_compiled_t,
+                                                 of this configuration */
 } ngx_http_mir4ge_main_conf_t;
+
+
+typedef struct {
+    ngx_str_t                    pattern;
+    ngx_uint_t                   caseless;
+#if (NGX_PCRE)
+    ngx_regex_t                 *regex;
+#endif
+} ngx_http_mir4ge_compiled_t;
 
 
 typedef struct {
@@ -3616,9 +3627,33 @@ done:
 static ngx_regex_t *
 ngx_http_mir4ge_regex(ngx_conf_t *cf, ngx_str_t *pattern, ngx_uint_t caseless)
 {
-    u_char               *p;
-    u_char                errstr[NGX_MAX_CONF_ERRSTR];
-    ngx_regex_compile_t   rc;
+    u_char                       *p;
+    u_char                        errstr[NGX_MAX_CONF_ERRSTR];
+    ngx_uint_t                    i;
+    ngx_regex_compile_t           rc;
+    ngx_http_mir4ge_compiled_t   *one;
+    ngx_http_mir4ge_main_conf_t  *mcf;
+
+    /*
+     * The same rules are included in every server.  With pcre_jit on, each
+     * copy of them compiled takes half a megabyte, so a pattern is compiled
+     * once and its result used wherever it stands.  A match only reads it.
+     * The list goes with the configuration it was made for, like the
+     * patterns: the next one starts with its own.
+     */
+
+    mcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_mir4ge_module);
+    one = mcf->regexes.elts;
+
+    for (i = 0; i < mcf->regexes.nelts; i++) {
+        if (one[i].caseless == caseless
+            && one[i].pattern.len == pattern->len
+            && ngx_memcmp(one[i].pattern.data, pattern->data, pattern->len)
+               == 0)
+        {
+            return one[i].regex;
+        }
+    }
 
     ngx_memzero(&rc, sizeof(ngx_regex_compile_t));
 
@@ -3639,6 +3674,16 @@ ngx_http_mir4ge_regex(ngx_conf_t *cf, ngx_str_t *pattern, ngx_uint_t caseless)
     rc.err.data = errstr;
 
     if (ngx_regex_compile(&rc) == NGX_OK) {
+
+        one = ngx_array_push(&mcf->regexes);
+        if (one == NULL) {
+            return NULL;
+        }
+
+        one->pattern = *pattern;
+        one->caseless = caseless;
+        one->regex = rc.regex;
+
         return rc.regex;
     }
 
@@ -3694,6 +3739,13 @@ ngx_http_mir4ge_create_main_conf(ngx_conf_t *cf)
     mcf->tarpit_delay = NGX_CONF_UNSET_MSEC;
     mcf->tarpit_max = NGX_CONF_UNSET_UINT;
     mcf->tarpit_overflow = NGX_CONF_UNSET_UINT;
+
+    if (ngx_array_init(&mcf->regexes, cf->pool, 128,
+                       sizeof(ngx_http_mir4ge_compiled_t))
+        != NGX_OK)
+    {
+        return NULL;
+    }
 
     return mcf;
 }
