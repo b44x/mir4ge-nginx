@@ -16,14 +16,18 @@ ARG NGINX_SHA256=ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf41403
 
 # --- test: sanitizer build -------------------------------------------------
 
-FROM debian:trixie-slim AS test
+# With another PCRE: "make test-pcre1".  Debian has PCRE1 up to bookworm.
+ARG TEST_DEBIAN=trixie-slim
+FROM debian:${TEST_DEBIAN} AS test
 ARG NGINX_VERSION
 ARG NGINX_SHA256
+ARG PCRE_PACKAGE=libpcre2-dev
+ARG PCRE_OPTIONS=
 LABEL mir4ge.build=test
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl libpcre2-dev zlib1g-dev python3 \
+      build-essential ca-certificates curl ${PCRE_PACKAGE} zlib1g-dev python3 \
       python3-h2 \
  && rm -rf /var/lib/apt/lists/*
 
@@ -46,6 +50,7 @@ RUN cd nginx \
       --with-compat \
       --with-http_realip_module \
       --with-http_v2_module \
+      ${PCRE_OPTIONS} \
       --add-dynamic-module=/build/mir4ge \
       --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1" \
       --with-ld-opt="-fsanitize=address,undefined" \

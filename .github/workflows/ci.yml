@@ -30,6 +30,16 @@ jobs:
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - run: make test
 
+  # nginx can still be built with the PCRE before PCRE2
+  test-pcre1:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: make test-pcre1
+
   # the tools beside the module: nothing to build, the runner's Python is enough
   tools:
     runs-on: ubuntu-24.04
@@ -94,7 +104,7 @@ jobs:
       - run: make fuzz FUZZ_TIME=120
 
   image:
-    needs: [test, fuzz]
+    needs: [test, test-pcre1, fuzz]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 30
     strategy:

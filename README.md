@@ -855,6 +855,7 @@ Prepare the configuration before you restart nginx with the old module:
 
 ```sh
 make test     # builds with and without PCRE, ASan + UBSan end-to-end tests
+make test-pcre1   # the same tests with the PCRE before PCRE2
 make fuzz     # libFuzzer harnesses, FUZZ_TIME=60 seconds each by default
 make smoke    # release image with examples/nginx.conf
 make examples # every directory of examples/, started and used

@@ -3623,14 +3623,15 @@ ngx_http_mir4ge_regex(ngx_conf_t *cf, ngx_str_t *pattern, ngx_uint_t caseless)
     ngx_memzero(&rc, sizeof(ngx_regex_compile_t));
 
     rc.pattern.len = sizeof(NGX_HTTP_MIR4GE_REGEX_LIMITS) - 1 + pattern->len;
-    rc.pattern.data = ngx_pnalloc(cf->pool, rc.pattern.len);
+    rc.pattern.data = ngx_pnalloc(cf->pool, rc.pattern.len + 1);
     if (rc.pattern.data == NULL) {
         return NULL;
     }
 
     p = ngx_cpymem(rc.pattern.data, NGX_HTTP_MIR4GE_REGEX_LIMITS,
                    sizeof(NGX_HTTP_MIR4GE_REGEX_LIMITS) - 1);
-    ngx_memcpy(p, pattern->data, pattern->len);
+    p = ngx_cpymem(p, pattern->data, pattern->len);
+    *p = '\0';                      /* PCRE1 reads up to it, PCRE2 the length */
 
     rc.pool = cf->pool;
     rc.options = caseless ? NGX_REGEX_CASELESS : 0;

@@ -2311,9 +2311,27 @@ class Config(unittest.TestCase):
     def test_type_requires_fake(self):
         self.refused('requires "fake="', server="mir4ge_trap /x type=text/a;")
 
+    def bad_pattern(self, pattern):
+        """what nginx itself says to it, in the words of the library it is
+        built with (PCRE1 or PCRE2)"""
+        rc, err = self.nginx_t(server='location ~ "%s" { }' % pattern)
+        self.assertNotEqual(rc, 0)
+        said = re.search(r"pcre2?_compile\(\) failed: .+ in \"%s\"" % re.escape(pattern), err)
+        self.assertTrue(said, err)
+        return said[0]
+
     def test_bad_regex(self):
-        self.refused("pcre2_compile() failed", server='mir4ge_trap ~ "(";')
-        self.refused("pcre2_compile() failed", server='mir4ge_ua "[";')
+        self.refused(self.bad_pattern("("), server='mir4ge_trap ~ "(";')
+        self.refused(self.bad_pattern("["), server='mir4ge_ua "[";')
+
+    def test_patterns_of_every_length(self):
+        """nothing behind a pattern is taken for a part of it: PCRE1 reads a
+        string up to its zero, and pools give memory as somebody left it"""
+        rules = "".join('mir4ge_trap ~ "%s"; mir4ge_ua "%s"; mir4ge_sig "%s";' % (("x" * n,) * 3)
+                        for n in range(1, 130))
+        rc, err = self.nginx_t(server=rules)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("emerg", err)
 
     def test_missing_pattern_and_unknown_parameter(self):
         self.refused("missing trap pattern", server="mir4ge_trap =;")
@@ -2345,7 +2363,7 @@ class Config(unittest.TestCase):
         self.refused('empty "in="', server='mir4ge_sig "x" in=;')
         self.refused("invalid score", server='mir4ge_sig "x" score=0;')
         self.refused("invalid parameter", server='mir4ge_sig "x" foo;')
-        self.refused("pcre2_compile() failed", server='mir4ge_sig "(";')
+        self.refused(self.bad_pattern("("), server='mir4ge_sig "(";')
 
     def test_rule_names(self):
         rc, err = self.nginx_t(server='mir4ge_sig "x" name=log4shell.v2_a-b;'
