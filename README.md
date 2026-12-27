@@ -581,8 +581,8 @@ look different from a real site:
 - **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
   2 to 5 random paths of different shapes that are in no public rule list,
   plus `robots.txt` lines and hidden links that lead to them (paste
-  `local/hidden-links.html` before `</body>`). Search engines respect
-  `Disallow` and never go there; scanners and AI agents read `robots.txt`
+  `local/hidden-links.html` before `</body>`). The big search engines follow
+  `Disallow` and stay away; scanners and AI agents read `robots.txt`
   precisely to go there. One hit, with or without the final `/`, bans
   (score 1000, the most a rule gives, so with any `threshold` up to 1000);
   `$mir4ge_rule` says `trap:secret`.
@@ -598,7 +598,9 @@ look different from a real site:
   Have a `robots.txt` already? `mir4ge-init --robots /var/www/robots.txt`
   puts the paths into **every** group of it (a crawler obeys only the most
   specific group naming it: a `User-agent: Googlebot` group without them
-  would send Googlebot into a trap). Run it as often as you like: lines
+  would send Googlebot into a trap), and adds a group for all others where the
+  file names only some crawlers. The file as it was before the first run is kept as
+  `local/robots.txt.orig`. Run it as often as you like: lines
   from earlier runs are replaced, nothing else changes, and nothing in the
   file mentions mir4ge. Run as root, it touches only a `robots.txt` nobody
   else can swap for a link or another file: in a directory, and below
@@ -607,7 +609,14 @@ look different from a real site:
   refuses: add the lines of `local/robots.txt` yourself. With Docker, set
   `MIR4GE_ROBOTS=/path/robots.txt`.
   If your application generates `robots.txt` (WordPress, Django...), add the
-  lines of `local/robots.txt` to every group in its settings.
+  `Disallow` lines of `local/robots.txt` to every group in its settings, and the
+  group for AdsBot.
+- **Ads.** Google's AdsBot, which looks at the pages your ads lead to,
+  [ignores](https://developers.google.com/crawling/docs/crawlers-fetchers/google-special-case-crawlers)
+  `User-agent: *`. So it has a group of its own, with the trap paths and nothing else:
+  your other `Disallow` lines did not hold for it before, and do not now. A group of yours
+  that names it stays, and gets the trap paths. Do you show ads of AdSense? Its crawler
+  `Mediapartners-Google` ignores `*` as well: add such a group for it.
 - **Canaries.** `mir4ge-init` also writes `local/canaries.conf`, a
   signature for the secrets in your `fake/env.txt`. Nobody has them but
   whoever read the decoy, so a request that carries one (an API key as a

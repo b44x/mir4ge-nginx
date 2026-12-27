@@ -2478,6 +2478,16 @@ class Init(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
 
+    def told(self, path):
+        """the paths of a robots.txt of ours: the same ones in each of its two
+        groups, and nothing else in it"""
+        groups = [re.findall(r"^Disallow: (\S+)$", g, re.M) for g in slurp(path).split("\n\n")]
+        self.assertEqual(len(groups), 2, slurp(path))
+        self.assertEqual(groups[0], groups[1])
+        self.assertEqual(slurp(path), "User-agent: *\n%s\nUser-agent: AdsBot-Google\n"
+                         "User-agent: AdsBot-Google-Mobile\n%s" % (("".join("Disallow: %s\n" % p for p in groups[0]),) * 2))
+        return groups[0]
+
     def test_git_head_is_as_old_as_the_config(self):
         """nginx makes the ETag of a file's age: that of the image would be the
         same on every site"""
@@ -2675,8 +2685,7 @@ class Init(unittest.TestCase):
                            re.M)
         self.assertTrue(traps)
         shown = [t + "/" for t in traps]
-        self.assertEqual(re.findall(r"^Disallow: (\S+)$", slurp(
-            os.path.join(d, "local/robots.txt")), re.M), shown)
+        self.assertEqual(self.told(os.path.join(d, "local/robots.txt")), shown)
         self.assertEqual(re.findall(r'href="([^"]+)"', slurp(
             os.path.join(d, "local/hidden-links.html"))), shown)
         # every trap path shown is in the history --robots takes them out by
@@ -2714,8 +2723,7 @@ class Init(unittest.TestCase):
             with self.subTest(attempt=attempt):
                 self.assert_one_run(d)
                 # one run made trap paths, the others found them
-                shown = re.findall(r"^Disallow: (\S+)$", slurp(
-                    os.path.join(d, "local/robots.txt")), re.M)
+                shown = self.told(os.path.join(d, "local/robots.txt"))
                 self.assertEqual(slurp(os.path.join(
                     d, "local/robots-paths")).split(), shown)
 
@@ -2769,8 +2777,7 @@ class Init(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, err)
             with self.subTest(attempt=attempt):
                 self.assert_one_run(dirs[0])
-                shown = re.findall(r"^Disallow: (\S+)$", slurp(
-                    os.path.join(shared, "local/robots.txt")), re.M)
+                shown = self.told(os.path.join(shared, "local/robots.txt"))
                 self.assertEqual(slurp(os.path.join(
                     shared, "local/robots-paths")).split(), shown)
 
@@ -2848,14 +2855,13 @@ class Init(unittest.TestCase):
         tools = self.fake_tools(cp="exit 1\n")
         p = self.init_with_path(d, tools + ":" + os.environ["PATH"], force=True)
         self.assertEqual(p.returncode, 0, p.stderr)
-        current = re.findall(r"^Disallow: (\S+)$", slurp(
-            os.path.join(d, "local/robots.txt")), re.M)
+        current = self.told(os.path.join(d, "local/robots.txt"))
         self.assertTrue(current)
         self.assertEqual(slurp(history).splitlines(), before + current)
 
         self.init(d, robots=robots)
         self.assertCountEqual(re.findall(r"^Disallow: (\S+)$", slurp(robots),
-                                         re.M), ["/manual/"] + current)
+                                         re.M), ["/manual/"] + current * 2)
 
     def test_a_failed_run_changes_nothing(self):
         # new decoy secrets written, then a step before any of them is in
@@ -3070,11 +3076,162 @@ class Init(unittest.TestCase):
             re.findall(r"^mir4ge_trap (/\S+) score=1000 name=secret;$",
                        slurp(traps), re.M), paths)
         lines = slurp(robots).splitlines()
-        for path in paths:
+        for path in paths:                          # in the two groups
             self.assertEqual([l for l in lines
                               if l.rstrip("/") == "Disallow: " + path],
-                             ["Disallow: %s/" % path])
-        self.assertIn("Disallow: /admin/", lines)
+                             ["Disallow: %s/" % path] * 2)
+        self.assertEqual(lines.count("Disallow: /admin/"), 1)
+
+    @staticmethod
+    def rules(text, *names):
+        """What a robots.txt says to a crawler, as Google documents it: the
+        groups of the first of NAMES that has any, together; "*" is not added
+        to them, and only for those who heed it"""
+        groups, agents, open_ = {}, [], False
+        for line in text.replace("\r", "").split("\n"):
+            key, _, value = line.split("#")[0].partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if key == "user-agent":
+                agents = agents if open_ else []
+                open_ = True
+                name = re.match(r"[a-z_-]+|\*|", value.lower())[0]
+                agents.append(name)
+                groups.setdefault(name, [])
+            elif key in ("allow", "disallow"):
+                open_ = False
+                for name in agents:
+                    groups[name].append((key, value))
+        for name in names:
+            if name in groups:
+                return groups[name]
+        return None                                 # free to go anywhere
+
+    ADS, MOBILE = ("adsbot-google",), ("adsbot-google-mobile",)
+    CRAWLERS = [ADS, MOBILE, MOBILE + ADS, ("googlebot", "*"), ("bingbot", "*")]
+
+    ROBOTS = {
+        "one group": "User-agent: *\nDisallow: /cart/\n",
+        "no end of line": "User-agent: *\nDisallow: /cart/",
+        "windows": "User-agent: *\r\nDisallow: /cart/\r\n\r\nSitemap: https://a.example/s.xml\r\n",
+        "empty": "",
+        "comments only": "# nothing here\n",
+        "sitemap only": "Sitemap: https://a.example/s.xml\n",
+        "a group without rules at the end": "User-agent: *\nDisallow: /cart/\n\nUser-agent: GPTBot\n",
+        "ads named": "User-agent: *\nDisallow: /cart/\n\nUser-agent: AdsBot-Google\nDisallow: /landing/old/\n",
+        "ads named, other letters": "user-agent: adsbot-google/2.1 (+http://www.google.com/adsbot.html)\ndisallow: /\n",
+        "both named": "User-agent: *\nUser-agent: AdsBot-Google\nUser-agent: AdsBot-Google-Mobile\nDisallow: /cart/\n",
+        "only the mobile one": "User-agent: AdsBot-Google-Mobile\nDisallow: /m/\n\nUser-agent: *\nAllow: /\n",
+        "only some": "User-agent: GPTBot\nDisallow: /\n\nUser-agent: CCBot\nDisallow: /\n",
+        "a sitemap between two names": "User-agent: AdsBot-Google\nSitemap: https://a.example/s.xml\n"
+                                       "User-agent: Bingbot\nDisallow: /members/\n",
+        "a delay between two names": "User-agent: Googlebot\nCrawl-delay: 5\n\n# and\nUser-agent: Bingbot\n"
+                                     "Crawl-delay: 9\nDisallow: /members/\nAllow: /members/new\n\nUser-agent: *\nDisallow:\n",
+        "a sitemap behind the last name": "User-agent: *\nDisallow: /cart/\n\nUser-agent: Bingbot\nSitemap: https://a.example/s.xml\n",
+        "a shop's": "# we use Shopify\nUser-agent: *\nDisallow: /admin\nDisallow: /cart\n\n"
+                    "User-agent: adsbot-google\nDisallow: /checkouts/\n\nUser-agent: Nutch\nDisallow: /\n",
+    }
+
+    def test_robots_for_crawlers_of_ads(self):
+        """who does not feel addressed by "*" is told of the traps, whatever
+        the owner wrote stays, and nobody gets or loses another rule"""
+        for name, before in self.ROBOTS.items():
+            with self.subTest(robots=name):
+                prefix = make_prefix()
+                self.addCleanup(shutil.rmtree, prefix, True)
+                d, robots = os.path.join(prefix, "conf/mir4ge"), os.path.join(prefix, "html/robots.txt")
+
+                def text():
+                    with open(robots, newline="") as f:
+                        return f.read()
+                with open(robots, "w", newline="") as f:
+                    f.write(before)
+                seen = []
+                for force in (False, False, False, True, False):
+                    self.init(d, force=force, robots=robots)
+                    after = text()
+                    paths = re.findall(r"^mir4ge_trap (/\S+) score=1000 name=secret;$",
+                                       slurp(os.path.join(d, "local/secret-traps.conf")), re.M)
+                    traps = [("disallow", p + "/") for p in paths]
+                    for crawler in self.CRAWLERS:
+                        old, new = self.rules(before, *crawler), self.rules(after, *crawler)
+                        if crawler == self.MOBILE and self.rules(before, *self.ADS) is not None \
+                                and self.rules(before, *self.MOBILE) is None:
+                            self.assertIsNone(new)          # left to the owner's words for AdsBot
+                            continue
+                        self.assertIsNotNone(new, (crawler, after))
+                        self.assertEqual([r for r in new if r in traps], traps, (crawler, after))
+                        self.assertEqual([r for r in new if r not in traps], old or [], (crawler, after))
+                    # line by line, what was there is there, in its place
+                    rest = iter(after.replace("\r", "").split("\n"))
+                    for line in before.replace("\r", "").rstrip("\n").split("\n"):
+                        self.assertIn(line, rest)
+                    self.assertEqual("\r\n" in before, "\r\n" in after)
+                    self.assertEqual(after.count("\n") if "\r\n" in before else 0, after.count("\r\n"))
+                    self.assertLessEqual(len(re.findall("(?mi)^user-agent: *adsbot-google *\r?$", after)), 1)
+                    self.assertNotRegex(after, "(?i)mir4ge|trap|honeypot")
+                    seen.append(after)
+                self.assertEqual(seen[0], seen[1])
+                self.assertEqual(seen[1], seen[2])
+                self.assertEqual(seen[3], seen[4])
+                self.assertNotEqual(seen[2], seen[3])       # new paths, and the old ones are gone
+                old = set(re.findall(r"Disallow: (\S+)", seen[2])) - set(re.findall(r"(?i)disallow: *(\S+)", before))
+                self.assertTrue(old)
+                self.assertFalse(old & set(re.findall(r"Disallow: (\S+)", seen[3])))
+
+    def test_robots_an_older_run_took_apart(self):
+        """until 0.1.9 the paths went in front of a Sitemap or Crawl-delay, and
+        whoever stood above it lost the rules below.  What the owner meant is
+        not guessed: the message names the copy from before"""
+        owner = "User-agent: Googlebot\nSitemap: https://a.example/s.xml\nUser-agent: Bingbot\nDisallow: /members/\n"
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d, robots = os.path.join(prefix, "conf/mir4ge"), os.path.join(prefix, "html/robots.txt")
+
+        def run(text=None):
+            if text is not None:
+                with open(robots, "w") as f:
+                    f.write(text)
+            p = subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init"), "--robots", robots, d],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return "robots.txt.orig" in p.stderr
+        self.assertFalse(run(owner))
+        whole = slurp(robots)
+        self.assertEqual(slurp(os.path.join(d, "local/robots.txt.orig")), owner)
+        self.assertIn(("disallow", "/members/"), self.rules(whole, "googlebot"))
+        lines = "".join("Disallow: %s\n" % p for p in self.told(os.path.join(d, "local/robots.txt")))
+        apart = owner.replace("Googlebot\n", "Googlebot\n" + lines).replace("Bingbot\n", "Bingbot\n" + lines)
+        for _ in range(2):                                  # said every time, and left as it is
+            self.assertTrue(run(apart))
+            self.assertEqual(self.rules(slurp(robots), "googlebot"), self.rules(apart, "googlebot"))
+            self.assertTrue(run())
+        self.assertFalse(run(owner))                        # put back as it was: all is well
+        self.assertEqual(slurp(robots), whole)
+        # nothing to say where nobody shared a group
+        self.assertFalse(run("User-agent: *\n%sSitemap: https://a.example/s.xml\n" % lines))
+        self.assertFalse(run())
+
+    def test_robots_of_an_older_installation(self):
+        """local/robots.txt gets the group with the next run, unless somebody
+        changed it; the traps stay the same"""
+        prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, prefix, True)
+        d = os.path.join(prefix, "conf/mir4ge")
+        self.init(d)
+        robots, traps = os.path.join(d, "local/robots.txt"), os.path.join(d, "local/secret-traps.conf")
+        now, secret = slurp(robots), slurp(traps)
+        for crawler in self.CRAWLERS:
+            self.assertEqual(self.rules(now, *crawler), self.rules(now, "*"))
+        old = now.split("\n\n")[0] + "\n"                 # as 0.1.9 wrote it
+        self.assertNotIn("AdsBot", old)
+        for text, want in ((old, now), (old + "Disallow: /mine/\n", None), ("", None), (now, None)):
+            with self.subTest(text=text):
+                with open(robots, "w") as f:
+                    f.write(text)
+                out = self.init(d)
+                self.assertEqual(slurp(robots), text if want is None else want)
+                self.assertEqual("AdsBot" in out, want is not None)
+        self.assertEqual(slurp(traps), secret)
 
     @contextlib.contextmanager
     def serve(self, threshold):
@@ -3289,10 +3446,12 @@ class Init(unittest.TestCase):
             conf = slurp(os.path.join(d, "local/secret-traps.conf"))
             return [p + "/" for p in re.findall(r"mir4ge_trap (/\S+) ", conf)]
 
+        ads = "\nUser-agent: AdsBot-Google\nUser-agent: AdsBot-Google-Mobile\n"
+
         def expected(paths):
             lines = "".join("Disallow: %s\n" % p for p in paths)
             return original.replace("Googlebot\n", "Googlebot\n" + lines) \
-                           .replace("Bingbot\n", "Bingbot\n" + lines)
+                           .replace("Bingbot\n", "Bingbot\n" + lines) + ads + lines
 
         self.init(d, robots=robots)
         first = traps()
@@ -3310,9 +3469,8 @@ class Init(unittest.TestCase):
         with open(robots, "w") as f:
             f.write("Sitemap: /s.xml\n")
         self.init(d, robots=robots)
-        self.assertEqual(slurp(robots),
-                         "Sitemap: /s.xml\n\nUser-agent: *\n"
-                         + "".join("Disallow: %s\n" % p for p in traps()))
+        lines = "".join("Disallow: %s\n" % p for p in traps())
+        self.assertEqual(slurp(robots), "Sitemap: /s.xml\n\nUser-agent: *\n" + lines + ads + lines)
 
 
 class Zones(unittest.TestCase):
