@@ -159,10 +159,11 @@ To watch it in Grafana, with alerts, see
 
 | | `detect.conf` | `block.conf` |
 |---|---|---|
-| decoys | served | served |
-| who took them, who came back | in the log, with the rule | in the log; the rule until the ban starts |
-| a client that hits a trap | goes on as before | gets 403 for ten minutes |
-| your site | sees every request | does not see those of banned clients |
+| decoys: `/.env`, `/.git/config`, `/.git/HEAD` | served by nginx | served by nginx |
+| a client that hits a trap | gets the decoy, or what your site has there, and goes on as before | gets the decoy or a 404, then 403 for ten minutes |
+| a scanner's User-Agent | goes on as before | gets 403 at once, for ten minutes |
+| your site | sees every request but those for the decoys | sees no hit on a trap and nothing from banned clients |
+| the rule that was hit | in the log | in the log up to the start of the ban; the refusals after it name none |
 | missing pages | logged when they come in bursts | not counted |
 
 Begin with `detect`. **mir4ge bans nobody in that mode**, however many points
@@ -170,8 +171,9 @@ they collect, because it is a [dry run](#mir4ge_dry_run). That holds for every
 location that does not set `mir4ge_dry_run off` or a mode of its own.
 **Other programs still can.** One that reads mir4ge's lines and acts on them, such as
 fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for nginx only.
-Leaving out `dry_trap` and `dry_ban` is not enough. A signature or a User-Agent is `scored`
-in both modes, so let such a program act on `trap` and `ban` only.
+Let such a program act only where both are true: `$mir4ge_status` is `trap` or `ban`, **and**
+`$mir4ge_ban_state` is `new`. Neither will do alone. `ban` is also the status of every refusal
+after the first, and `new` can stand beside `dry_trap` in `detect`. `scored` is written in both modes.
 
 **It hides nothing you really have.** Is there an `/api/.env` or a `backup.sql` in
 your site, nginx hands it out in `detect`, as it did before. Look for such files
@@ -196,7 +198,8 @@ what to do. Then write `block` in place of `detect`, `nginx -t` and reload. What
 who was banned in `block` less than ten minutes ago.
 
 `nginx -t` warns that no rule bans on its own in the zone `mir4ge_detect`. That
-is meant.
+is meant. An address can still get there with many hits: 100 on secret traps, or 10 000 on
+others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
 
 `http.conf` with `server.conf`, the set of earlier versions (tarpit, an hour,
 missing pages count), stays as it is. Moving over is up to you: put `modes.conf`
@@ -524,7 +527,8 @@ of `local/canaries.conf` included. Include that file again there:
 - `$mir4ge_status`: `pass`, `allow`, `scored`, `trap`, `ban`, `dry_trap`,
   `dry_ban`, or `-` in logs when the module did not look at the request.
   `trap` and `ban` are enforcement, `dry_trap` and `dry_ban` a dry run. `scored`
-  can be either: a signature or a User-Agent that started no ban.
+  can be either: a signature or a User-Agent that started no ban. `ban` is the
+  request that started one and every refusal after it: `$mir4ge_ban_state` tells them apart.
 - `$mir4ge_score`: the client's score after this request.
 - `$mir4ge_rule`: what scored this request, such as `trap:/.env`,
   `sig:rce` or `ua:scanner`: a rule's name, or its pattern if it has none.
@@ -781,7 +785,7 @@ server {
 grep -E 'mir4ge: (trap|ua|sig|notfound) .* banned=yes dry_run=on' /var/log/nginx/error.log
 ```
 
-(In `detect.conf` nobody reaches the threshold, so look for `mir4ge: ` alone, as
+(In `detect.conf` hardly anybody reaches the threshold, so look for `mir4ge: ` alone, as
 [above](https://github.com/b44x/mir4ge-nginx#detect-then-block).)
 
 These lines are written at `warn`: the error log lacks them unless `error_log`

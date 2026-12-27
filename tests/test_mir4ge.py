@@ -3948,6 +3948,8 @@ http {
         states = {l[1] for l in self.log(ip)}
         self.assertIn("dry_ban", states)
         self.assertFalse(states & {"ban", "trap"})
+        # so "new" alone does not mean that nginx refuses anybody
+        self.assertIn(("dry_trap", "new"), {(l[1], l[3]) for l in self.log(ip)})
         self.assertEqual(request(self.DETECT, "/app/x", ip)[0], 200)
         # that ban is short: on a slow machine it was over before the loop was, and
         # points add up again.  Begin with one that has just started
@@ -3981,8 +3983,10 @@ http {
         self.assertTrue(all("banned=no dry_run=on" in l for l in lines), lines)
 
     def test_what_a_program_may_act_on(self):
-        """"trap" and "ban" are written by block only; "scored" by both, so it
-        says nothing about the mode"""
+        """Plain locations, each with one mode for the whole request (no internal
+        redirect, no "mir4ge_dry_run" of their own): "trap" and "ban" are written by
+        block only, "scored" by both.  The start of a ban is "trap" or "ban" with
+        the state "new"; later refusals are "ban" too, but "active"."""
         hits = (("/.env", {}), ("/.git/x", {}), (self.breadcrumb, {}), (self.secret, {}),
                 ("/", {"ua": "sqlmap/1.7"}), ("/?id=../../../etc/passwd", {}),
                 ("/?q=%3Cscript%3E", {}), ("/", {"headers": {"Authorization": "Bearer " + self.token}}))
@@ -3991,7 +3995,13 @@ http {
             for path, more in hits:
                 ip = fresh_ip()
                 request(port, path, ip, **more)
-                seen.setdefault(port, []).append(self.log(ip)[0][1])
+                request(port, "/", ip)
+                first, later = self.log(ip)
+                seen.setdefault(port, []).append(first[1])
+                banned = first[1] in ("trap", "ban")
+                self.assertEqual(first[3], "new" if banned else "none")
+                self.assertEqual((later[1], later[3]),
+                                 ("ban", "active") if banned else ("pass", "none"))
         self.assertEqual(seen[self.DETECT], ["dry_trap"] * 4 + ["scored"] * 4)
         self.assertEqual(seen[self.BLOCK], ["trap"] * 4 + ["ban", "ban", "scored", "ban"])
 
