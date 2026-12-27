@@ -661,12 +661,14 @@ class NginxProxyManager(BehindProxy):
         # without the file it believes them: what the guide warns of
         with open(self.site.dir + "/npm/server_proxy.conf") as f:
             self.assertEqual(re.findall(r"(?m)^[^#\n].*", f.read()), ["set_real_ip_from 255.255.255.255;"])
+        # npm has made root the owner of the file, not of the directory
         os.rename(self.site.dir + "/npm/server_proxy.conf", self.site.dir + "/npm/off")
+        open(self.site.dir + "/npm/server_proxy.conf", "w").close()
         self.site.compose("restart", "npm")
         self.up()
         claim("198.51.100.8", "/.git/index")
         self.assertTrue(self.site.log(r"key=198\.51\.100\.8 .*banned=yes"))
-        os.rename(self.site.dir + "/npm/off", self.site.dir + "/npm/server_proxy.conf")
+        os.replace(self.site.dir + "/npm/off", self.site.dir + "/npm/server_proxy.conf")
         self.site.compose("restart", "npm")
         self.up()
 
@@ -825,6 +827,11 @@ volumes: {data: , certs: }
         works("photos", False)
         rest(20)
 
+        def custom():
+            return site.compose("exec", "-T", "npm", "sh", "-c", "cd /data/nginx/custom && grep -H . *", check=False)
+        site.compose("exec", "-T", "npm", "sh", "-c",
+                     "mkdir -p /data/nginx/custom && echo '# mine' > /data/nginx/custom/http_top.conf")
+
         # 1 to 3
         shutil.copy(example + "/add-to-existing.yaml", mine + "/compose.override.yaml")
         shutil.copy(example + "/nginx.conf", mine)
@@ -841,6 +848,8 @@ volumes: {data: , certs: }
         site.compose("up", "-d")
         works("photos", False)
         rest(21)
+        self.assertIn("http_top.conf:# mine\n", custom())               # theirs is not hidden
+        self.assertIn("server_proxy.conf:set_real_ip_from 255.255.255.255;\n", custom())
         self.assertFalse(site.log(r"photos|music", 0))
 
         # 4: one service through mir4ge, the other as before
@@ -901,6 +910,7 @@ volumes: {data: , certs: }
             self.assertLess(time.time(), end)
             time.sleep(1)
         rest(26)
+        self.assertEqual(custom(), "http_top.conf:# mine\n")
         self.assertNotIn("mir4ge", site.compose("ps", "--format", "{{.Service}}"))
 
 

@@ -22,7 +22,9 @@ services:
     volumes:
       - npm:/data
       - letsencrypt:/etc/letsencrypt
-      - ./npm:/data/nginx/custom            # whose word it takes for an address
+      # whose word it takes for an address.  Only the file: at every start npm makes
+      # root the owner of a directory it finds there, and you could not delete it
+      - ./npm/server_proxy.conf:/data/nginx/custom/server_proxy.conf
     networks:
       edge: {ipv4_address: 10.213.84.2}     # the one conf.d/site.conf trusts
 

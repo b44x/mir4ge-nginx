@@ -7,8 +7,9 @@
 
 services:
   npm:                      # change this to the name in your compose.yaml
-    volumes:                # whose word it takes for an address.  You have files in
-      - ./npm:/data/nginx/custom    # /data/nginx/custom?  See ../README.md first
+    volumes:                # whose word it takes for an address.  You have this
+                            # file there already?  See ../README.md first
+      - ./npm/server_proxy.conf:/data/nginx/custom/server_proxy.conf
     networks:
       default: {}           # where it is now, and where your services are
       edge: {ipv4_address: 10.213.84.2}     # the one conf.d/site.conf trusts

@@ -191,9 +191,9 @@ nothing goes through mir4ge until you say so:
 1. Copy `add-to-existing.yaml` next to your `compose.yaml` as
    `compose.override.yaml`, and `nginx.conf`, `bypass.conf` and the directories
    `conf.d` and `npm` with it. In the copy, change `npm:` to the name your service has. Do you
-   have files of your own in its `/data/nginx/custom`? Then leave out the two lines
-   `volumes`, and add the last line of `npm/server_proxy.conf` to your
-   `server_proxy.conf` there.
+   have a `server_proxy.conf` of your own in its `/data/nginx/custom`? Then leave out
+   `volumes` for this service, and add the last line of `npm/server_proxy.conf` to yours.
+   Other files there stay as they are.
 2. Put one service into the list `conf.d/services.conf`, with the host and port its
    proxy host has now. Begin with one you can do without.
 3. `docker compose up -d`. This restarts Nginx Proxy Manager once. All proxy hosts
@@ -204,7 +204,8 @@ nothing goes through mir4ge until you say so:
 
 To go back, change the proxy host back: the services never moved. To be rid of it,
 change all of them back, delete the five things you copied and
-`docker compose up -d --remove-orphans`. Its two volumes, with names that end in
+`docker compose up -d --remove-orphans`. An empty `server_proxy.conf` stays in
+`/data/nginx/custom` and does nothing. Its two volumes, with names that end in
 `_mir4ge-fake` and `_mir4ge-local`, and the network that ends in `_edge` stay until you
 remove them with `docker volume rm` and `docker network rm`.
 
