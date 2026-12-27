@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The commands of README.md ("With the nginx you have") and UPGRADING.md, taken
-from the text and run on a clean Debian with its own nginx.
+"""The commands of README.md ("With the nginx you have") and TROUBLESHOOTING.md,
+taken from the text and run on a clean Debian with its own nginx.
 
     python3 tests/test_install.py [IMAGE]      default: debian:trixie-slim
 
@@ -10,8 +10,10 @@ Needs Docker.  The container has a name of its own, and only it is removed.
 import itertools
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -19,6 +21,7 @@ import uuid
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = "debian:trixie-slim"
 NAME = "mir4ge-test-install-" + uuid.uuid4().hex[:12]
+OLD = "1.26.3-3+deb13u10"
 
 
 def sh(command, check=True, stdin=None):
@@ -47,30 +50,181 @@ def reload():
     time.sleep(1.5)
 
 
+BOUND = "server { listen 8099; include mir4ge/server.conf; }\n"
+SITE = """server {
+    listen 80;
+    server_name %s;
+    root /var/www/html;
+    include mir4ge/server.conf;
+    mir4ge_dry_run on;
+    mir4ge_allow 192.0.2.99;
+%s
+    location / { try_files $uri $uri/ =404; }
+}
+"""
+
+
 class Install(unittest.TestCase):
     """one machine, the tests in the order of their names"""
 
     @classmethod
     def setUpClass(cls):
+        bound = tempfile.mkdtemp(prefix="mir4ge-test-")
+        cls.addClassCleanup(shutil.rmtree, bound, True)
+        with open(bound + "/site.conf", "w") as f:
+            f.write(BOUND)
         subprocess.run(["docker", "run", "-d", "--name", NAME, "-v", ROOT + ":/src:ro", "--tmpfs", "/small:size=2m",
-                        IMAGE, "sleep", "infinity"], check=True, stdout=subprocess.DEVNULL)
+                        "-v", bound + "/site.conf:/srv/bound/site.conf", IMAGE,
+                        "sleep", "infinity"], check=True, stdout=subprocess.DEVNULL)
         cls.addClassCleanup(subprocess.run, ["docker", "rm", "-f", "-v", NAME], capture_output=True)
         sh("apt-get update -qq >/dev/null; export DEBIAN_FRONTEND=noninteractive;"
-           " apt-get install -y -qq curl nginx >/dev/null 2>&1; echo hello > /var/www/html/index.html")
+           " apt-get install -y -qq curl python3-minimal >/dev/null 2>&1;"
+           " apt-get install -y -qq nginx=%s nginx-common=%s >/dev/null 2>&1"
+           " || apt-get install -y -qq nginx >/dev/null 2>&1; echo hello > /var/www/html/index.html" % (OLD, OLD))
 
     def test_1_install(self):
         commands = blocks("README.md", "With the nginx you have")[0]
         clone = re.search(r"git clone .*\n.*checkout.*\n", commands)
         sh(commands.replace(clone[0], "cp -r /src mir4ge\n"))
-        sh("sed -i '1i load_module modules/ngx_http_mir4ge_module.so;' /etc/nginx/nginx.conf;"
+        # as the README shows it: load_module first, the level, one line in http, one in the site
+        sh("sed -i '1i load_module modules/ngx_http_mir4ge_module.so;\\npcre_jit on;' /etc/nginx/nginx.conf;"
            " sed -i 's#^error_log .*#error_log /var/log/nginx/error.log warn;#;"
-           " s#^http {#http {\\n\\tinclude mir4ge/http.conf;#' /etc/nginx/nginx.conf;"
-           " rm /etc/nginx/sites-enabled/default; cat > /etc/nginx/sites-enabled/one",
-           stdin="server { listen 80; server_name one; root /var/www/html; include mir4ge/server.conf; }\n")
-        sh("nginx -t && nginx")
-        self.assertEqual((get("/"), get("/.env", 3), get("/", 3), get("/", 4)), ("200", "200", "000", "200"))
+           " s#^http {#http {\\n\\tinclude mir4ge/http.conf;#;"
+           " s#access_log .*#access_log /var/log/nginx/access.log mir4ge;#' /etc/nginx/nginx.conf;"
+           " rm /etc/nginx/sites-enabled/default")
+        for name, more in (("one", ""), ("two", "    error_log /var/log/nginx/two.error.log warn;")):
+            sh("cat > /etc/nginx/sites-available/%s; ln -s ../sites-available/%s /etc/nginx/sites-enabled/"
+               % (name, name), stdin=SITE % (name, more))
+        self.assertNotRegex(sh("nginx -t 2>&1; nginx"), r"\[(?:warn|emerg)\]")
+        for site in ("one", "two"):                                     # a dry run
+            self.assertEqual(get("/.env", site=site), "404")
+            self.assertEqual(get("/", site=site), "200")
 
-    def test_2_a_new_module_and_back(self):
+    def test_2_who_was_noted(self):
+        found = sh(blocks("TROUBLESHOOTING.md", "Everybody is banned")[0])
+        self.assertRegex(found, r"\d+ mir4ge: trap key=127\.0\.0\.2")
+
+    def test_3_block_and_back_in(self):
+        sh("sed -i 's#mir4ge_dry_run on#mir4ge_dry_run off#' /etc/nginx/sites-available/*")
+        reload()
+        self.assertEqual((get("/.env", 3), get("/", 3), get("/", 4)), ("200", "000", "200"))
+        command = blocks("TROUBLESHOOTING.md", "Somebody cannot get in")[0].replace("192.0.2.7", "127.0.0.3")
+        self.assertRegex(sh(command), r'banned=yes rule="/\.env"')
+        sh("sed -i 's#mir4ge_allow .*#& mir4ge_allow 127.0.0.3;#' /etc/nginx/sites-available/one")
+        reload()
+        self.assertEqual(get("/", 3), "200")
+        # less than out
+        sh("sed -i 's#mir4ge_dry_run off#mir4ge_dry_run on#; s# mir4ge_allow 127.0.0.3;##'"
+           " /etc/nginx/sites-available/*")
+        reload()
+        self.assertEqual((get("/.env", 3), get("/", 3)), ("404", "200"))
+        sh("sed -i 's#mir4ge_dry_run on#mir4ge_dry_run off#' /etc/nginx/sites-available/*")
+        reload()
+
+    def test_4_security_update_of_the_distribution(self):
+        before = sh("dpkg-query -W -f '${Version}' nginx")
+        if before != OLD:
+            self.skipTest("only one version to be had: " + before)
+        sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx 2>&1")
+        self.assertNotEqual(sh("dpkg-query -W -f '${Version}' nginx"), before)
+        sh("nginx -t; nginx -s stop || true; sleep 1; nginx")
+        self.assertEqual((get("/.env", 5), get("/", 6)), ("200", "200"))
+
+    def test_5_module_of_another_version(self):
+        # what a module for another nginx looks like: its version number, changed
+        sh("cp /usr/lib/nginx/modules/ngx_http_mir4ge_module.so /root/good.so; python3 -", stdin="""
+import os, struct, subprocess
+path = "/usr/lib/nginx/modules/ngx_http_mir4ge_module.so"
+said = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
+a, b, c = map(int, said.split("/")[1].split()[0].split("."))
+mine, module = struct.pack("<Q", a * 1000000 + b * 1000 + c), open(path, "rb").read()
+assert mine in module
+os.unlink(path)
+open(path, "wb").write(module.replace(mine, struct.pack("<Q", 1099099)))
+""")
+        self.assertRegex(sh("nginx -t 2>&1", check=False), r'mir4ge_module.so" version 1099099 instead of 10\d+')
+        self.assertEqual(get("/"), "200")                                # the running one goes on
+
+        show, _, back, _ = blocks("TROUBLESHOOTING.md", "Take mir4ge out")
+        before = sh("find /etc/nginx -type f | sort | xargs sha256sum")
+        out = sh(show)
+        self.assertIn("test is successful", out)
+        self.assertNotIn("mir4ge", re.sub(r"(?m)^\s*#.*", "", sh("nginx -T 2>/dev/null")))
+        self.assertEqual(sh("readlink /etc/nginx/sites-enabled/one").strip(), "../sites-available/one")
+        sh("nginx -s stop; sleep 1; nginx")
+        self.assertEqual((get("/"), get("/", site="two")), ("200", "200"))
+        self.assertEqual(get("/.env"), "404")
+
+        # the module once more, for the version nginx has now
+        commands = blocks("TROUBLESHOOTING.md", "Build the module again")[0]
+        sh("rm /usr/lib/nginx/modules/ngx_http_mir4ge_module.so; rm -rf /usr/local/src/nginx-*")
+        self.assertIn("test is successful", sh(commands))
+        self.assertIn("test is successful", sh(back))
+        self.assertEqual(sh("find /etc/nginx -type f | sort | xargs sha256sum"), before)
+        sh("nginx -s stop; sleep 1; nginx")
+        self.assertEqual(get("/.env"), "200")
+        # over the module in use: nginx goes on
+        sh(commands)
+        self.assertEqual({get("/", c) for c in range(20, 30)}, {"200"})
+        self.assertNotIn("exited on signal", sh("cat /var/log/nginx/error.log"))
+
+    SHOP = r"""server {
+    listen 80; server_name shop; root /srv/shop; index index.php;
+    include mir4ge/server.conf; mir4ge_allow 192.0.2.99;
+    location / { mir4ge_notfound off; try_files $uri $uri/ /index.php?$args; }
+    location ~ \.php$ { mir4ge_notfound off; include fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_pass unix:/run/php/fpm.sock; }  # one line
+    location /intern/ { deny all; mir4ge_notfound off; }
+    location /private/ { mir4ge off; auth_basic "x"; auth_basic_user_file /etc/nginx/htpasswd; }
+    location /api/ { mir4ge_notfound off; proxy_pass http://127.0.0.1:9000/; proxy_set_header X-Kind "a;b{c}"; }
+    location ~ /\. { deny all; }
+}
+server { listen 127.0.0.1:9000; location / { return 200 "app:$http_x_kind"; } }
+"""
+
+    def test_5b_the_site_works_the_same_without_it(self):
+        """PHP is run and not shown, what was closed stays closed: nginx -t
+        would not notice either"""
+        sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq php-fpm >/dev/null 2>&1; mkdir -p /run/php"
+           " /srv/shop/intern /srv/shop/private /srv/shop/.git; cd /srv/shop;"
+           " echo '<?php echo \"home \", $_SERVER[\"REQUEST_URI\"];' > index.php;"
+           " echo '<?php $password = \"TOP-SECRET\"; echo \"config\";' > connect.php;"
+           " echo TOP-SECRET | tee intern/x private/x .env .git/config > /dev/null; echo plain > a.txt;"
+           " printf 'anna:{PLAIN}pw\\n' > /etc/nginx/htpasswd;"
+           " sed -i 's#^listen = .*#listen = /run/php/fpm.sock#' /etc/php/*/fpm/pool.d/www.conf; $(ls /usr/sbin/php-fpm*) -D")
+        sh("cat > /etc/nginx/sites-available/shop; ln -s ../sites-available/shop /etc/nginx/sites-enabled/",
+           stdin=self.SHOP)
+        reload()
+
+        def answers(client):
+            out = {}
+            for path, more in (("/", ""), ("/index.php?x=1", ""), ("/connect.php", ""), ("/a.txt", ""),
+                               ("/no/such/page", ""), ("/intern/x", ""), ("/private/x", ""),
+                               ("/private/x", "-u anna:pw"), ("/api/y", ""), ("/.hidden", "")):
+                out[path + more] = sh("curl -s -m 5 -w ' %%{http_code}' --interface 127.0.0.%d -H 'Host: shop' %s"
+                                      " 'http://127.0.0.1%s'" % (client, more, path))
+                if "anna" not in more:
+                    self.assertNotIn("TOP-SECRET", out[path + more], path)
+            return out
+        before = answers(40)
+        self.assertEqual(before["/index.php?x=1"], "home /index.php?x=1 200")
+        self.assertEqual(before["/connect.php"], "config 200")
+        self.assertEqual(before["/api/y"], "app:a;b{c} 200")
+        self.assertEqual((before["/intern/x"][-3:], before["/private/x"][-3:], before["/private/x-u anna:pw"][-3:]),
+                         ("403", "401", "200"))
+        self.assertEqual(get("/.env", 41, "shop"), "200")                 # the decoy
+        out = sh(blocks("TROUBLESHOOTING.md", "Take mir4ge out")[0])
+        self.assertIn("/srv/shop/.env", out)                             # named, as it exists
+        self.assertIn("/srv/shop/.git", out)
+        sh("nginx -s stop; sleep 1; nginx")
+        self.assertEqual(answers(42), before)
+        for path in ("/.env", "/.git/config", "/.htaccess"):
+            self.assertEqual(get(path, 43, "shop"), "403")                # by the site's own deny
+        sh(blocks("TROUBLESHOOTING.md", "Take mir4ge out")[2])
+        sh("nginx -s stop; sleep 1; nginx")
+        self.assertEqual(answers(44), before)
+        self.assertEqual((get("/.env", 45, "shop"), get("/", 45, "shop")), ("200", "000"))
+
+    def test_5c_a_new_module_and_back(self):
         """UPGRADING.md: whatever fails, the module that worked is still there,
         and going back works.  systemctl is a stand-in, nginx is not"""
         put, back = blocks("UPGRADING.md", "Put a new module in place")
@@ -165,11 +319,83 @@ exec /usr/bin/install "$@"
         sh("rm " + old)
         self.assertNotIn("exited on signal", sh("cat /var/log/nginx/error.log"))
 
-    def test_3_what_cp_does(self):
+    def test_5d_no_room_to_take_it_out(self):
+        """a full disk, for real: where the configuration is, the copies, the backups"""
+        sh("rm -rf /small/*; mkdir -p /small/ngx/sites; cp -r /etc/nginx/mir4ge /small/ngx/; for n in 1 2 3; do"
+           " echo \"server { listen 81$n; include mir4ge/server.conf; }\" > /small/ngx/sites/$n.conf; done;"
+           " cat > /small/ngx/nginx.conf; nginx -t -c /small/ngx/nginx.conf", stdin="""
+load_module /usr/lib/nginx/modules/ngx_http_mir4ge_module.so;
+events {}
+http { include mir4ge/http.conf; include sites/*.conf; }
+""")
+        state = "cd /small/ngx; find . -type f -exec sha256sum {} + | sort"
+        before = sh(state)
+        sh("dd if=/dev/zero of=/small/full bs=1k count=4000 2>/dev/null", check=False)
+        for where in ("", "TMPDIR=/small", "MIR4GE_BACKUPS=/small/b"):
+            with self.subTest(where=where):
+                out = sh("mkdir -p /small/b; %s mir4ge-remove --apply /small/ngx && echo exit 0 || echo exit $?" % where)
+                self.assertIn("\nexit 1\n", "\n" + out)
+                self.assertNotIn("done", out)
+                self.assertEqual(sh(state), before)
+        sh("rm /small/full; mir4ge-remove --apply /small/ngx")
+        # full now: the way back needs room as well, and says so
+        after = sh(state)
+        sh("dd if=/dev/zero of=/small/full bs=1k count=4000 2>/dev/null", check=False)
+        self.assertIn("exit 1\n", sh("mir4ge-remove --restore /small/ngx && echo exit 0 || echo exit $?"))
+        self.assertEqual(sh(state), after)
+        sh("rm /small/full; mir4ge-remove --restore /small/ngx")
+        self.assertEqual(sh(state), before)
+
+    def test_5e_a_file_that_cannot_be_replaced(self):
+        """mounted into a container by itself, as compose files do"""
+        sh("cp -r /etc/nginx/mir4ge /srv/bound/; cat > /srv/bound/nginx.conf", stdin="""
+load_module /usr/lib/nginx/modules/ngx_http_mir4ge_module.so;
+events {}
+http { include mir4ge/http.conf; server { listen 8098; include mir4ge/server.conf; } include site.conf; }
+""")
+        state = "cd /srv/bound; find . -type f -exec sha256sum {} + | sort"
+        before = sh(state)
+        out = sh("mir4ge-remove --apply /srv/bound && echo exit 0 || echo exit $?")
+        self.assertIn("cannot replace /srv/bound/site.conf", out)
+        self.assertIn("everything is as it was\n", out)
+        self.assertIn("\nexit 1\n", out)
+        self.assertEqual(sh(state), before)
+        sh("rm -r /srv/bound/mir4ge /srv/bound/nginx.conf")
+
+    def test_6_messages(self):
+        """what the table says nginx says"""
+        for change, message in (
+                ("sed -i '/load_module.*mir4ge/d' nginx.conf", 'unknown directive "mir4ge_'),
+                ("sed -i 's#include mir4ge/http.conf;#& include mir4ge/http.conf;#' nginx.conf",
+                 'duplicate zone "mir4ge"'),
+                ("sed -i 's#include mir4ge/server.conf;#& mir4ge_action deny;#' sites-available/one",
+                 "is duplicate"),
+                ("rm mir4ge/rules/traps-common.conf", 'mir4ge/rules/traps-common.conf" failed')):
+            with self.subTest(message=message):
+                out = sh("cp -a /etc/nginx /root/keep; cd /etc/nginx; %s; nginx -t 2>&1 || true;"
+                         " cd /; rm -rf /etc/nginx; mv /root/keep /etc/nginx" % change)
+                self.assertIn("[emerg]", out)
+                self.assertIn(message, out)
+                with open(os.path.join(ROOT, "TROUBLESHOOTING.md")) as f:
+                    self.assertIn(re.split(r'_$|"[^"]*" |rules/', message)[0], f.read())
+
+    def test_6b_what_cp_does(self):
         """why the text says install: the README had cp until 0.1.8"""
         sh("cp /root/good.so /usr/lib/nginx/modules/ngx_http_mir4ge_module.so")
         self.assertEqual({get("/", c) for c in range(70, 74)}, {"000"})
         self.assertIn("exited on signal", sh("cat /var/log/nginx/error.log"))
+        sh("nginx -s stop; sleep 1; nginx")
+
+    def test_7_out_for_good(self):
+        show, _, _, remove = blocks("TROUBLESHOOTING.md", "Take mir4ge out")
+        sh(show)
+        sh("nginx -s stop; sleep 1; nginx")
+        for block in remove.split("\n\n"):
+            sh(block)
+        self.assertIn("test is successful", sh("nginx -t 2>&1"))
+        self.assertEqual(sh("find / -xdev -name '*mir4ge*' -not -path '/usr/local/src/*' -not -path '/proc/*'"
+                            " -not -path '/root/*' -not -path '/src*'"), "/var/backups/mir4ge\n")
+        self.assertEqual(get("/"), "200")
 
 
 if __name__ == "__main__":

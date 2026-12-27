@@ -1,0 +1,690 @@
+#!/bin/sh
+#
+# mir4ge-remove: take mir4ge out of an nginx configuration, or put it back.
+#
+#   mir4ge-remove [DIR]             show what would go; changes nothing
+#   mir4ge-remove --apply [DIR]     take it out
+#   mir4ge-remove --restore [DIR]   put back what the last --apply took out, or
+#                                   undo a run that was interrupted
+#
+# DIR is /etc/nginx unless given; DIR/nginx.conf and what it includes are read,
+# and that file is what "nginx -t" is asked about afterwards.  If it fails,
+# everything is put back.  An nginx you start with "-p PREFIX" needs the same
+# here, before DIR.  It never starts, stops or reloads nginx, and works when
+# nginx does not start any more, as after an update without a matching module.
+#
+# What goes: load_module of mir4ge, its directives, the includes of files in
+# mir4ge/, and what only records what mir4ge says: log_format, access_log and
+# add_header with its variables, and a map made for them.  Directives go one by
+# one, never whole lines: a location written on one line keeps the rest of what
+# is in it.
+#
+# When anything else depends on mir4ge (an "if", a limit_req_zone, a header for
+# the application), it stops, says where, and changes nothing: without that line
+# your site might let in somebody it should not, and only you know.
+#
+# The files as they were are kept in /var/backups/mir4ge (MIR4GE_BACKUPS), out
+# of reach of "include sites-enabled/*".  All that needs disk space is written
+# before the first file changes; then each file is replaced by one rename.  A run
+# that is killed between two of them is noticed by the next one.
+#
+# Copyright (C) Michell Hoduń (b4x), https://github.com/b44x
+# SPDX-License-Identifier: BSD-2-Clause
+
+set -eu
+umask 077
+
+MODE=show PREFIX=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --apply)   MODE=apply; shift ;;
+    --restore) MODE=restore; shift ;;
+    -p)        PREFIX=$(cd -P -- "${2:?mir4ge-remove: -p needs a directory}" && pwd -P); shift 2 ;;
+    -h|--help) sed -n '3,/^# Copyright/p' "$0" | sed '$d'; exit 0 ;;
+    -*)        echo "mir4ge-remove: unknown option $1" >&2; exit 2 ;;
+    *)         break ;;
+    esac
+done
+[ $# -le 1 ] || { echo "mir4ge-remove: one directory, please" >&2; exit 2; }
+DIR=$(cd -P -- "${1:-/etc/nginx}" && pwd -P)
+NGINX=${NGINX_BIN:-nginx}
+BACKUPS=${MIR4GE_BACKUPS:-/var/backups/mir4ge}
+
+say() { echo "mir4ge-remove: $*" >&2 || :; }
+
+# This configuration, not the one nginx takes when it is not told.
+check() {
+    if [ -n "$PREFIX" ]; then "$NGINX" -t -p "$PREFIX/" -c "$DIR/nginx.conf"
+    else "$NGINX" -t -c "$DIR/nginx.conf"; fi
+}
+
+# As in mir4ge-init: the path without links, if nobody but root and us can put
+# something else there.
+safe_path() {
+    _d=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+    _p=${_d%/}/$(basename -- "$1")
+    _me=$(id -u)
+    _c=$_p
+    while [ "$_c" != / ]; do
+        _up=$(dirname -- "$_c")
+        case $(ls -ldn -- "$_up" | awk '{print $3}') in
+        0|"$_me") ;;
+        *) return 1 ;;
+        esac
+        case $(ls -ldn -- "$_up" | awk '{print $1}') in
+        ?????w*|????????w*|??????????+*)          # group, others, an ACL
+            case $(ls -ldn -- "$_up" | awk '{print $1}') in
+            ?????????[tT]*) ;;
+            *) return 1 ;;
+            esac
+            case $(ls -ldn -- "$_c" | awk '{print $3}') in
+            0|"$_me") ;;
+            *) return 1 ;;
+            esac ;;
+        esac
+        _c=$_up
+    done
+    printf '%s\n' "$_p"
+}
+
+quoted() {                                      # for a line to be pasted
+    case $1 in
+    *[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf %s "$1" ;;
+    esac
+}
+AGAIN="${MIR4GE_BACKUPS:+MIR4GE_BACKUPS=$(quoted "$MIR4GE_BACKUPS") }mir4ge-remove"
+AGAIN="$AGAIN${PREFIX:+ -p $(quoted "$PREFIX")} --restore $(quoted "$DIR")"
+
+# From here on without links in it, or somebody could turn one after the check
+_safe=
+if [ -d "$BACKUPS" ]; then
+    BACKUPS=$(cd -P -- "$BACKUPS" && pwd -P)
+    _safe=$(safe_path "$BACKUPS/x") || _safe=
+elif [ $MODE = apply ]; then
+    mkdir -p "$(dirname -- "$BACKUPS")"
+    _safe=$(safe_path "$BACKUPS") && BACKUPS=$_safe || _safe=
+else
+    _safe=none
+fi
+[ -n "$_safe" ] || {
+    say "others can write to $BACKUPS or a directory above it: name a safe one with"
+    say "MIR4GE_BACKUPS=DIRECTORY"
+    exit 1
+}
+
+# Who else can write beside a file could put a link where root writes.  The path
+# has to be the very one that is written to: a link in it could be turned.
+only_ours() {                                   # only_ours LIST
+    while IFS= read -r line; do
+        [ "$(safe_path "${line#* }")" = "${line#* }" ] || {
+            say "others can write to the directory of ${line#* }.  Nothing was changed: do"
+            say "it yourself, or make that directory root's until you are done."
+            return 1
+        }
+    done < "$1"
+}
+
+# --- replacing files: all of them, or none -------------------------------------
+#
+# $LAST, a backup, holds N.before and N.after of every file, "files" with a line
+# "N PATH" for each, and "dir", written last: without it the backup is not whole.
+# "todo" lists the files of a change that is under way, and "journal" says what
+# they become; it is there from before the first one changes until all is checked.
+
+CHANGING= FRESH=                    # what they become; a backup nobody needs yet
+TMP=$(mktemp -d)
+finish() {
+    status=$?
+    trap - EXIT
+    trap '' HUP INT TERM PIPE
+    if [ -n "$CHANGING" ]; then
+        status=1
+        if undo "$CHANGING"; then
+            [ -z "$edited" ] || FRESH=
+            say "everything${edited:+ else} is as it was"
+        else
+            FRESH=
+            say "NOT everything could be put back.  Do not restart nginx.  Make room or whatever"
+            say "is missing, then run: $AGAIN"
+        fi
+    fi
+    [ -z "$FRESH" ] || rm -rf "$FRESH" || :
+    rm -rf "$TMP" || :
+    exit $status
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+lock() {
+    command -v flock >/dev/null || return 0
+    exec 9> "$BACKUPS/lock"
+    flock -n 9 || { say "another mir4ge-remove is at work"; exit 1; }
+}
+
+# The names begin with a dot: no "include sites-enabled/*" takes them.
+names() {
+    id=${1%% *} file=${1#* }
+    new=${file%/*}/.mir4ge-remove.$id.new old=${file%/*}/.mir4ge-remove.$id.old
+}
+# 0: the same, 1: not, or the first is gone, 2: cannot say
+same() {
+    [ -e "$1" ] || return 1
+    cmp -s "$1" "$2" || { [ $? = 1 ] || { say "cannot compare $1 with $2"; return 2; }; return 1; }
+}
+other() { if [ "$1" = after ]; then echo before; else echo after; fi; }
+
+prepare() {                         # all that needs room, beside the files
+    while IFS= read -r line; do
+        names "$line"
+        rm -f "$new" "$old"
+        cmp -s "$file" "$LAST/$id.$was" || { say "$file was changed just now"; return 1; }
+        # a copy first: owner, mode and the like stay
+        { cp -p "$file" "$new" && cat "$LAST/$id.$1" > "$new" && cmp -s "$new" "$LAST/$id.$1"; } ||
+            { say "cannot write beside $file"; return 1; }
+        ln "$file" "$old" 2>/dev/null || cp -p "$file" "$old" || return 1
+    done < "$LAST/todo"
+}
+clean() {
+    while IFS= read -r line; do
+        names "$line"
+        rm -f "$new" "$old" || say "please delete $new and $old yourself"
+    done < "$LAST/todo"
+}
+
+become() {                          # become after|before: the files of "todo"
+    was=$(other "$1")
+    CHANGING=$1                     # first: whatever stops us from here on is undone
+    echo "$1" > "$LAST/journal.new" && mv -f "$LAST/journal.new" "$LAST/journal" || return 1
+    prepare "$1" || return 1
+    sync
+    while IFS= read -r line; do
+        names "$line"
+        mv -f "$new" "$file" || { say "cannot replace $file"; return 1; }
+    done < "$LAST/todo"
+    sync
+}
+
+undo() {                            # undo after|before: wherever become got to
+    was=$(other "$1") bad= edited= list=$TMP/back
+    [ -s "$LAST/todo" ] || cp "$LAST/files" "$LAST/todo" || return 1
+    sed '1!G;h;$!d' "$LAST/todo" > "$list" && [ $(($(wc -l < "$list"))) = $(($(wc -l < "$LAST/todo"))) ] ||
+        list=$LAST/todo
+    while IFS= read -r line; do
+        names "$line"
+        is=0; same "$file" "$LAST/$id.$was" || is=$?
+        [ $is != 1 ] || { is=10; same "$file" "$LAST/$id.$1" || is=1$?; }
+        if [ $is = 0 ]; then
+            :
+        elif [ $is = 11 ]; then
+            say "$file was edited since: left alone, the old one is $LAST/$id.$was"
+            edited=1
+        elif [ $is != 10 ]; then
+            bad=1; continue
+        elif cmp -s "$old" "$LAST/$id.$was" && mv -f "$old" "$file"; then
+            :
+        elif cp -p "$file" "$new" && cat "$LAST/$id.$was" > "$new" &&
+             cmp -s "$new" "$LAST/$id.$was" && mv -f "$new" "$file"; then
+            :
+        else
+            say "$file could not be put back: it should be $LAST/$id.$was"
+            bad=1; continue
+        fi
+        rm -f "$new" "$old"
+    done < "$list"
+    sync
+    [ -z "$bad" ] || return 1
+    CHANGING=
+    rm -f "$LAST/journal" "$LAST/journal.new" || say "please delete $LAST/journal yourself"
+}
+
+keep() {                            # what become did is checked, and stays
+    trap '' HUP INT TERM PIPE
+    CHANGING= FRESH=
+    clean || :
+    rm -f "$LAST/journal" || say "please delete $LAST/journal yourself"
+}
+
+# the last whole backup of this directory
+LAST= OLDER=
+for b in "$BACKUPS"/[0-9]*; do
+    [ -f "$b/dir" ] && [ "$(cat "$b/dir")" = "$DIR" ] || continue
+    case $(ls -ldn -- "$b" | awk '{print $3}') in 0|"$(id -u)") ;; *) continue ;; esac  # planted
+    OLDER=$LAST LAST=$b
+    [ ! -f "$b/journal" ] || break                  # that one first
+done
+
+if [ $MODE != show ]; then
+    command -v "$NGINX" >/dev/null || { say "no $NGINX to check the configuration with (NGINX_BIN)"; exit 1; }
+fi
+if [ -n "$LAST" ] && [ -f "$LAST/journal" ] && [ $MODE != restore ]; then
+    say "an earlier run was interrupted, or is still at work: the configuration may be half"
+    say "changed.  Do not restart nginx.  Put it back with: $AGAIN"
+    exit 1
+fi
+
+older() {
+    [ -n "$OLDER" ] || return 0
+    say "There is an older backup too, $OLDER.  To go back to that one, move"
+    say "$LAST somewhere else and run this again."
+}
+
+if [ $MODE = restore ]; then
+    [ -n "$LAST" ] || { say "nothing to put back for $DIR in $BACKUPS"; exit 1; }
+    lock
+    only_ours "$LAST/files" || exit 1
+    if [ -f "$LAST/journal" ]; then
+        to=$(cat "$LAST/journal")
+        say "an earlier run was interrupted: undoing it"
+        undo "$to" || { say "Do not restart nginx before this is solved; then run this again"; exit 1; }
+        if [ "$to" = after ]; then
+            # nothing of it is left to put back; "dir" first, half of it is no backup
+            [ -n "$edited" ] || { rm -f "$LAST/dir" && rm -rf "$LAST"; } || :
+            say "the configuration is the one from before mir4ge-remove --apply"
+            check || { say "and nginx -t does not like it: see above.  Do not restart nginx"; exit 1; }
+            [ -z "$edited" ] || exit 1
+            exit 0
+        fi
+    fi
+    kept=0
+    sed '1!G;h;$!d' "$LAST/files" > "$TMP/back"         # nginx.conf first
+    while IFS= read -r line; do
+        names "$line"
+        is=0; same "$file" "$LAST/$id.after" || is=$?
+        [ $is != 1 ] || { is=10; same "$file" "$LAST/$id.before" || is=1$?; }
+        if [ $is = 0 ]; then
+            echo "$line"
+        elif [ $is = 2 ] || [ $is = 12 ]; then
+            say "nothing was changed"
+            exit 1
+        elif [ $is = 11 ]; then
+            say "$file was edited since: left alone, the old one is $LAST/$id.before"
+            kept=1
+        fi
+    done < "$TMP/back" > "$LAST/todo"
+    [ -s "$LAST/todo" ] || {
+        say "nothing to put back: no file is as --apply left it"
+        older
+        exit $kept
+    }
+    become before || exit 1
+    check || {
+        say "nginx -t fails with mir4ge back in, for the reason above"
+        older
+        exit 1
+    }
+    keep
+    [ $kept = 1 ] || mv -f "$LAST/dir" "$LAST/restored" || :     # the next --restore: an older one
+    say "$(wc -l < "$LAST/todo" | tr -d ' ') files put back from $LAST"
+    say "now restart nginx: a reload does not load a new module"
+    exit $kept
+fi
+
+# Reads a configuration as nginx does (ngx_conf_read_token): comments, quotes at
+# the start of a word, backslashes, ${name}.  what=
+#   includes  the files it includes, except those of mir4ge
+#   mine      those of mir4ge
+#   foreign   in a file of mir4ge: what is not mir4ge's and would go with it
+#   names     log formats and variables that go with mir4ge
+#   bare      levels whose only add_header or access_log goes
+#   roots     document roots
+#   traps     paths mir4ge answered for, but for regular expressions
+#   lists     files a map or the like includes: no directives in them
+#   stops     what depends on mir4ge and is not ours to take out
+#   text      the file without what goes
+cat > "$TMP/remove.awk" <<'AWK'
+function word_ends() {
+    if (word != "") { words[++nw] = word; first[nw] = at; after[nw] = i + (c == "\"" || c == "'"); }
+    word = ""; space = 1
+}
+function uses(s,    name) {
+    for (name in gone_var)
+        if (index(s, name) && (s " ") ~ ("[$][{]?" name "[^A-Za-z0-9_]")) return 1
+    return 0
+}
+# 0: stays, 1: goes, 2: an access_log that loses its format, 3: ask the owner
+function verdict(    i, all, d) {
+    if (nw == 0) return 0
+    d = words[1]
+    if (d ~ /^mir4ge(_[a-z0-9_]+)?$/) return 1
+    if (d == "load_module") return words[2] ~ /ngx_http_mir4ge_module/
+    if (d == "include") return words[2] ~ /(^|\/)mir4ge\//
+    all = ""
+    for (i = 2; i <= nw; i++) all = all " " words[i]
+    if (d == "map") return uses(words[2]) ? 1 : 0       # not: what it is called
+    if (d == "access_log")                              # whose "if" is the owner's: is it the only log?
+        for (i = 2; i <= nw; i++)
+            if (uses(words[i]))                         # both ours, as the README has them
+                return (i > 3 && words[i] ~ /^if=[$]mir4ge_[a-z_]+$/ && (words[3] in gone_format)) ? 1 : 3
+    if (d == "add_header" && uses(all)) return only_mir4ge_says() ? 1 : 3
+    if (uses(all)) return d == "log_format" ? 1 : 3
+    if (d == "access_log" && nw > 2 && (words[3] in gone_format)) return 2
+    return 0
+}
+# add_header NAME $variable [always], and the variable is empty without mir4ge: then
+# nginx does not send the header anyway.  "no-store, $x", or a map with a default for
+# everybody, is a header of the owner's.
+function only_mir4ge_says(    x) {
+    x = words[3]
+    if (nw > 4 || (nw == 4 && words[4] != "always") || x !~ /^[$]([{][a-zA-Z0-9_]+[}]|[a-zA-Z0-9_]+)$/) return 0
+    gsub(/[${}]/, "", x)
+    return (x in own_var) || (x in quiet)
+}
+function blank(s) { return s == "" || s == " " }        # " " is how the empty string is read
+# in a map, a geo or types the first word is a value, whatever it looks like
+function entry(    i, all) {
+    all = ""
+    for (i = 1; i <= nw; i++) all = all " " words[i]
+    if (uses(all) || (words[1] == "include" && words[2] ~ /(^|\/)mir4ge\//)) return 3
+    return 0
+}
+# in a file of mir4ge/: as shipped or written by mir4ge-init, or a log or a header
+# that only says what mir4ge says; anything else there is the owner's
+function shipped(    d) {
+    d = words[1]
+    if (d ~ /^mir4ge(_|$)/ || verdict() == 1) return 1
+    if (d == "map") return words[3] ~ /^[$]mir4ge_/
+    return 0
+}
+function bare(d,    k) {
+    for (k in kinds) if (ngone[d, k] && !nkept[d, k]) print "bare " k " " where[d, k]
+}
+function newlines(s) { return gsub(/\n/, "", s) }
+BEGIN {
+    kinds["add_header"] = kinds["access_log"] = 1
+    split("map geo types split_clients charset_map", f, " ")
+    for (i in f) lists[f[i]] = 1
+    split("mir4ge_status mir4ge_score mir4ge_rule mir4ge_ban_state mir4ge_canary_hit", f, " ")
+    for (i in f) { gone_var[f[i]] = 1; own_var[f[i]] = 1 }
+    gone_format["mir4ge"] = 1
+    while ((getline line < names_file) > 0) {
+        split(line, f, " ")
+        if (f[1] == "format") gone_format[f[2]] = 1
+        else if (f[1] == "quiet") quiet[f[2]] = 1
+        else gone_var[f[2]] = 1
+    }
+}
+{                                       # in steps: a long file costs no square of its length
+    a = a $0 "\n"
+    if (length(a) > 1000) { b = b a; a = "" }
+    if (length(b) > 60000) { text = text b; b = "" }
+}
+END {
+    text = text b a
+    if (cut) text = substr(text, 1, length(text) - 1)          # had no newline at its end
+    n = length(text); space = 1; from = 1; out = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(text, i, 1)
+        if (comment) { if (c == "\n") comment = 0; continue }
+        if (escaped) { escaped = 0; word = word c; continue }
+        if (quote != "") {
+            if (c == "\\") { escaped = 1; word = word c }
+            else if (c == quote) { quote = ""; if (word == "") word = " "; word_ends() }
+            else word = word c
+            continue
+        }
+        if (space) {
+            if (c ~ /[ \t\r\n]/) continue
+            if (c == "#") { comment = 1; continue }
+            if (!begin && c != ";" && c != "{" && c != "}") begin = i
+            at = i
+        }
+        if (c == "{" && dollar) { dollar = 0; word = word c; continue }
+        dollar = 0
+        if (c == ";" || c == "{" || (c == "}" && space)) {    # inside a word "}" is a letter
+            word_ends()
+            if (c == "{") depth++
+            if (c == "}" && --depth < 0) exit 3
+            if (depth < list) list = 0
+            if (words[1] ~ /_by_lua_block$/) exit 3
+            if (what == "foreign") {
+                if (nw && !list && !shipped())
+                    print newlines(substr(text, 1, begin)) + 1 ": " words[1] " " words[2]
+            } else if (skip) {
+                if (words[1] == "include") loud = 1
+                if ((words[1] == "default" || words[1] == " ") && !blank(words[2])) loud = 1
+                if (c == "}" && depth == skip - 1) {
+                    if (what == "names" && map != "" && !loud) print "quiet " map
+                    skip = 0; from = i + 1; map = ""
+                }
+            } else if (c != "}") {
+                v = (list || values) ? entry() : verdict()
+                if (what == (list ? "lists" : "includes") && words[1] == "include" && !v) print words[2]
+                if (what == "mine" && words[1] == "include" && v) print words[2]
+                if (what == "roots" && words[1] == "root" && !list) print words[2]
+                if (what == "traps" && words[1] == "mir4ge_trap") {
+                    if (words[2] ~ /^\//) print "prefix " words[2]
+                    else if (words[2] == "=" && words[3] ~ /^\//) print "exact " words[3]
+                    else if (words[2] ~ /^~/) print "regex " words[2] " " words[3]
+                }
+                if (what == "stops" && v == 3)
+                    print newlines(substr(text, 1, begin)) + 1 ": " words[1] " " words[2]
+                if (what == "names" && v == 1 && words[1] == "log_format") print "format " words[2]
+                if (what == "names" && v == 1 && words[1] == "map") print "var " substr(words[3], 2)
+                if (v == 1 || v == 2) {
+                    if (v == 2) {                       # buffer, if and the like stay
+                        out = out substr(text, from, first[3] - from) "combined"
+                        from = after[3]
+                    } else {
+                        out = out substr(text, from, begin - from)
+                        from = i + 1
+                    }
+                    if (c == "{") { skip = depth; loud = 0; map = words[1] == "map" ? substr(words[3], 2) : "" }
+                }
+            } else if (nw) exit 3                       # a word before "}"
+            if (c == "{" && !list && (words[1] in lists)) list = depth
+            # a level that had directives of a kind, and has none any more
+            if (what == "bare" && !skip) {
+                if (c == "{") { nkept[depth, "add_header"] = nkept[depth, "access_log"] = 0; ngone[depth, "add_header"] = ngone[depth, "access_log"] = 0 }
+                else if (c == ";" && (words[1] == "add_header" || words[1] == "access_log") && !list) {
+                    if (v == 1) { ngone[depth, words[1]]++; where[depth, words[1]] = newlines(substr(text, 1, begin)) + 1 }
+                    else { nkept[depth, words[1]]++; print "kept " words[1] }
+                } else if (c == "}") bare(depth + 1)
+            }
+            nw = 0; begin = 0; space = 1
+            continue
+        }
+        if (c ~ /[ \t\r\n]/) { word_ends(); continue }
+        if (space && (c == "\"" || c == "'")) { quote = c; space = 0; continue }
+        space = 0
+        if (c == "\\") escaped = 1
+        if (c == "$") dollar = 1
+        word = word c
+    }
+    if (quote != "" || skip || nw || word != "" || depth) exit 3        # not understood
+    if (what == "bare") bare(0)
+    if (what == "text") printf "%s#end", out substr(text, from)
+}
+AWK
+: > "$TMP/names"
+look() {                                        # look WHAT FILE
+    cut=; [ -z "$(tail -c 1 "$2")" ] || cut=1
+    LC_ALL=C awk -v what="$1" -v values="${3:-}" -v cut="$cut" -v names_file="$TMP/names" -f "$TMP/remove.awk" "$2" || {
+        say "$2 is not something this script can read (Lua, or a mistake in it)."
+        say "Nothing was changed: take mir4ge out by hand."
+        exit 1
+    }
+}
+
+expand() {                                      # patterns of include to files
+    while IFS= read -r pattern; do
+        case $pattern in /*) ;; *) pattern=$DIR/$pattern ;; esac
+        IFS_WAS=$IFS IFS=
+        for f in $pattern; do [ ! -f "$f" ] || readlink -f "$f"; done
+        IFS=$IFS_WAS
+    done
+}
+
+# the files nginx reads, each once
+[ -f "$DIR/nginx.conf" ] || { say "no nginx.conf in $DIR"; exit 1; }
+MAIN=$(readlink -f "$DIR/nginx.conf")
+echo "$MAIN" > "$TMP/found"
+: > "$TMP/seen"
+while ! cmp -s "$TMP/found" "$TMP/seen"; do
+    cp "$TMP/found" "$TMP/seen"
+    while IFS= read -r f; do look includes "$f" || exit 1; done < "$TMP/seen" > "$TMP/includes"
+    expand < "$TMP/includes" | sort -u - "$TMP/seen" > "$TMP/found"
+done
+
+: > "$TMP/was"
+while :; do                                     # what uses a name that is gone goes too
+    while IFS= read -r f; do look names "$f" || exit 1; done < "$TMP/found" > "$TMP/more"
+    sort -u "$TMP/more" "$TMP/names" > "$TMP/was"
+    cmp -s "$TMP/was" "$TMP/names" && break
+    cp "$TMP/was" "$TMP/names"
+done
+
+: > "$TMP/stops"
+stops() {                                       # stops WHAT FILE [1: a list]
+    look "$1" "$2" "${3:-}" > "$TMP/stop" || exit 1
+    while IFS= read -r line; do printf '%s:%s\n' "$2" "$line"; done < "$TMP/stop" >> "$TMP/stops"
+}
+while IFS= read -r f; do stops stops "$f"; done < "$TMP/found"
+while IFS= read -r f; do look lists "$f" || exit 1; done < "$TMP/found" > "$TMP/includes"
+expand < "$TMP/includes" | sort -u > "$TMP/lists"
+while IFS= read -r f; do stops stops "$f" 1; done < "$TMP/lists"
+
+# The files of mir4ge/ are not read any more: a rule of the owner's in one of them,
+# such as a "deny", would be gone without a word.
+while IFS= read -r f; do look mine "$f" || exit 1; done < "$TMP/found" > "$TMP/includes"
+expand < "$TMP/includes" | sort -u > "$TMP/mine"
+: > "$TMP/seen"
+while ! cmp -s "$TMP/mine" "$TMP/seen"; do
+    cp "$TMP/mine" "$TMP/seen"
+    while IFS= read -r f; do look includes "$f" && look mine "$f" || exit 1; done < "$TMP/seen" > "$TMP/includes"
+    expand < "$TMP/includes" | sort -u - "$TMP/seen" > "$TMP/mine"
+done
+while IFS= read -r f; do stops foreign "$f"; done < "$TMP/mine"
+
+if [ -s "$TMP/stops" ]; then
+    say "this depends on mir4ge, or it is in a file of mir4ge/ and would go with it.  What your"
+    say "site does without it is for you to say:"
+    sed 's/^/    /' "$TMP/stops" >&2
+    say "Nothing was changed.  Change or remove these lines, then run this again."
+    exit 1
+fi
+
+: > "$TMP/files"
+id=0
+# nginx.conf last: what is left of mir4ge in the others until then has its module
+{ grep -vxF -- "$MAIN" "$TMP/found" || :; echo "$MAIN"; } > "$TMP/order"
+while IFS= read -r f; do
+    id=$((id + 1))
+    cat "$f" > "$TMP/$id.before"
+    cmp -s "$f" "$TMP/$id.before" || { say "cannot copy $f to $TMP"; exit 1; }
+    look text "$f" > "$TMP/text" || exit 1
+    # an unfinished text can be a valid configuration, an empty one is
+    [ "$(tail -c 4 "$TMP/text")" = "#end" ] || { say "no room for a copy of $f in $TMP"; exit 1; }
+    size=$(($(wc -c < "$TMP/text") - 4))
+    head -c $size "$TMP/text" > "$TMP/$id.after"
+    [ $(($(wc -c < "$TMP/$id.after"))) = $size ] || { say "no room for a copy of $f in $TMP"; exit 1; }
+    cmp -s "$TMP/$id.before" "$TMP/$id.after" || echo "$id $f" >> "$TMP/files"
+done < "$TMP/order"
+
+[ -s "$TMP/files" ] || { say "no mir4ge in $DIR"; exit 0; }
+
+while IFS= read -r line; do
+    id=${line%% *} file=${line#* }
+    case $file in "$DIR"/*) echo "=== $file" ;; *) echo "=== $file   (outside $DIR)" ;; esac
+    diff -u "$TMP/$id.before" "$TMP/$id.after" | sed 1,2d || true
+done < "$TMP/files"
+
+# Without one of its own a level takes those of the level above.
+while IFS= read -r f; do
+    look bare "$f" > "$TMP/bare" || exit 1
+    while read -r how kind line; do echo "$how $kind $f:$line"; done < "$TMP/bare"
+done < "$TMP/found" > "$TMP/levels"
+for kind in add_header access_log; do
+    grep -q "^kept $kind " "$TMP/levels" || continue
+    sed -n "s/^bare $kind /    /p" "$TMP/levels" > "$TMP/bare"
+    [ -s "$TMP/bare" ] || continue
+    say "WARNING: here the only $kind goes, so from now on any of the level above apply:"
+    cat "$TMP/bare" >&2
+done
+
+# mir4ge answered for such names itself.  nginx hands out the real files.
+warn_files() {
+    prefix=$PREFIX
+    [ -n "$prefix" ] || prefix=$("$NGINX" -V 2>&1 | tr ' ' '\n' | sed -n 's/^--prefix=//p') || :
+    while IFS= read -r f; do look roots "$f" || exit 1; done < "$TMP/found" | sort -u > "$TMP/roots"
+    sort -u "$TMP/found" "$TMP/mine" |
+        while IFS= read -r f; do look traps "$f" || exit 1; done | sort -u > "$TMP/traps"
+    grep -F '$' "$TMP/roots" > "$TMP/unknown" || :
+    grep -vF '$' "$TMP/roots" | while IFS= read -r root; do
+        case $root in /*) ;; *) root=${prefix:-/usr/local/nginx}/$root ;; esac
+        [ -d "$root" ] || continue
+        find "$root/" -maxdepth 4 \( -name .env -o -name '.env[._-]*' -o -name .git -o -name .gitconfig -o -name .git-credentials -o -name .svn -o -name .hg \
+            -o -name .bzr -o -name .aws -o -name .ssh -o -name .docker -o -name .kube -o -name .terraform \
+            -o -name 'terraform.tfstate*' -o -name .npmrc -o -name .pypirc -o -name .netrc -o -name '.ht*' \
+            -o -name '.*_history' -o -name .vscode -o -name .idea -o -name '.ftpconfig' -o -name 'sftp-config.json' \
+            -o -name .DS_Store -o -name 'id_rsa*' -o -name 'id_dsa*' -o -name 'id_ecdsa*' -o -name 'id_ed25519*' \
+            -o -name '*.key' -o -name '*.pem' -o -name 'docker-compose*.y*ml' -o -name Dockerfile -o -name web.config \
+            -o -name '*.sql' -o -name '*.sql.*' -o -name '*.bak' -o -name '*.old' -o -name '*.orig' -o -name '*.save' \
+            -o -name '*.sw[op]' -o -name '*~' -o -name '*.log' -o -name error_log \) -prune -print 2>/dev/null || :
+        find "$root/" -maxdepth 1 \( -name 'composer.*' -o -name package-lock.json -o -name yarn.lock \
+            -o -name '*.zip' -o -name '*.tar' -o -name '*.tgz' -o -name '*.gz' -o -name '*.bz2' -o -name '*.rar' \
+            -o -name '*.7z' \) -print 2>/dev/null || :
+        while read -r how name; do
+            case $how in
+            exact) any= ;;
+            prefix) any='*' ;;
+            *) continue ;;
+            esac
+            # in any case, as mir4ge does; not what PHP runs, as wp-config.php
+            [ ! -d "$root${name%/*}" ] || find "$root${name%/*}/" -maxdepth 1 ! -name '*.php' \
+                -iname "$(printf %s "${name##*/}" | sed 's/[][*?\\]/\\&/g')$any" ! -path "$root${name%/*}/" \
+                -print 2>/dev/null || :
+        done < "$TMP/traps"
+    done | sed 's#//*#/#g' | sort -u > "$TMP/real"
+    # the regular expressions of the owner; those of rules/ are in the names above
+    { cat "$TMP/found"
+      grep -vE '/mir4ge/rules/traps-(common|appliances|frameworks|php|wordpress)[.]conf$' "$TMP/mine" || :; } | sort -u |
+        while IFS= read -r f; do look traps "$f" || exit 1; done | sed -n 's/^regex //p' | sort -u > "$TMP/regex"
+    if [ -s "$TMP/regex" ]; then
+        say "WARNING: look for files yourself that these traps of yours kept closed:"
+        sed 's/^/    mir4ge_trap /' "$TMP/regex" >&2
+    fi
+    if [ -s "$TMP/unknown" ]; then
+        say "WARNING: look for files such as .env, .git or backups yourself in:"
+        sed 's/^/    root /' "$TMP/unknown" >&2
+    fi
+    [ -s "$TMP/real" ] || return 0
+    say "WARNING: look at these files in your document roots.  mir4ge answered for many such"
+    say "names; without it nginx hands them out, unless a \"deny\" of yours covers them:"
+    sed -n '1,40s/^/    /p' "$TMP/real" >&2
+    n=$(($(wc -l < "$TMP/real")))
+    [ $n -le 40 ] || say "and $((n - 40)) more"
+}
+warn_files
+
+if [ $MODE = show ]; then
+    say "nothing was changed: mir4ge-remove --apply does it"
+    exit 0
+fi
+
+only_ours "$TMP/files" || exit 1
+
+mkdir -p "$BACKUPS"
+lock
+LAST=$BACKUPS/$(date -u +%Y%m%d-%H%M%S)              # UTC: the hour comes only once
+[ ! -e "$LAST" ] || { sleep 1; LAST=$BACKUPS/$(date -u +%Y%m%d-%H%M%S); }
+mkdir "$LAST"
+FRESH=$LAST
+while IFS= read -r line; do
+    id=${line%% *}
+    cp "$TMP/$id.before" "$TMP/$id.after" "$LAST/"
+    cmp "$TMP/$id.before" "$LAST/$id.before"
+    cmp "$TMP/$id.after" "$LAST/$id.after"
+done < "$TMP/files"
+cp "$TMP/files" "$LAST/files"
+cp "$TMP/files" "$LAST/todo"
+cmp "$TMP/files" "$LAST/todo"
+sync
+echo "$DIR" > "$LAST/dir"
+
+become after || exit 1
+check || { say "nginx -t fails without mir4ge as well, for the reason above"; exit 1; }
+keep
+say "done; the old files are in $LAST"
+say "Now restart nginx: only that lets go of the module.  Then open your sites, a page made"
+say "by PHP or your application and a protected one: nginx -t checks the grammar, not them."
