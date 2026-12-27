@@ -133,7 +133,7 @@ earliest. `findtime` has to cover that, and the time you give them to come back:
 | an hour, `http.conf` | 6h | 5 hours | 6h |
 
 `nginx -T 2>/dev/null | grep '^mir4ge_zone'` shows yours. With `findtime` as long as the ban,
-only those are counted who are back within seconds, and not even all of them. For a higher
+chance decides, and most who come back half a minute later are not counted. For a higher
 `maxretry` add one more ban to `findtime` for each.
 
 **Two bans can also come at once,** without anybody coming back:
