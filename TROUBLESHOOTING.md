@@ -148,8 +148,8 @@ not mir4ge. Strangers can add lines to this log, so it is a hint; the
   is over.
 - To forget all bans, restart nginx.
 
-**With `detect.conf` and fail2ban** the lines say `banned=no`: it is the firewall that
-keeps them out. Look there, and let them back in:
+**You switched on the jail for fail2ban?** Then the firewall can keep them out as well, also when
+the lines say `banned=no`. Look there, and let them back in:
 
 ```sh
 fail2ban-client status mir4ge
@@ -167,7 +167,7 @@ First open the site again. What helps depends on what your server includes:
 |---|---|
 | `block.conf` or `block-docker.conf` | write `detect` in its place, `nginx -t`, reload |
 | `server.conf`, also the Docker image as it comes | add the line `mir4ge_dry_run on;` below it, `nginx -t`, reload |
-| `detect.conf` with fail2ban | `fail2ban-client unban --all && fail2ban-client stop mir4ge`. This lifts the bans of all jails; with `stop` alone they come back when fail2ban starts again, as it does with `systemctl restart fail2ban` once the cause is found |
+| any of them, and you switched on the jail for fail2ban | also `fail2ban-client unban --all && fail2ban-client stop mir4ge`. This lifts the bans of all jails; with `stop` alone they come back when fail2ban starts again, as it does with `systemctl restart fail2ban` once the cause is found |
 
 mir4ge sees one address for all visitors, that of a proxy or of Docker, and one
 of them hit a trap. Find out which addresses it sees (with Docker, put `docker

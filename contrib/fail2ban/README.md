@@ -1,23 +1,27 @@
 # mir4ge and fail2ban
 
-mir4ge notes who asked for what; fail2ban decides and bans, in the firewall. **From
-then on people are banned for real, although your server says `detect`.** That mode
-only keeps mir4ge from banning.
+mir4ge notes who asked for what; fail2ban can keep them out in the firewall. **Nothing
+here bans anybody until you switch it on**, and then you choose what it goes by:
 
-Together they give you what mir4ge has not: taking back a single ban, an
-exception list for all sites, longer bans for those who return, mails, and bans
-that outlive a restart of nginx.
+| | with your site in `block` | with your site in `detect` |
+|---|---|---|
+| the jail as it comes | off | off |
+| switched on | who mir4ge had to ban twice within an hour stays out for an hour | **bans nobody**: `detect` stays what it says |
+| switched on with `mode=detect` | also counts what mir4ge only notes | **bans people whom mir4ge lets in**, after two hits |
 
-| | mir4ge alone, `block.conf` | `detect.conf` with fail2ban |
+It gives you what mir4ge has not: taking back a single ban, an exception list for all
+sites, longer bans for those who return, mails, and bans that outlive a restart of nginx.
+
+| | mir4ge alone, `block.conf` | fail2ban |
 |---|---|---|
 | the ban starts | with the next request | when fail2ban has read the log, about a second later |
 | covers | the sites that share the zone | ports 80 and 443 of this server: **all its sites**, whoever they belong to |
 | IPv6 | the network of the client, a /64 unless `ipv6_prefix` says otherwise | the one address |
 | behind a proxy or CDN | works, with the realip module | **does nothing**: the firewall sees the proxy |
-| one hit | bans | does not: two in ten minutes do |
+| one hit | bans | does not |
 | undo | restart nginx: all bans | `fail2ban-client set mir4ge unbanip ADDRESS` |
 
-**Behind a proxy use `block.conf`, not this.** With the realip module fail2ban would
+**Behind a proxy use `block.conf` alone, not this.** With the realip module fail2ban would
 ban addresses that never reach your firewall; without it, it would ban your proxy,
 and all visitors with it. nginx in Docker with a published port is not
 covered here either: that traffic does not pass the chain fail2ban fills.
@@ -28,7 +32,7 @@ tell the sites apart.
 
 ## Set it up
 
-You need nginx with [`modes.conf` and `detect.conf`](../../README.md#detect-then-block),
+You need nginx with [`modes.conf` and a mode](../../README.md#detect-then-block),
 fail2ban 1.0 or later and nftables. First let nginx write a log for fail2ban. Copy
 `hits.conf` from this directory to `/etc/nginx/mir4ge/`, and in `http`, below
 `include mir4ge/modes.conf;`:
@@ -61,12 +65,48 @@ install -m 644 jail-mir4ge.conf /etc/fail2ban/jail.d/mir4ge.conf
 fail2ban-client -t && systemctl restart fail2ban
 ```
 
+The jail is there now, and off.
+
+## Switch it on
+
 Your own addresses first: `ignoreip` in the section `[DEFAULT]` of
-`/etc/fail2ban/jail.local` holds for this jail too, as for all others. To see what it would have done with the log you have:
+`/etc/fail2ban/jail.local` holds for this jail too, as for all others. Then look what
+it would find in the log you have, line by line:
 
 ```sh
-fail2ban-regex /var/log/nginx/mir4ge-hits.log mir4ge
+fail2ban-regex --print-all-matched /var/log/nginx/mir4ge-hits.log mir4ge
+fail2ban-regex --print-all-matched /var/log/nginx/mir4ge-hits.log 'mir4ge[mode=detect]'
 ```
+
+Your decision goes into a file of its own, `/etc/fail2ban/jail.d/mir4ge.local`. A newer
+`mir4ge.conf` does not change it.
+
+**For a site in `block`:** mir4ge bans for ten minutes, and who comes back for more is
+kept out by the firewall.
+
+```ini
+[mir4ge]
+enabled = true
+```
+
+**For a site in `detect`, only if you want fail2ban to do all the banning:** from then on
+people are banned for real, although your server says `detect`.
+
+```ini
+[mir4ge]
+enabled  = true
+filter   = mir4ge[mode=detect]
+findtime = 10m
+bantime  = 10m
+```
+
+Then `fail2ban-client -t && systemctl restart fail2ban`. Off again: `enabled = false`,
+or delete the file.
+
+**Why does the first one leave `detect` alone?** It counts only requests for which
+mir4ge itself began a ban: `trap` or `ban`, with `ban=new`. To leave out the lines with
+`dry_` would not do. A signature or a User-Agent is `scored` in both modes, so such a line
+does not say whether anybody meant to ban. When a line does not say it clearly, nobody is banned.
 
 **Why not the error log?** Anybody can write lines into it. nginx copies the path
 of a missing file there as it is, line breaks included, and a web application may
@@ -100,11 +140,14 @@ gets two hits with each. Where that matters, use `block.conf`.
 ## A message for the rare ones
 
 The jail `mir4ge-signal` is off. It bans nobody and sends a mail when somebody
-used a secret from a decoy, asked for the path only the decoy names, or went
-where only your `robots.txt` leads. Set `enabled = true` and `destemail`. The mail
+used a secret from a decoy, or asked for the path only the decoy names, in `detect` too.
+Put `enabled = true` and `destemail` under `[mir4ge-signal]` in `mir4ge.local`. The mail
 says "has just been banned": those are fail2ban's words, this jail bans nobody. It is
 a strong hint and no proof: whoever read the decoy can make others follow a link
 with the secret in it.
+
+The paths in your `robots.txt` (`trap:secret`) send no mail. Everybody can read them
+there, so a hit does not show that somebody read a decoy.
 
 ## What it does not do
 
@@ -121,8 +164,8 @@ Before you delete `mir4ge-hits.log`: fail2ban does not start when the log of a j
 is missing, and then your other jails, such as the one for SSH, are gone as well.
 
 ```sh
-fail2ban-client stop mir4ge
-rm /etc/fail2ban/jail.d/mir4ge.conf /etc/fail2ban/filter.d/mir4ge.conf
+fail2ban-client stop mir4ge             # an error when it was off
+rm -f /etc/fail2ban/jail.d/mir4ge.conf /etc/fail2ban/jail.d/mir4ge.local /etc/fail2ban/filter.d/mir4ge.conf
 systemctl restart fail2ban
 ```
 

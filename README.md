@@ -39,7 +39,7 @@ protect a login, and does not replace updates. Begin with a
 | look up a directive | [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html), or [below](#directives) |
 | watch it | [Grafana dashboard, alerts and exporter](contrib/prometheus) |
 | know what it costs and what it stops | [benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html), and the [test for your own site](tests/efficacy) |
-| let fail2ban do the bans | [filter and jail](contrib/fail2ban) |
+| keep them out in the firewall | [filter and jail for fail2ban](contrib/fail2ban) |
 | solve a problem, or take it out | [When something is wrong](TROUBLESHOOTING.md) |
 | update, or go back | [Upgrading](UPGRADING.md) |
 | report or change something | [Contributing](CONTRIBUTING.md), [security](SECURITY.md) |
@@ -175,8 +175,9 @@ To watch it in Grafana, with alerts, see
 Begin with `detect`. **mir4ge bans nobody in that mode**, however many points
 they collect, because it is a [dry run](#mir4ge_dry_run). That holds for every
 location that does not set `mir4ge_dry_run off` or a mode of its own.
-**Other programs still can.** One that reads mir4ge's lines and acts on them, such as
-fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for nginx only.
+**Other programs still can.** One that reads mir4ge's lines and acts on them, such as a
+filter of your own for fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds
+for nginx only. [Our jail](contrib/fail2ban) is off, and leaves `detect` alone unless you tell it.
 Let such a program act only where both are true: `$mir4ge_status` is `trap` or `ban`, **and**
 `$mir4ge_ban_state` is `new`. Neither will do alone. `ban` is also the status of every refusal
 after the first, and `new` can stand beside `dry_trap` in `detect`. `scored` is written in both modes.
@@ -210,7 +211,7 @@ is meant. An address can still get there with many hits: 100 with a private mark
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
 
 For bans in the firewall, that outlive a restart and that you can take back one
-by one, stay in `detect` and [let fail2ban do it](contrib/fail2ban). Programs that
+by one, there is a jail for [fail2ban](contrib/fail2ban), to switch on yourself. Programs that
 act on hits should read the log `mir4ge_hits` described there, never the error
 log: anybody can write lines into that.
 

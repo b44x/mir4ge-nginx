@@ -4598,7 +4598,7 @@ http {
                 time.sleep(0.01)
             new = hits()[before:]
             self.assertEqual(len(new), 1, (ip, new))
-            noted = re.fullmatch(r"\S+ mir4ge (\S+) dry_trap canary=0 rule=trap:/\.env", new[0]).group(1)
+            noted = re.fullmatch(r"\S+ mir4ge (\S+) dry_trap ban=none canary=0 rule=trap:/\.env", new[0]).group(1)
             real = ipaddress.ip_address(ip)
             real = getattr(real, "ipv4_mapped", None) or real
             self.assertEqual(ipaddress.ip_address(noted), real)          # no network: ip_address() takes none
