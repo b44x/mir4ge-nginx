@@ -126,8 +126,9 @@ again. In a local test Traefik 3.8.2 sent every blocked GET twice, and each once
 `deny`; it did not repeat POSTs.
 
 Here decoys, traps and bans carry `Cache-Control: no-store`, so that a cache in front
-does not give one client's ban to the next visitor. `conf.d/site.conf` adds it, not mir4ge:
-take those lines over into a configuration of your own. If your CDN is set to ignore
+does not give one client's ban to the next visitor. mir4ge itself adds it to a ban only. For
+decoys and traps `conf.d/site.conf` does: take those lines over into a configuration of
+your own. If your CDN is set to ignore
 that header, tell it not to cache 403 and 404.
 
 Behind another proxy, mir4ge has to know which address is the client's. Three

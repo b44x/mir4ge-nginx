@@ -460,9 +460,12 @@ block instead of the `include`, as the
 [example](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
 does.
 
-A ban's 403 has no `Cache-Control`. If a CDN or a proxy in front caches answers,
-add `no-store` as the [examples](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
-do, or one client's ban can reach the next visitor.
+A ban's 403 says `Cache-Control: no-store`, also when your own error page answers it, so a
+cache in front does not give one client's ban to the next visitor. A trap's 404 does not
+say it, because that would tell traps from missing pages. The
+[examples](https://github.com/b44x/mir4ge-nginx/blob/main/examples/behind-proxy/conf.d/site.conf)
+add it to traps and decoys: do that if your cache keeps 404 answers. A CDN that is
+set to ignore the header has to be told not to cache 403.
 
 ### mir4ge_tarpit
 
