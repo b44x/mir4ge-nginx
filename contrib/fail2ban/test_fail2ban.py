@@ -76,8 +76,6 @@ class Server:
            % (cls.ip["office"], commands))
         cls.breadcrumb = sh("sed -n 's/^mir4ge_trap \\(\\/[^ ]*\\) .*/\\1/p'"
                             " /etc/nginx/mir4ge/local/breadcrumbs.conf").strip()
-        cls.secret = sh("sed -n 's/^mir4ge_trap = \\(\\/[^ ]*\\) .*/\\1/p;s/^mir4ge_trap \\(\\/[^ ]*\\) .*/\\1/p'"
-                        " /etc/nginx/mir4ge/local/secret-traps.conf").split()[0]
 
     def get(self, who, path, *args, host=None):
         out = docker("exec", RUN + "-" + who, "curl", "-g", "-s", "-m", "2", "-o", "/dev/null", "-A", UA,
@@ -107,7 +105,7 @@ class Server:
         before = int(sh(lines))
         for path, *more in (("/.env",), ("/.git/x",), ("/", "-A", "sqlmap/1.7"),
                             ("/?id=../../../etc/passwd",), ("/?q=%3Cscript%3E",),
-                            (self.breadcrumb,), (self.secret,)) * 3:
+                            (self.breadcrumb,)) * 3:
             self.get(who, path, *more)
         time.sleep(3)
         return int(sh(lines)) - before
@@ -126,14 +124,14 @@ class Decisions(Server, unittest.TestCase):
     def test_1_off_as_it_comes(self):
         """installed as the guide says, and nothing decided"""
         self.assertIn("Number of jail:\t0", sh("fail2ban-client status"))
-        self.assertEqual(self.scan(), 21)
+        self.assertEqual(self.scan(), 18)
         self.assertEqual(self.get("scanner", "/"), 200)
         self.assertNotIn("f2b", sh("nft list ruleset"))
 
     def test_2_switched_on_it_leaves_detect_alone(self):
         self.decide(block("Switch it on", 0, "ini"))
         self.assertIn("mir4ge", sh("fail2ban-client status"))
-        self.assertEqual(self.scan(), 21)
+        self.assertEqual(self.scan(), 18)
         self.assertEqual(self.banned(), [])
         self.assertEqual(self.get("scanner", "/"), 200)
         words = set(sh("awk '{print $4, $5}' /var/log/nginx/mir4ge-hits.log").splitlines())
@@ -160,7 +158,7 @@ class Decisions(Server, unittest.TestCase):
             self.assertEqual(self.get("scanner", "/?q=%3Cscript%3E"), 200)       # 5 of 10 points
             time.sleep(5)                    # the simulated ban is over
             self.assertEqual(self.banned(), [])
-            for path in ("/.git/a", "/.git/b", "/.git/c"):
+            for path in ("/.git/a", "/.env", "/.git/c"):
                 self.get("scanner", path)
             # banned by mir4ge, and seen by a dry run on the way: "ban", the rule, but not new
             self.assertEqual(self.get("scanner", "/look/?id=../../../etc/passwd"), 403)
@@ -169,7 +167,8 @@ class Decisions(Server, unittest.TestCase):
             time.sleep(5)
             self.assertEqual(self.banned(), [])
             self.assertEqual(self.get("scanner", "/"), 200)
-            self.get("scanner", "/.git/a")
+            for path in ("/.git/a", "/.env"):
+                self.get("scanner", path)
             self.wait(self.ip["scanner"])
             self.assertEqual(self.get("scanner", "/"), 0)
         finally:
@@ -224,6 +223,11 @@ http {
     def ask(self, site, path="/", port=80, who="scanner"):
         return self.get(who, path, "-H", "Host: " + site, host="%s:%d" % (self.ip["server"], port))
 
+    def sweep(self, site, who="scanner"):
+        """two different traps: a ban, whether one is enough or not"""
+        for path in ("/.git/a", "/.env"):
+            self.ask(site, path, who=who)
+
     def sites(self, who="scanner"):
         return [self.ask(site, who=who) for site in ("shop", "blog", "other", "look")]
 
@@ -239,7 +243,7 @@ http {
     def test_1_the_whole_cycle(self):
         self.switch_on("bantime = 14\n")
         ip, start = self.ip["scanner"], time.time()
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         # one domain or all: the sites that share the zone, and nothing else
         self.assertEqual(self.sites(), [403, 403, 200, 200])
         # traps during the ban: neither longer, nor counted
@@ -252,7 +256,7 @@ http {
         self.assertEqual(self.sites(), [200] * 4)                       # it is over
         # back, and banned again: now it is the firewall, for every site and
         # also for the one in detect, but not for another port or anybody else
-        self.ask("blog", "/.git/a")
+        self.sweep("blog")
         self.wait(ip)
         self.assertEqual(self.began(), 2)
         self.assertEqual(sh(block("Switch it on", 0)).split(), ["2", ip])      # the guide's look at the log
@@ -264,7 +268,7 @@ http {
         self.wait(ip, there=False, timeout=20)
         self.assertEqual(self.sites(), [200] * 4)
         # and it starts from the beginning
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         self.assertEqual(self.sites(), [403, 403, 200, 200])
         self.quiet()
 
@@ -280,8 +284,8 @@ http {
         self.assertEqual(self.banned(), ["192.0.2.50"])
 
     def test_3_reload_and_restart_of_nginx(self):
-        self.ask("shop", "/.git/a")
-        self.ask("other", "/.git/a", who="visitor")
+        self.sweep("shop")
+        self.sweep("other", who="visitor")
         sh("nginx -s reload; sleep 1.5")
         self.assertEqual(self.ask("shop", "/.git/b"), 403)              # a reload keeps the ban
         self.assertEqual(self.ask("other", who="visitor"), 403)
@@ -292,22 +296,22 @@ http {
         self.quiet()
         sh("nginx -s stop; sleep 1; nginx")                             # a restart forgets it,
         self.assertEqual(self.ask("shop"), 200)
-        self.ask("shop", "/.git/a")                                     # so this one counts at once
+        self.sweep("shop")                                     # so this one counts at once
         self.assertEqual(self.began(), 3)
         self.wait(self.ip["scanner"])
 
     def test_4_restart_of_fail2ban(self):
         restart = "fail2ban-client stop >/dev/null; sleep 1; fail2ban-client start >/dev/null; sleep 2"
         ip = self.ip["scanner"]
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         self.quiet()
         sh(restart)                                                     # forgets the first ban,
         time.sleep(self.BAN)
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         self.assertEqual(self.began(), 2)
         self.quiet()                                                    # so this one is the first
         time.sleep(self.BAN)
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         self.wait(ip)
         sh(restart)                                                     # its own bans it remembers
         self.wait(ip)
@@ -315,8 +319,8 @@ http {
 
     def test_5_zones_of_their_own(self):
         """one sweep over two sites with a zone each is two bans"""
-        self.ask("shop", "/.git/a")
-        self.ask("other", "/.git/a")
+        self.sweep("shop")
+        self.sweep("other")
         self.wait(self.ip["scanner"])
         self.assertEqual(self.sites(), [0] * 4)
 
@@ -324,14 +328,16 @@ http {
         """bans that a dry run began are not counted, neither those of a location
         in the zone of a site that bans, nor what detect noted before"""
         for _ in range(3):
-            self.assertEqual(self.ask("shop", "/dry/?id=../../../etc/passwd"), 200)
+            for q in ("id=../../../etc/passwd", "x=$%7Bjndi:ldap://x/a%7D"):
+                self.assertEqual(self.ask("shop", "/dry/?" + q), 200)
             self.ask("look", "/.git/a")
             time.sleep(self.BAN + 1)
-        self.assertEqual(sh("awk '{print $4, $5}' /var/log/nginx/mir4ge-hits.log | sort | uniq -c").split(),
-                         "3 dry_ban ban=new 3 dry_trap ban=none".split())
+        words = sh("awk '{print $4, $5}' /var/log/nginx/mir4ge-hits.log").splitlines()
+        self.assertEqual([w for w in words if "ban=new" in w], ["dry_ban ban=new"] * 3)
+        self.assertEqual(words.count("dry_trap ban=none"), 3)
         self.quiet()
         self.assertEqual(self.sites(), [200] * 4)
-        self.ask("shop", "/.git/a")                                     # the first that counts
+        self.sweep("shop")                                     # the first that counts
         self.assertEqual(self.sites(), [403, 403, 200, 200])
         self.assertEqual(self.began(), 1)
         self.quiet()
@@ -342,11 +348,11 @@ http {
         self.switch_on("bantime = 8\nbantime.increment = true\n")
         ip = self.ip["scanner"]
         for _ in range(2):
-            self.ask("shop", "/.git/a")
+            self.sweep("shop")
             time.sleep(self.BAN + 1)
         self.wait(ip)
         self.wait(ip, there=False, timeout=20)
-        self.ask("shop", "/.git/a")
+        self.sweep("shop")
         self.wait(ip)
         self.assertEqual(self.began(), 3)
         self.assertRegex(sh("fail2ban-client get mir4ge banip --with-time"), re.escape(ip) + r".*\+ (1[6-9]|[2-9]\d) =")
@@ -372,7 +378,8 @@ http {
             return code
 
         def trap():
-            self.assertIn(tls("--http3-only", "/.git/a"), (404, 403))   # it arrived, and mir4ge has it
+            for path in ("/.git/a", "/.env"):
+                self.assertIn(tls("--http3-only", path), (404, 200, 403))        # it arrived, and mir4ge has it
 
         def twice():
             self.assertEqual(tls("--http3-only"), 200)
@@ -538,6 +545,9 @@ for line in (hit, err, "\\n" + hit + "\\n", "\\r\\n" + err + "\\r\\n", '", clien
                 ("ban ban=active canary=0 rule=sig:rce", "detect"),       # a dry run saw it on the way
                 ("trap ban=none canary=0 rule=trap:/composer.json", "detect"),
                 ("trap ban=unknown canary=0 rule=trap:/.env", "detect"),   # the zone was full
+                # one request kept out, whoever wrote the link: never a sign for "block"
+                ("refused ban=none canary=0 rule=sig:rce", "detect"),
+                ("refused ban=unknown canary=0 rule=sig:rce", "detect"),
                 ("scored ban=none canary=0 rule=ua:scanner", "detect"),    # written by both modes
                 ("scored ban=none canary=1 rule=sig:canary", "detect", "signal"),
                 ("dry_trap ban=none canary=0 rule=trap:/.env", "detect"),

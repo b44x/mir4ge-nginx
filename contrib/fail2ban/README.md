@@ -21,7 +21,6 @@ sites, longer bans for those who return, mails, and bans that outlive a restart 
 | they see | a 403 | nothing: the connection is refused |
 | IPv6 | the network of the client, a /64 unless `ipv6_prefix` says otherwise | the one address |
 | behind a proxy or CDN | works, with the realip module | **does nothing**: the firewall sees the proxy |
-| one hit | bans | does not |
 | nginx is reloaded, or restarted | bans stay, or are forgotten | bans stay |
 | undo | restart nginx: all bans | `fail2ban-client set mir4ge unbanip ADDRESS` |
 
@@ -145,7 +144,8 @@ or delete the file.
 **Why does the first one leave `detect` alone?** It counts only requests for which
 mir4ge itself began a ban: `trap` or `ban`, with `ban=new`. To leave out the lines with
 `dry_` would not do. A signature or a User-Agent is `scored` in both modes, so such a line
-does not say whether anybody meant to ban. When a line does not say it clearly, nobody is banned.
+does not say whether anybody meant to ban. `refused` is one request that was kept out, and
+not whoever sent it: it may have been a link somebody else wrote. When a line does not say it clearly, nobody is banned.
 
 **How long is long enough?** A ban of mir4ge has a fixed end. Traps during the ban do not
 make it longer and are not counted, so the next one begins when the first is over, at the
