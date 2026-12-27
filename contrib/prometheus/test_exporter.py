@@ -1444,7 +1444,7 @@ def full_line(status, rule="", **more):
 # What the module writes for each kind of request in each mode (from the
 # status table of ngx_http_mir4ge_module.c): the profile, not the parser, is
 # the ground truth of the mode.
-WRITES = {"enforce": ["pass", "allow", "scored", "trap", "ban"],
+WRITES = {"enforce": ["pass", "allow", "scored", "refused", "trap", "ban"],
           "dry": ["pass", "allow", "scored", "dry_trap", "dry_ban"]}
 
 
@@ -1491,6 +1491,18 @@ class Modes(unittest.TestCase):
             got = by_mode(m, site)
             self.assertEqual(got, {**{k: 0 for k in ex.MODES}, mode: truth[site]}, site)
             self.assertEqual(get(m, "mir4ge_exporter_mode_conflicts_total", site=site), 0)
+
+    def test_refused_is_a_refusal_and_no_ban(self):
+        p = self.log("x", [line(mir4ge="refused", ban="none", status=403, mechanism="sig"),
+                           line(mir4ge="refused", ban="none", status=403),
+                           line(mir4ge="ban", ban="active", status=403)])
+        m = metrics(["--log", f"x={p}", "--mode", "x=dry", "--detections", "x=access"])
+        self.assertEqual(get(m, "mir4ge_events_total", site="x", mode="enforce", event="refused"), 2)
+        self.assertEqual(get(m, "mir4ge_refusals_total", site="x", outcome="403"), 3)
+        self.assertEqual(get(m, "mir4ge_ban_starts_observed_total", site="x", mode="enforce", source="access_log"), 0)
+        self.assertEqual(get(m, "mir4ge_detections_total", site="x", mode="enforce", mechanism="sig", ban_started="no"), 1)
+        self.assertEqual(get(m, "mir4ge_exporter_events_without_mechanism_total", site="x"), 1)
+        self.assertEqual(get(m, "mir4ge_exporter_mode_conflicts_total", site="x"), 3)       # block, declared dry
 
     def test_a_wrong_declaration_loses_to_the_status_and_is_counted(self):
         p = self.log("x", [line(mir4ge="dry_trap"), line(mir4ge="dry_ban"), line(mir4ge="pass")])

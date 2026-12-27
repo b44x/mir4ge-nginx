@@ -348,11 +348,12 @@ fz_check_sig_order(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf,
     ngx_uint_t canary, ngx_http_mir4ge_sig_t *got_canary)
 {
     ngx_uint_t              i, n, looked;
-    ngx_http_mir4ge_sig_t  *sig, *first, *hit;
+    ngx_http_mir4ge_sig_t  *sig, *first, *refuse, *hit;
 
     sig = lcf->sigs ? lcf->sigs->elts : NULL;
     n = lcf->sigs ? lcf->sigs->nelts : 0;
     first = NULL;
+    refuse = NULL;
     hit = NULL;
     looked = 0;
 
@@ -364,16 +365,20 @@ fz_check_sig_order(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf,
                 first = &sig[i];
             }
 
+            if (refuse == NULL && sig[i].refuse) {
+                refuse = &sig[i];
+            }
+
             if (hit == NULL && sig[i].canary) {
                 hit = &sig[i];
             }
         }
     }
 
-    /* the first match, and the first canary that matched, whatever came
-     * before it */
+    /* the first match, but the first with "refuse" if there is one, and the
+     * first canary that matched, whatever came before it */
 
-    FZ_CHECK(got == first);
+    FZ_CHECK(got == (refuse ? refuse : first));
     FZ_CHECK(got_canary == hit);
     FZ_CHECK(canary == (hit ? NGX_HTTP_MIR4GE_CANARY_HIT
                         : looked ? NGX_HTTP_MIR4GE_CANARY_MISS

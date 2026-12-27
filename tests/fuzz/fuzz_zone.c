@@ -93,7 +93,7 @@ static ngx_uint_t
 fz_tree_check(ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel,
     ngx_uint_t *black)
 {
-    ngx_uint_t               n, bl, br;
+    ngx_uint_t               n, in_left, bl, br;
     ngx_http_mir4ge_node_t  *mn;
 
     if (node == sentinel) {
@@ -101,7 +101,7 @@ fz_tree_check(ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel,
         return 0;
     }
 
-    n = fz_tree_check(node->left, sentinel, &bl);
+    in_left = fz_tree_check(node->left, sentinel, &bl);
 
     mn = (ngx_http_mir4ge_node_t *) node;
 
@@ -111,12 +111,22 @@ fz_tree_check(ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel,
 
     if (mn->len > 16) {
         /* a 404 bucket: never scored, never banned */
-        FZ_CHECK(mn->nf_period >= 1000 && mn->score == 0
+        FZ_CHECK(mn->u.nf.period >= 1000 && mn->score == 0
                  && mn->ban_until == 0);
-        FZ_CHECK(mn->nf_excess <= 100000ULL * 1000);
+        FZ_CHECK(mn->u.nf.excess <= 100000ULL * 1000);
 
     } else {
-        FZ_CHECK(mn->nf_period == 0);
+        FZ_CHECK(mn->u.seen.period == 0);
+
+        /* the rules hit last, none of them twice, no gaps */
+        for (n = 0; n + 1 < NGX_HTTP_MIR4GE_SEEN; n++) {
+            FZ_CHECK(mn->u.seen.rules[n] || mn->u.seen.rules[n + 1] == 0);
+            FZ_CHECK(mn->u.seen.rules[n] == 0
+                     || mn->u.seen.rules[n] != mn->u.seen.rules[n + 1]);
+        }
+
+        FZ_CHECK(mn->u.seen.rules[0] == 0
+                 || mn->u.seen.rules[0] != mn->u.seen.rules[2]);
     }
 
     if (node->left != sentinel) {
@@ -140,7 +150,7 @@ fz_tree_check(ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel,
 
     fz_prev = mn;
 
-    n += 1 + fz_tree_check(node->right, sentinel, &br);
+    n = in_left + 1 + fz_tree_check(node->right, sentinel, &br);
 
     FZ_CHECK(bl == br);
     *black = bl + ngx_rbt_is_black(node);
@@ -265,6 +275,25 @@ fz_client(ngx_http_mir4ge_ctx_t *ctx, uint8_t who, ngx_flag_t dry_run,
 }
 
 
+/* the rules of a request, few enough to come again; returns their points */
+
+static ngx_uint_t
+fz_hits(ngx_http_mir4ge_ctx_t *ctx, ngx_uint_t n)
+{
+    ngx_uint_t  k, sum;
+
+    for (k = 0, sum = 0; k < NGX_HTTP_MIR4GE_HITS; k++) {
+        if (n & (1 << k)) {
+            ctx->hits[k].rule = (uint32_t) (1 + k * 10 + (n >> 2) % 5);
+            ctx->hits[k].score = 1 + (n + k) % 12;
+            sum += ctx->hits[k].score;
+        }
+    }
+
+    return sum ? sum : n;
+}
+
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -290,6 +319,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     zone.ban_time = 1 + data[1] % 120;
     zone.window = 1 + data[2] % 120;
     zone.ipv6_prefix = 32 + data[3] % 97;
+    zone.repeat = data[0] / 30;             /* 0: off */
 
     fz_zone_init(&shm_zone, &zone);
     baseline = fz_slab_used(zone.shpool);
@@ -311,7 +341,8 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
             /* sometimes the zone has no memory left at all */
             fz_alloc_fail = (op % 6 == 1 && (b & 0x40));
-            rc = ngx_http_mir4ge_lookup(&zone, &ctx, b % 40, now, &score);
+            rc = ngx_http_mir4ge_lookup(&zone, &ctx, fz_hits(&ctx, b % 40),
+                                        now, &score);
             fz_alloc_fail = 0;
 
             FZ_CHECK(rc == NGX_ERROR || rc == NGX_HTTP_MIR4GE_CLEAN

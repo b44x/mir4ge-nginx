@@ -63,7 +63,15 @@ it is there twice, which does no harm.
 
 New, if you want them, are the [modes](README.md#detect-then-block): copy `modes.conf`,
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
-`ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`. The Docker image has them.
+`ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`, and `rules/sigs-block.conf` to
+`/etc/nginx/mir4ge/rules/`. The Docker image has them. **Restart nginx with the new
+module before you use them:** a reload goes on with the old one, which does not know `repeat`
+and `refuse`, though `nginx -t` says that all is well.
+
+New words in the log, only where you use `refuse`: `$mir4ge_status` can be `refused`. Does
+something of yours count refusals or act on `$mir4ge_status`? `refused` is one request that got
+403, not a ban. Update the exporter first: the one from before counts such a line as the event
+`other` and not as a refusal.
 
 The [examples](examples) use them and do not start with an older image. Do you run one from a
 clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.

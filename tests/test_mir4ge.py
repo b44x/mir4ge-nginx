@@ -3604,6 +3604,199 @@ mir4ge_zone zone=p:1m; %s
         self.assertLess(self.PER_SITE, 150, "KB for the rules of each more site")
 
 
+class RefuseAndRepeat(unittest.TestCase):
+    """"refuse" of a signature: this request, not the address.  "repeat" of a
+    zone: the same rule again is no new evidence.  Without them, all as before."""
+
+    PORT = 18993
+    A, B, C, D = ("mir4ge_trap /a/ score=10 name=a;", "mir4ge_ua bbb score=5 name=b;",
+                  'mir4ge_sig "ccc" in=args score=5 name=c;', "mir4ge_trap /d/ score=10 name=d;")
+    R = 'mir4ge_sig "jndi" in=args score=5 name=rce refuse;'
+    ZONE = "threshold=100 ban=2s window=3s repeat=1"
+
+    start, stop = SharedPatterns.start, SharedPatterns.stop
+    workers, reload = SharedPatterns.workers, SharedPatterns.reload
+
+    def setUp(self):
+        self.prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, self.prefix, True)
+        self.proc = None
+        self.addCleanup(self.stop)
+
+    def conf(self, *sites, zone=ZONE, more=""):
+        """sites of (name, directives), each with a zone of its own if they say so"""
+        with open(os.path.join(self.prefix, "conf/p.conf"), "w") as f:
+            f.write("load_module %s;\ndaemon off; worker_processes 2; error_log logs/error.log info; pid logs/p.pid;\n"
+                    "events { worker_connections 512; }\nhttp { access_log off; set_real_ip_from 127.0.0.1;"
+                    " real_ip_header X-Forwarded-For; root html; mir4ge_action deny;\n"
+                    "log_format app $remote_addr; mir4ge_zone zone=z:1m %s; mir4ge_zone zone=y:1m %s;\n"
+                    "server { listen 127.0.0.1:18992; set_real_ip_from 127.0.0.1; access_log logs/app.log app;"
+                    " location / { return 200 app; } }\n%s\n%s}\n" % (MODULE, zone, zone, more, "".join(
+                        "server { listen 127.0.0.1:%d; server_name %s; add_header X-S $mir4ge_score always;"
+                        " add_header X-St $mir4ge_status always; proxy_set_header X-Forwarded-For $remote_addr;"
+                        " %s location / { try_files $uri /index.html; } location /app/ { proxy_pass http://127.0.0.1:18992; } }\n"
+                        % (self.PORT, n, body) for n, body in sites)))
+        if self.proc:
+            self.reload()
+        else:
+            self.start()
+
+    def ask(self, ip, path="/", host="s", ua="x", **headers):
+        status, h, _ = request(self.PORT, path, ip, ua=ua, headers=dict(headers, Host=host))
+        self.answer = h
+        return status, int(h.get("x-s") or 0), h.get("x-st")
+
+    def points(self, *a, **k):
+        return self.ask(*a, **k)[1]
+
+    def app_saw(self, ip):
+        time.sleep(0.1)
+        return slurp(os.path.join(self.prefix, "logs/app.log")).split().count(ip)
+
+    def test_refused_is_not_banned(self):
+        self.conf(("s", "mir4ge zone=z;" + self.R), zone="threshold=20 ban=2s window=30s repeat=1")
+        ip = fresh_ip()
+        self.assertEqual(self.ask(ip, "/app/?q=jndi"), (403, 5, "refused"))
+        self.assertEqual(self.answer.get("cache-control"), "no-store")
+        self.assertEqual(self.ask(ip, "/app/"), (200, 5, "pass"))
+        for n in range(14):
+            self.assertEqual(self.ask(ip, "/app/?q=jndi"), (403, 6 + n, "refused"))
+        self.assertEqual(self.ask(ip, "/app/")[0], 200)
+        self.assertEqual(self.ask(ip, "/app/?q=jndi"), (403, 20, "ban"))        # the points still count
+        self.assertEqual(self.ask(ip, "/app/")[::2], (403, "ban"))
+        self.assertEqual(self.app_saw(ip), 2)
+        # an ordinary request, however often, is none of its business
+        for _ in range(50):
+            self.assertEqual(self.ask("192.0.2.1", "/?q=hello"), (200, 0, "pass"))
+
+    def test_nothing_hides_a_payload(self):
+        """not a weaker match in front, not a trap in stealth mode, not an error
+        page of the application, not a canary, not another action"""
+        self.conf(
+            ("s", "mir4ge zone=z;" + self.C + 'mir4ge_sig "key7" name=canary score=1;' + self.R),
+            ("trap", "mir4ge zone=z; mir4ge_stealth on; mir4ge_trap /app/t score=1;" + self.R),
+            ("page", "mir4ge zone=z; error_page 403 404 = @app; location @app { proxy_pass http://127.0.0.1:18992; }" + self.R),
+            ("own", "mir4ge zone=z; error_page 403 /403.html;" + self.R),
+            ("tar", "mir4ge zone=z; mir4ge_action tarpit;" + self.R),
+            ("lost", "mir4ge zone=z; error_page 404 = @app; location @app { proxy_pass http://127.0.0.1:18992; }"
+                     " location /gone { return 404; } mir4ge_trap /gone/t score=1;" + self.R))
+        ip = fresh_ip()
+        self.assertEqual(self.ask(ip, "/app/?ccc&jndi"), (403, 5, "refused"))
+        self.assertEqual(self.ask(ip, "/app/?ccc&key7&jndi")[::2], (403, "refused"))
+        self.assertEqual(self.ask(ip, "/app/?ccc")[::2], (200, "scored"))
+        self.assertEqual(self.app_saw(ip), 1)
+        ip = fresh_ip()
+        self.assertEqual(self.ask(ip, "/app/t?jndi", "trap")[::2], (404, "trap"))
+        self.assertEqual(self.ask(ip, "/app/t", "trap")[::2], (200, "trap"))     # stealth, as before
+        self.assertEqual(self.app_saw(ip), 1)
+        ip = fresh_ip()
+        self.assertEqual(self.ask(ip, "/?jndi", "page")[::2], (403, "refused"))
+        self.assertEqual(request(self.PORT, "/?jndi", ip, headers={"Host": "own"})[::2], (403, b"custom 403\n"))
+        self.assertEqual(self.ask(ip, "/?jndi", "tar")[::2], (403, "refused"))
+        for path in ("/gone?jndi", "/gone/t?jndi"):
+            self.assertIn(self.ask(ip, path, "lost")[0], (403, 404))
+        self.assertEqual(self.app_saw(ip), 0)
+
+    def test_refused_when_the_zone_is_full(self):
+        self.conf(("s", "mir4ge zone=tiny;" + self.R), more="mir4ge_zone zone=tiny:32k threshold=100 repeat=1;")
+        for n in range(600):
+            self.assertEqual(self.ask("10.1.%d.%d" % (n // 250, n % 250 + 1), "/app/?jndi")[0], 403)
+
+    def test_a_repeated_rule_is_one_point(self):
+        self.conf(("s", "mir4ge zone=z;" + self.A))
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/a/%d" % n) for n in range(3)], [10, 11, 12])
+        time.sleep(4.1)                                                         # after the window, in full
+        self.assertEqual([self.points(ip, "/a/") for _ in range(2)], [10, 11])
+        self.conf(("s", "mir4ge zone=y;" + self.A + self.D), zone="threshold=20 ban=2s window=30s repeat=1")
+        ip = fresh_ip()
+        self.points(ip, "/a/")
+        self.points(ip, "/d/")
+        self.assertEqual(self.ask(ip)[0], 403)
+        time.sleep(3.1)                                                         # and after a ban
+        self.assertEqual([self.points(ip, "/a/") for _ in range(2)], [10, 11])
+
+    def test_each_rule_of_a_request_for_itself(self):
+        self.conf(("s", "mir4ge zone=z;" + self.A + self.B + self.C + self.D
+                   + 'mir4ge_sig "eee" in=args score=5 name=e; mir4ge_sig "fff" in=args score=5 name=f;'))
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/a/?ccc", ua="bbb") for _ in range(2)], [20, 23])
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, p) for p in ("/a/", "/a/?ccc")], [10, 16])
+        # the new ones do not push out one that comes again in the same request
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/?" + x) for x in ("ccc", "eee", "fff")], [5, 10, 15])
+        self.assertEqual(self.points(ip, "/a/?ccc", ua="bbb"), 15 + 10 + 5 + 1)
+
+    def test_the_same_rule_wherever_it_stands(self):
+        zone = "threshold=100 ban=2s window=60s repeat=1"
+        sites = [("s", "mir4ge zone=z;" + self.A + self.B + self.C + self.D),
+                 ("s2", "mir4ge zone=z;" + self.D + self.A), ("s3", "mir4ge zone=y;" + self.A)]
+        self.conf(*sites, zone=zone)
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/a/", h) for h in ("s", "s2", "s3", "s3")], [10, 11, 10, 11])
+        self.conf(("s", "mir4ge zone=z; mir4ge_trap /new/;" + self.D + self.C + self.B + self.A), zone=zone)
+        self.assertEqual([self.points(ip, p) for p in ("/a/", "/?ccc", "/d/")], [12, 17, 27])
+
+    def test_changing_repeat_with_a_reload(self):
+        """what was hit is remembered to the end of the window, also while repeat is off"""
+        ip, got = fresh_ip(), []
+        for repeat in ("repeat=1", "repeat=3", "", "repeat=1"):
+            self.conf(("s", "mir4ge zone=z;" + self.A), zone="threshold=100 ban=2s window=60s " + repeat)
+            got.append(self.points(ip, "/a/"))
+        self.assertEqual(got, [10, 13, 23, 24])
+        # a rule first hit while it is off is not remembered
+        ip, got = fresh_ip(), []
+        for repeat in ("", "repeat=1", "repeat=1"):
+            self.conf(("s", "mir4ge zone=z;" + self.A), zone="threshold=100 ban=2s window=60s " + repeat)
+            got.append(self.points(ip, "/a/"))
+        self.assertEqual(got, [10, 20, 21])
+
+    def test_a_dry_run_refuses_nothing_and_counts_apart(self):
+        rules = self.A + self.R
+        self.conf(("s", "mir4ge zone=z; mir4ge_dry_run on;" + rules), ("s2", "mir4ge zone=z;" + rules))
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/a/") for _ in range(2)], [10, 11])
+        self.assertEqual(self.ask(ip, "/app/?jndi"), (200, 16, "scored"))
+        self.assertNotIn("cache-control", self.answer)
+        self.assertEqual([self.points(ip, "/a/", "s2") for _ in range(2)], [10, 11])
+        self.assertEqual(self.ask(ip, "/app/?jndi", "s2"), (403, 16, "refused"))
+
+    def test_missing_pages_and_canaries_count_in_full(self):
+        self.conf(("s", 'mir4ge zone=z; mir4ge_notfound 3/10s score=5; mir4ge_sig "key7" name=canary score=20;'
+                        " location /n/ { }" + self.A))
+        ip = fresh_ip()
+        self.assertEqual(self.points(ip, "/a/"), 10)
+        for _ in range(4):
+            self.ask(ip, "/n/x")
+        time.sleep(0.1)
+        self.assertEqual(self.points(ip, "/a/"), 16)
+        self.assertEqual([self.points(ip, "/?key7") for _ in range(2)], [36, 56])
+
+    def test_without_them_as_before(self):
+        self.conf(("s", "mir4ge zone=z;" + self.A + self.C), zone="threshold=100 ban=2s window=30s")
+        ip = fresh_ip()
+        self.assertEqual([self.points(ip, "/a/?ccc") for _ in range(3)], [15, 30, 45])
+
+    def test_what_nginx_says_to_a_wrong_value(self):
+        for zone, site, message in (("repeat=0", "", 'invalid repeat "repeat=0"'), ("repeat=1001", "", "invalid repeat"),
+                                    ("repeat=x", "", "invalid repeat"), ("", 'mir4ge_sig "x" refuse=1;', "invalid parameter"),
+                                    ("", "mir4ge_trap /x refuse;", "invalid parameter")):
+            with open(os.path.join(self.prefix, "conf/t.conf"), "w") as f:
+                f.write("load_module %s; events {} http { mir4ge_zone zone=z:1m %s; server { listen 127.0.0.1:%d; mir4ge zone=z; %s } }"
+                        % (MODULE, zone, self.PORT, site))
+            p = subprocess.run([NGINX, "-t", "-p", self.prefix, "-c", "conf/t.conf"], capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, zone + site)
+            self.assertIn(message, p.stderr)
+
+    def test_the_two_files_have_the_same_patterns(self):
+        common, block = ([l for l in slurp(os.path.join(ROOT, "rules", n)).splitlines() if l.startswith("mir4ge_sig")]
+                         for n in ("sigs-common.conf", "sigs-block.conf"))
+        self.assertEqual([l.replace(" refuse;", ";") for l in block], common)
+        self.assertEqual([re.search(r"name=([\w-]+) refuse;", l)[1] for l in block if "refuse" in l],
+                         ["rce", "ssti", "lfi-ssrf"])
+
+
 class NoStore(unittest.TestCase):
     """What only one client is told, no cache may keep: whatever page the site
     answers a ban with.  Everybody else's answers stay as they are."""
@@ -4107,7 +4300,8 @@ http {
         """Plain locations, each with one mode for the whole request (no internal
         redirect, no "mir4ge_dry_run" of their own): "trap" and "ban" are written by
         block only, "scored" by both.  The start of a ban is "trap" or "ban" with
-        the state "new"; later refusals are "ban" too, but "active"."""
+        the state "new"; later refusals are "ban" too, but "active".  "refused" is
+        block only as well, and no ban."""
         hits = (("/.env", {}), ("/.git/x", {}), (self.breadcrumb, {}), (self.secret, {}),
                 ("/", {"ua": "sqlmap/1.7"}), ("/?id=../../../etc/passwd", {}),
                 ("/?q=%3Cscript%3E", {}), ("/", {"headers": {"Authorization": "Bearer " + self.token}}))
@@ -4119,12 +4313,13 @@ http {
                 request(port, "/", ip)
                 first, later = self.log(ip)
                 seen.setdefault(port, []).append(first[1])
-                banned = first[1] in ("trap", "ban")
-                self.assertEqual(first[3], "new" if banned else "none")
+                banned = first[3] == "new"
+                self.assertEqual(banned, port == self.BLOCK and first[5] in (
+                    "trap:breadcrumb", "trap:secret", "sig:canary"), first)
                 self.assertEqual((later[1], later[3]),
                                  ("ban", "active") if banned else ("pass", "none"))
         self.assertEqual(seen[self.DETECT], ["dry_trap"] * 4 + ["scored"] * 4)
-        self.assertEqual(seen[self.BLOCK], ["trap"] * 4 + ["ban", "ban", "scored", "ban"])
+        self.assertEqual(seen[self.BLOCK], ["trap"] * 4 + ["scored", "refused", "scored", "ban"])
 
     def test_decoys_look_the_same_in_both_modes(self):
         # one file, whether the module or nginx sends it
@@ -4149,7 +4344,9 @@ http {
     def test_block_in_one_location_of_a_server_in_detect(self):
         ip, other = fresh_ip(), fresh_ip()
         self.assertEqual(request(18987, "/admin/", ip)[0], 200)
-        request(18987, "/admin/?file=/etc/passwd", ip)
+        self.assertEqual(request(18987, "/admin/?file=/etc/passwd", ip)[0], 403)
+        self.assertEqual(request(18987, "/admin/", ip)[0], 200)         # that request, not the address
+        request(18987, "/admin/?x=%24%7Bjndi:ldap://x/%7D", ip)
         self.assertEqual(request(18987, "/admin/", ip)[0], 403)
         self.assertEqual(request(18987, "/", ip)[0], 200)               # the rest is in detect
         self.assertEqual(request(18987, "/admin/", other)[0], 200)
@@ -4160,7 +4357,10 @@ http {
 
     def test_block(self):
         ip, other = fresh_ip(), fresh_ip()
-        self.assertEqual(request(self.BLOCK, "/.env", ip)[0], 200)
+        for _ in range(5):                                              # one thing, seen five times
+            self.assertEqual(request(self.BLOCK, "/.env", ip)[0], 200)
+            self.assertEqual(request(self.BLOCK, "/", ip)[0], 200)
+        self.assertEqual(request(self.BLOCK, "/.git/config", ip)[0], 200)
         for path in ("/", "/app/x", "/plainfile"):
             self.assertEqual(request(self.BLOCK, path, ip)[0], 403)
             self.assertEqual(request(self.BLOCK, path, other)[0], 200)
@@ -4172,7 +4372,7 @@ http {
             request(self.BLOCK, "/nothing-%d" % n, other)
         self.assertEqual(request(self.BLOCK, "/", other)[0], 200)
         self.assertRegex(slurp(os.path.join(self.dir, "modes.conf")),
-                         r"zone=mir4ge_block:10m threshold=10 ban=10m window=10m;")
+                         r"zone=mir4ge_block:10m threshold=20 ban=10m window=10m repeat=1;")
 
     def test_server_conf_is_what_it_was(self):
         ip = fresh_ip()
@@ -4195,11 +4395,11 @@ http {
             self.assertEqual((ask("/", shared), ask("/both/", shared)), (200, 200), shared)
             self.assertEqual(ask("/own/", shared), 200)
         visitor, other = "203.0.113.201", "2001:db8:201::1"
-        ask("/.git/x", visitor)
+        ask("/.git/x", visitor), ask("/.env", visitor)
         self.assertEqual([ask(p, visitor) for p in ("/", "/own/", "/both/")], [403] * 3)
         self.assertEqual(ask("/", other), 200)
         # as the guide warns: a list of its own replaces that of the server
-        ask("/own/?x=%24%7Bjndi:ldap://x/%7D", "172.18.0.9")
+        ask("/own/?x=%24%7Bjndi:ldap://x/%7D", "172.18.0.9"), ask("/own/.env", "172.18.0.9"), ask("/own/?f=/etc/passwd", "172.18.0.9")
         self.assertEqual((ask("/own/", "172.18.0.9"), ask("/", "172.18.0.9"), ask("/both/", "172.18.0.9")), (403, 200, 200))
 
     def switch(self, mode):
@@ -4209,7 +4409,7 @@ http {
         deadline = time.time() + 10
         while True:
             probe = fresh_ip()
-            request(self.DETECT, "/.env", probe)
+            request(self.DETECT, "/.env", probe), request(self.DETECT, "/.git/config", probe)
             if request(self.DETECT, "/", probe)[0] == {"block": 403, "detect": 200}[mode]:
                 break
             self.assertLess(time.time(), deadline)
@@ -4222,7 +4422,8 @@ http {
             request(self.DETECT, "/.env", ip)
         self.switch("block")
         self.assertEqual(request(self.DETECT, "/", ip)[0], 200)        # nothing carried over
-        self.assertEqual(request(self.DETECT, "/.env", ip)[0], 200)
+        for path in ("/.env", "/.git/config"):
+            self.assertEqual(request(self.DETECT, path, ip)[0], 200)
         self.assertEqual(request(self.DETECT, "/", ip)[0], 403)
         self.switch("detect")
         # banned a moment ago, and free: this is the way out in a hurry
