@@ -384,6 +384,9 @@ function shipped(    d) {
     d = words[1]
     if (d ~ /^mir4ge(_|$)/ || verdict() == 1) return 1
     if (d == "map") return words[3] ~ /^[$]mir4ge_/
+    # the decoys of detect.conf
+    if (d == "location") return nw == 3 && words[2] == "=" && words[3] ~ /^\/\.(env|git\/(config|HEAD))$/
+    if (d == "alias") return words[2] ~ /\/mir4ge\/fake\/[a-zA-Z-]+\.txt$/
     return 0
 }
 function bare(d,    k) {

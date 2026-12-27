@@ -19,6 +19,7 @@ import http.client
 import json
 import itertools
 import os
+import random
 import re
 import shutil
 import signal
@@ -366,7 +367,7 @@ def make_prefix():
                     os.path.join(prefix, "conf/mir4ge/fake"))
     shutil.copytree(os.path.join(ROOT, "rules"),
                     os.path.join(prefix, "conf/mir4ge/rules"))
-    for name in ("http.conf", "server.conf"):
+    for name in os.listdir(os.path.join(ROOT, "conf")):
         shutil.copy(os.path.join(ROOT, "conf", name),
                     os.path.join(prefix, "conf/mir4ge", name))
     shutil.copy(os.path.join(ROOT, "examples", "static-site.conf"),
@@ -3588,6 +3589,12 @@ mir4ge_zone zone=p:1m; %s
             self.write("".join("server { listen 127.0.0.1:%d; server_name s%d; mir4ge zone=p; %s }\n" % (
                 self.PORT, i, rules) for i in range(n)))
             self.start()
+            # nginx takes connections before it has compiled all patterns; with the
+            # workers there, it has
+            deadline = time.time() + 30
+            while len(self.workers()) < 2:
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
             with open("/proc/%d/smaps_rollup" % self.proc.pid) as f:
                 kb = sum(int(x) for x in re.findall(r"^(?:Private|Shared)_Dirty:\s+(\d+)", f.read(), re.M))
             self.stop()
@@ -3803,6 +3810,322 @@ http { access_log off; keepalive_timeout 3s; set_real_ip_from 127.0.0.1; real_ip
             self.assertEqual(look(), [200, 200, 200])
             request(18994, "/.git/x", bad)
             self.assertEqual(look(), [403, 200, 403])       # one /48 now
+
+
+class Modes(unittest.TestCase):
+    """conf/modes.conf with detect.conf and block.conf, on what mir4ge-init
+    wrote.  An nginx of its own, with one worker."""
+
+    DETECT, BLOCK, OFF, OLD, APP = 18981, 18982, 18983, 18984, 18985
+    SITE = """
+        root html;
+        location / { try_files $uri $uri/ =404; }
+        location /app/ { proxy_pass http://127.0.0.1:18985; }
+        location /front/ { try_files $uri /app/front; }
+        location /page/ { ssi on; default_type text/html; alias html/ssi/; }
+        # not a word of mir4ge-init: a secret trap could be in it
+        location /members/ { auth_basic x; auth_basic_user_file none; }
+        location ~ /\\.(?!well-known/) { deny all; }
+        error_page 404 /404.html;
+    """
+    CONF = """
+load_module %s;
+daemon off; worker_processes 1; error_log logs/error.log info; pid logs/m.pid;
+events {}
+http {
+    include mir4ge/modes.conf;
+    set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;
+    log_format state '$remote_addr "$request" $status $mir4ge_status '
+                     '$mir4ge_score $mir4ge_ban_state $mir4ge_canary_hit $mir4ge_rule';
+    access_log logs/state.log state;
+    server { listen 127.0.0.1:18981; include mir4ge/%s.conf; %s }
+    server { listen 127.0.0.1:18982; include mir4ge/block.conf; %s }
+    server { listen 127.0.0.1:18983; %s }
+    server { listen 127.0.0.1:18984; include mir4ge/server.conf; %s }
+    server { listen 127.0.0.1:18986; include mir4ge/detect.conf; root html;
+             auth_basic x; auth_basic_user_file none; }
+    server { listen 127.0.0.1:18987; include mir4ge/detect.conf; root html;
+             location /admin/ { include mir4ge/block.conf; try_files /index.html =404; } }
+    server { listen 127.0.0.1:18989; include mir4ge/block-docker.conf; root html;
+             location / { try_files /index.html =404; }
+             location /own/ { mir4ge_allow 198.51.100.91; try_files /index.html =404; }
+             location /both/ { mir4ge_allow 198.51.100.91; include mir4ge/allow-private.conf; try_files /index.html =404; } }
+    server { listen 127.0.0.1:18985; access_log off; location / { root html; try_files /index.html =404; } }
+}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prefix = make_prefix()
+        cls.addClassCleanup(shutil.rmtree, cls.prefix, True)
+        d = cls.dir = os.path.join(cls.prefix, "conf/mir4ge")
+        subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init"), d],
+                       check=True, capture_output=True)
+        with open(os.path.join(d, "detect.conf")) as f:
+            conf = f.read()
+        with open(os.path.join(d, "detect.conf"), "w") as f:
+            f.write(conf.replace("/etc/nginx/mir4ge", d))
+        cls.write("detect")
+        with open(os.path.join(cls.prefix, "logs/stderr.log"), "wb") as err:
+            cls.proc = subprocess.Popen([NGINX, "-p", cls.prefix, "-c", "conf/m.conf"],
+                                        stderr=err)
+        cls.addClassCleanup(cls.stop)
+        deadline = time.time() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", cls.DETECT), 1).close()
+                break
+            except OSError:
+                if time.time() > deadline or cls.proc.poll() is not None:
+                    raise RuntimeError(slurp(os.path.join(cls.prefix, "logs/stderr.log")))
+                time.sleep(0.1)
+        cls.breadcrumb = re.search(r"^mir4ge_trap (/\S+) ", slurp(
+            os.path.join(d, "local/breadcrumbs.conf")), re.M).group(1)
+        cls.secret = re.search(r"^mir4ge_trap (/\S+) ", slurp(
+            os.path.join(d, "local/secret-traps.conf")), re.M).group(1)
+        cls.token = re.search(r"INTERNAL_API_(?:TOKEN|KEY)=(\w+)", slurp(
+            os.path.join(d, "fake/env.txt"))).group(1)
+
+    @classmethod
+    def write(cls, first):
+        with open(os.path.join(cls.prefix, "conf/m.conf"), "w") as f:
+            f.write(cls.CONF % ((MODULE, first) + (cls.SITE,) * 4))
+
+    @classmethod
+    def stop(cls):
+        cls.proc.send_signal(signal.SIGQUIT)
+        try:
+            cls.proc.wait(15)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+            cls.proc.wait()
+
+    def log(self, ip, last=0):
+        """what the access log has for IP, once every request is in"""
+        deadline = time.time() + 5
+        while True:
+            with open(os.path.join(self.prefix, "logs/state.log")) as f:
+                lines = [state_of(l) for l in f if l.startswith(ip + " ")]
+            if len(lines) >= _sent[ip] or time.time() > deadline:
+                return lines[-last:]
+            time.sleep(0.02)
+
+    def warned(self, ip):
+        with open(os.path.join(self.prefix, "logs/error.log")) as f:
+            return [l for l in f if "[warn]" in l and "mir4ge: " in l and "key=%s " % ip in l]
+
+    def everything(self):
+        """(path, headers, user agent): each mechanism, on every kind of
+        location"""
+        paths = ["/", "/plainfile", "/app/x", "/front/x", "/page/page.html", "/missing",
+                 "/members/x", "/.env", "/.git/config", "/.git/HEAD", "/.git/index",
+                 "/.env.production", "/app/.env", "/backup.zip", "/HNAP1/",
+                 "/front/.git/config", "/page/.env", self.secret + "/a", self.breadcrumb,
+                 self.breadcrumb + "/login"]
+        for path in paths:
+            yield path, {}, "Mozilla/5.0"
+            yield path, {}, "sqlmap/1.8"
+            yield path, {"Authorization": "Bearer " + self.token}, "Mozilla/5.0"
+            yield path + "?x=%24%7Bjndi:ldap://a/%7D", {}, "Mozilla/5.0"
+
+    def test_detect_answers_as_if_mir4ge_were_off(self):
+        decoys = {"/.env": "env.txt", "/.git/config": "git-config.txt",
+                  "/.git/HEAD": "git-HEAD.txt"}
+        ip = fresh_ip()
+        for _ in range(3):
+            for path, headers, ua in self.everything():
+                got = request(self.DETECT, path, ip, headers=headers, ua=ua)
+                fake = decoys.get(path.split("?")[0])
+                with self.subTest(path=path, headers=headers, ua=ua):
+                    if fake:
+                        self.assertEqual((got[0], got[2].decode()), (200, slurp(
+                            os.path.join(self.dir, "fake", fake))))
+                    else:
+                        off = request(self.OFF, path, ip, headers=headers, ua=ua)
+                        self.assertEqual(got[::2], off[::2])
+
+    def test_detect_refuses_nobody_beyond_the_threshold(self):
+        # Points add up: 100 hits on a secret trap reach any threshold there
+        # is.  What happens then is a simulated ban.
+        ip = fresh_ip()
+        for n in range(130):
+            self.assertEqual(request(self.DETECT, self.secret + "/x", ip)[0], 404)
+            self.assertEqual(request(self.DETECT, "/", ip)[0], 200)
+        states = {l[1] for l in self.log(ip)}
+        self.assertIn("dry_ban", states)
+        self.assertFalse(states & {"ban", "trap"})
+        # so "new" alone does not mean that nginx refuses anybody
+        self.assertIn(("dry_trap", "new"), {(l[1], l[3]) for l in self.log(ip)})
+        self.assertEqual(request(self.DETECT, "/app/x", ip)[0], 200)
+        # that ban is short: on a slow machine it was over before the loop was, and
+        # points add up again.  Begin with one that has just started
+        for n in range(1000):
+            if self.log(ip)[-1][1] == "dry_ban":
+                break
+            request(self.DETECT, self.secret + "/x", ip)
+        # a second later hits have their names again
+        time.sleep(2.1)
+        request(self.DETECT, self.breadcrumb, ip)
+        self.assertEqual(self.log(ip, 1)[0][1:6],
+                         ["dry_trap", "1000", "none", "0", "trap:breadcrumb"])
+        # nor do missing pages ban
+        ip = fresh_ip()
+        for n in range(400):
+            self.assertEqual(request(self.DETECT, "/nothing-%d" % n, ip)[0], 404)
+        self.assertEqual(request(self.DETECT, "/", ip)[0], 200)
+        self.assertTrue(any("mir4ge: notfound" in l for l in self.warned(ip)))
+
+    def test_detect_names_every_hit(self):
+        ip = fresh_ip()
+        for path in ("/.env", "/.git/config", "/backup.zip", self.breadcrumb, self.secret):
+            request(self.DETECT, path, ip)
+        request(self.DETECT, "/", ip, headers={"Authorization": "Bearer " + self.token})
+        self.assertEqual([l[5] for l in self.log(ip)][:2] + [l[5] for l in self.log(ip)][3:],
+                         ["trap:/.env", "trap:/.git/config", "trap:breadcrumb", "trap:secret",
+                          "sig:canary"])
+        lines = self.warned(ip)
+        self.assertEqual(len(lines), 6)
+        self.assertIn("canary=yes", lines[-1])
+        self.assertTrue(all("banned=no dry_run=on" in l for l in lines), lines)
+
+    def test_what_a_program_may_act_on(self):
+        """Plain locations, each with one mode for the whole request (no internal
+        redirect, no "mir4ge_dry_run" of their own): "trap" and "ban" are written by
+        block only, "scored" by both.  The start of a ban is "trap" or "ban" with
+        the state "new"; later refusals are "ban" too, but "active"."""
+        hits = (("/.env", {}), ("/.git/x", {}), (self.breadcrumb, {}), (self.secret, {}),
+                ("/", {"ua": "sqlmap/1.7"}), ("/?id=../../../etc/passwd", {}),
+                ("/?q=%3Cscript%3E", {}), ("/", {"headers": {"Authorization": "Bearer " + self.token}}))
+        seen = {}
+        for port in (self.DETECT, self.BLOCK):
+            for path, more in hits:
+                ip = fresh_ip()
+                request(port, path, ip, **more)
+                request(port, "/", ip)
+                first, later = self.log(ip)
+                seen.setdefault(port, []).append(first[1])
+                banned = first[1] in ("trap", "ban")
+                self.assertEqual(first[3], "new" if banned else "none")
+                self.assertEqual((later[1], later[3]),
+                                 ("ban", "active") if banned else ("pass", "none"))
+        self.assertEqual(seen[self.DETECT], ["dry_trap"] * 4 + ["scored"] * 4)
+        self.assertEqual(seen[self.BLOCK], ["trap"] * 4 + ["ban", "ban", "scored", "ban"])
+
+    def test_decoys_look_the_same_in_both_modes(self):
+        # one file, whether the module or nginx sends it
+        for path in ("/.env", "/.git/config", "/.git/HEAD"):
+            for method, headers in (("GET", {}), ("HEAD", {}), ("POST", {}),
+                                    ("GET", {"Range": "bytes=0-9"}),
+                                    ("GET", {"If-Modified-Since": "Fri, 01 Jan 2100 00:00:00 GMT"})):
+                with self.subTest(path=path, method=method, headers=headers):
+                    a = request(self.DETECT, path, fresh_ip(), method=method, headers=headers)
+                    b = request(self.BLOCK, path, fresh_ip(), method=method, headers=headers)
+                    a[1].pop("date", None), b[1].pop("date", None)
+                    self.assertEqual(a, b)
+        self.assertEqual(request(self.DETECT, "/.ENV", fresh_ip())[0], 403)   # the site's deny
+
+    def test_detect_opens_nothing_behind_a_password(self):
+        ip = fresh_ip()
+        for path in ("/", "/.env", "/.git/config"):
+            for method in ("GET", "PUT", "POST"):
+                self.assertEqual(request(18986, path, ip, method=method)[0], 401)
+        self.assertIn("trap:/.env", [l[5] for l in self.log(ip)])      # but it is noted
+
+    def test_block_in_one_location_of_a_server_in_detect(self):
+        ip, other = fresh_ip(), fresh_ip()
+        self.assertEqual(request(18987, "/admin/", ip)[0], 200)
+        request(18987, "/admin/?file=/etc/passwd", ip)
+        self.assertEqual(request(18987, "/admin/", ip)[0], 403)
+        self.assertEqual(request(18987, "/", ip)[0], 200)               # the rest is in detect
+        self.assertEqual(request(18987, "/admin/", other)[0], 200)
+        # hits elsewhere on the server do not count there
+        for _ in range(5):
+            request(18987, "/.env", other)
+        self.assertEqual(request(18987, "/admin/", other)[0], 200)
+
+    def test_block(self):
+        ip, other = fresh_ip(), fresh_ip()
+        self.assertEqual(request(self.BLOCK, "/.env", ip)[0], 200)
+        for path in ("/", "/app/x", "/plainfile"):
+            self.assertEqual(request(self.BLOCK, path, ip)[0], 403)
+            self.assertEqual(request(self.BLOCK, path, other)[0], 200)
+        # its own zone: the other modes on this nginx go on
+        self.assertEqual(request(self.DETECT, "/", ip)[0], 200)
+        self.assertEqual(request(self.OLD, "/", ip)[0], 200)
+        # missing pages do not ban
+        for n in range(400):
+            request(self.BLOCK, "/nothing-%d" % n, other)
+        self.assertEqual(request(self.BLOCK, "/", other)[0], 200)
+        self.assertRegex(slurp(os.path.join(self.dir, "modes.conf")),
+                         r"zone=mir4ge_block:10m threshold=10 ban=10m window=10m;")
+
+    def test_server_conf_is_what_it_was(self):
+        ip = fresh_ip()
+        self.assertEqual(request(self.OLD, "/.env", ip)[0], 200)
+        self.assertEqual(self.log(ip)[0][1:4], ["trap", "10", "new"])
+        self.assertEqual(request(self.OLD, "/", fresh_ip())[0], 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.OLD, timeout=1.5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/", headers={"X-Forwarded-For": ip})
+        with self.assertRaises(TimeoutError):                           # the tarpit
+            conn.getresponse()
+
+    def test_block_docker_where_all_visitors_share_an_address(self):
+        """a private one: nobody is refused, whoever trips a trap; visitors with an
+        address of their own are judged as ever"""
+        ask = lambda path, ip: request(18989, path, ip)[0]
+        for shared in ("172.18.0.1", "10.213.83.1", "192.168.65.1", "fd00:1::1", "fe80::1"):
+            for path in ("/.git/x", "/both/?x=%24%7Bjndi:ldap://x/%7D"):
+                ask(path, shared)
+            self.assertEqual((ask("/", shared), ask("/both/", shared)), (200, 200), shared)
+            self.assertEqual(ask("/own/", shared), 200)
+        visitor, other = "203.0.113.201", "2001:db8:201::1"
+        ask("/.git/x", visitor)
+        self.assertEqual([ask(p, visitor) for p in ("/", "/own/", "/both/")], [403] * 3)
+        self.assertEqual(ask("/", other), 200)
+        # as the guide warns: a list of its own replaces that of the server
+        ask("/own/?x=%24%7Bjndi:ldap://x/%7D", "172.18.0.9")
+        self.assertEqual((ask("/own/", "172.18.0.9"), ask("/", "172.18.0.9"), ask("/both/", "172.18.0.9")), (403, 200, 200))
+
+    def switch(self, mode):
+        """one word in the configuration and a reload"""
+        self.write(mode)
+        self.proc.send_signal(signal.SIGHUP)
+        deadline = time.time() + 10
+        while True:
+            probe = fresh_ip()
+            request(self.DETECT, "/.env", probe)
+            if request(self.DETECT, "/", probe)[0] == {"block": 403, "detect": 200}[mode]:
+                break
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.2)
+        time.sleep(0.5)                                 # the old worker is gone
+
+    def test_z_detect_block_detect_block(self):
+        ip, other = fresh_ip(), fresh_ip()
+        for _ in range(3):
+            request(self.DETECT, "/.env", ip)
+        self.switch("block")
+        self.assertEqual(request(self.DETECT, "/", ip)[0], 200)        # nothing carried over
+        self.assertEqual(request(self.DETECT, "/.env", ip)[0], 200)
+        self.assertEqual(request(self.DETECT, "/", ip)[0], 403)
+        self.switch("detect")
+        # banned a moment ago, and free: this is the way out in a hurry
+        for path in ("/", "/app/x", "/.env", self.secret, self.breadcrumb):
+            self.assertIn(request(self.DETECT, path, ip)[0], (200, 404))
+        self.assertEqual(self.log(ip, 1)[0][5], "trap:breadcrumb")
+        # hits in detect add nothing to what block knows
+        for _ in range(3):
+            request(self.DETECT, "/.git/config", other)
+        self.switch("block")
+        self.assertEqual(request(self.DETECT, "/", other)[0], 200)
+        # as the README says: who was banned in block less than ten minutes ago still is
+        self.assertEqual(request(self.DETECT, "/", ip)[0], 403)
+        self.switch("detect")
+
+    def test_zz_sanitizers(self):
+        logs = "".join(slurp(os.path.join(self.prefix, "logs", n)) for n in ("error.log", "stderr.log"))
+        self.assertEqual(log_problems(logs), [])
 
 
 class LogProblems(unittest.TestCase):
@@ -4533,6 +4856,35 @@ class Remove(unittest.TestCase):
         self.assertEqual(os.stat(self.dir + "/plain.conf").st_ino, inode)
         self.assertEqual(sorted(line.split("/")[-1] for line in slurp(glob.glob(self.backups + "/*/files")[0]).split("\n")
                                 if line), ["nginx.conf", "ours.conf"])
+
+    def test_the_modes(self):
+        """detect.conf brings locations of its own, and they go with it"""
+        for mode in ("detect", "block", "block-docker"):
+            with self.subTest(mode=mode):
+                self.write("nginx.conf", "load_module %s;\nevents {}\nhttp {\n    include mir4ge/modes.conf;\n"
+                           "    server { listen 18990; root html; include mir4ge/%s.conf; }\n}\n" % (MODULE, mode))
+                self.good()
+                before = self.tree()
+                self.run_tool("--apply")
+                self.good()
+                self.assertEqual(re.sub(r"\s+", " ", slurp(self.dir + "/nginx.conf")).strip(),
+                                 "events {} http { server { listen 18990; root html; } }")
+                self.run_tool("--restore")
+                self.assertEqual(self.tree(), before)
+        # but not what the owner wrote there
+        shipped = slurp(self.dir + "/mir4ge/detect.conf")
+        for text, where in (("location = /.env.local { alias /etc/nginx/mir4ge/fake/env.txt; }", "location ="),
+                            ("location = /x { alias /srv/x.txt; }", "location ="),
+                            ("location ^~ /.git/config { deny all; }", "location"),
+                            ("location ~ \\.bak$ { deny all; }", "location ~")):
+            with self.subTest(text=text):
+                self.write("mir4ge/detect.conf", shipped + "\n" + text + "\n")
+                self.write("nginx.conf", "load_module %s;\nevents {}\nhttp { include mir4ge/modes.conf;"
+                           " server { listen 18990; include mir4ge/detect.conf; } }\n" % MODULE)
+                self.good()
+                before = self.tree()
+                self.assertRegex(self.run_tool("--apply", status=1), r"mir4ge/detect\.conf:\d+: " + where)
+                self.assertEqual(self.tree(), before)
 
     def test_a_rule_of_the_owners_in_a_file_of_mir4ge(self):
         """it would go with the include, and what it kept closed would be open"""
