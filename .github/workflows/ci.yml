@@ -230,9 +230,10 @@ jobs:
   release:
     needs: [test, test-pcre1, tools, examples, install, monitoring, service, fuzz, manifest, published]
     if: startsWith(github.ref, 'refs/tags/v')
-    # one version at a time, whichever tag it is.  GitHub lets one more wait: of
-    # three at once the second is cancelled, and is run again by hand
-    concurrency: { group: release, cancel-in-progress: false }
+    # one version at a time, whichever tag it is.  The others wait: without
+    # "queue" GitHub cancels the second of three.  In which order they come is
+    # not certain, and does not matter to the steps below
+    concurrency: { group: release, cancel-in-progress: false, queue: max }
     runs-on: ubuntu-24.04
     permissions:
       contents: write
