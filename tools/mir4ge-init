@@ -644,6 +644,10 @@ canaries() {    # canaries ENV
             echo "mir4ge_sig \"(?-i)$_t\" name=canary score=1000;"
         fi
     } > "$(tmp "$LOCAL/canaries.conf")"
+    if [ -z "$_t" ]; then
+        echo "mir4ge-init: no canary: $DIR/fake/env.txt has no secret, which is" \
+             "16 or more letters and digits in a row, with both in it" >&2
+    fi
     if [ -n "${_new:-}" ] && [ "$GENERATE" = 0 ]; then
         echo "mir4ge-init: wrote $LOCAL/canaries.conf"
     fi
@@ -668,6 +672,12 @@ breadcrumbs() { # breadcrumbs ENV
             echo "mir4ge_trap /$_c/ score=1000 name=breadcrumb;"
         fi
     } > "$(tmp "$LOCAL/breadcrumbs.conf")"
+    if [ -z "$_c" ]; then
+        echo "mir4ge-init: no breadcrumb trap: $DIR/fake/env.txt names no" \
+             "ADMIN_PATH, TELESCOPE_PATH or DJANGO_ADMIN_URL that can be one:" \
+             "8 to 64 letters, digits, _ or -, not counting the / at its ends," \
+             "with a letter and a digit, and one of these first" >&2
+    fi
 }
 
 

@@ -2652,16 +2652,35 @@ class Init(unittest.TestCase):
                                  r"DJANGO_ADMIN_URL)=", l)]
         for value, trap in (("ADMIN_PATH=/v2", None),
                             ("ADMIN_PATH=/admin", None),
+                            ("OTHER=1", None),
+                            ("ADMIN_PATH=/ops/2x7k9q", None),
+                            ("ADMIN_PATH=/_ops-2x7k9q", None),
+                            ("ADMIN_PATH=/ops.2x7k9q", None),
+                            ("DJANGO_ADMIN_URL=ops_2x7k", "/ops_2x7k"),
                             ("ADMIN_PATH=/ops-2x7k9q/", "/ops-2x7k9q")):
             with self.subTest(value=value):
                 with open(env_file, "w") as f:
                     f.write("\n".join(lines + [value]) + "\n")
-                self.init(d)
+                p = subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"), d],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual("no breadcrumb trap: %s/fake/env.txt" % d in p.stderr, trap is None, p.stderr)
+                self.assertNotIn("no canary", p.stderr)
                 conf = slurp(os.path.join(d, "local/breadcrumbs.conf"))
                 traps = re.findall(r"^mir4ge_trap .*$", conf, re.M)
                 self.assertEqual(traps, [] if trap is None else [
                     "mir4ge_trap = %s score=1000 name=breadcrumb;" % trap,
                     "mir4ge_trap %s/ score=1000 name=breadcrumb;" % trap])
+
+        # a decoy without a secret has no canary either, and the run says so
+        with open(env_file, "w") as f:
+            f.write("APP_ENV=production\nADMIN_PATH=/ops-2x7k9q\n")
+        p = subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"), d],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("no canary: %s/fake/env.txt" % d, p.stderr)
+        self.assertNotIn("no breadcrumb", p.stderr)
+        self.assertNotIn("mir4ge_sig", slurp(os.path.join(d, "local/canaries.conf")))
 
     def assert_one_run(self, d):
         """The decoy, its canaries and breadcrumb, the secret traps and the
