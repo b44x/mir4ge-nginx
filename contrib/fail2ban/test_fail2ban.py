@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """mir4ge with the fail2ban of the distribution, set up with the commands of
 README.md, scanned from other containers: off as it comes, then with a site in
-detect and in block, then banning for what detect notes.
+detect and in block, through the whole life of a ban, then banning for what
+detect notes.
 
     MIR4GE_IMAGE=mir4ge python3 test_fail2ban.py
 
@@ -176,13 +177,217 @@ class Decisions(Server, unittest.TestCase):
                " nginx -s stop; sleep 1; nginx")
 
 
+class Escalation(Server, unittest.TestCase):
+    """The second step: who comes back after a ban of mir4ge and is banned again
+    stays out of the whole server.  Bans of mir4ge are cut from ten minutes to
+    BAN seconds, the jail is the one that ships.
+
+    shop, blog: block, one zone    other: block, a zone of its own    look: detect
+    port 8080: nothing of mir4ge   /dry/ on shop: a dry run in the zone of shop"""
+
+    BAN = 6
+    CONF = """load_module modules/ngx_http_mir4ge_module.so;
+user nginx; pid /run/nginx.pid; error_log /var/log/nginx/error.log warn; events {}
+http {
+    include mir4ge/modes.conf; include mir4ge/hits.conf;
+    mir4ge_zone zone=own:1m threshold=10 ban=%ds window=10m;
+    access_log /var/log/nginx/mir4ge-hits.log mir4ge_hits if=$mir4ge_hit;
+    root /usr/share/nginx/html;
+    server { listen 80; server_name shop blog; include mir4ge/block.conf;
+             location /dry/ { mir4ge_dry_run on; try_files /none /index.html; } }
+    server { listen 80; server_name other; include mir4ge/own.conf; }
+    server { listen 80; server_name look; include mir4ge/detect.conf; }
+    server { listen 8080; }
+}
+""" % BAN
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        sh("cat > /etc/nginx/nginx.conf; cd /etc/nginx/mir4ge; sed -i '/zone=mir4ge_block/s/ban=10m/ban=%ds/' modes.conf;"
+           " sed 's/zone=mir4ge_block/zone=own/' block.conf > own.conf" % cls.BAN, stdin=cls.CONF)
+
+    def setUp(self):
+        """no bans, no counts, an empty log; the jail as the guide switches it on"""
+        sh("nginx -s stop 2>/dev/null || true; fail2ban-client stop >/dev/null; sleep 1;"
+           " rm -f /var/lib/fail2ban/fail2ban.sqlite3; : > /var/log/nginx/mir4ge-hits.log;"
+           " fail2ban-client start >/dev/null; nginx -t 2>&1; nginx")
+        self.switch_on()
+
+    def switch_on(self, more=""):
+        self.decide(block("Switch it on", 0, "ini") + more)
+
+    def ask(self, site, path="/", port=80, who="scanner"):
+        return self.get(who, path, "-H", "Host: " + site, host="%s:%d" % (self.ip["server"], port))
+
+    def sites(self, who="scanner"):
+        return [self.ask(site, who=who) for site in ("shop", "blog", "other", "look")]
+
+    def began(self):
+        """how many bans mir4ge began, by its log"""
+        return int(sh("grep -cE ' (trap|ban) ban=new ' /var/log/nginx/mir4ge-hits.log", check=False))
+
+    def quiet(self):
+        """fail2ban had time to read it all, and banned nobody"""
+        time.sleep(2)
+        self.assertEqual(self.banned(), [])
+
+    def test_1_the_whole_cycle(self):
+        self.switch_on("bantime = 14\n")
+        ip, start = self.ip["scanner"], time.time()
+        self.ask("shop", "/.git/a")
+        # one domain or all: the sites that share the zone, and nothing else
+        self.assertEqual(self.sites(), [403, 403, 200, 200])
+        # traps during the ban: neither longer, nor counted
+        while time.time() < start + self.BAN - 2:
+            self.assertEqual(self.ask("shop", "/.git/b"), 403)
+            time.sleep(.3)
+        self.assertEqual(self.began(), 1)
+        self.quiet()
+        time.sleep(max(0, start + self.BAN + 1.2 - time.time()))
+        self.assertEqual(self.sites(), [200] * 4)                       # it is over
+        # back, and banned again: now it is the firewall, for every site and
+        # also for the one in detect, but not for another port or anybody else
+        self.ask("blog", "/.git/a")
+        self.wait(ip)
+        self.assertEqual(self.began(), 2)
+        self.assertEqual(self.sites(), [0] * 4)
+        self.assertEqual(self.ask("shop", port=8080), 200)
+        self.assertEqual(self.sites("visitor"), [200] * 4)
+        time.sleep(self.BAN + 1)                                        # mir4ge has forgotten
+        self.assertEqual(self.sites(), [0] * 4)
+        self.wait(ip, there=False, timeout=20)
+        self.assertEqual(self.sites(), [200] * 4)
+        # and it starts from the beginning
+        self.ask("shop", "/.git/a")
+        self.assertEqual(self.sites(), [403, 403, 200, 200])
+        self.quiet()
+
+    def test_2_how_long_it_remembers(self):
+        """the hour of the jail, in a log that was there before it started"""
+        sh("fail2ban-client stop >/dev/null; sleep 1; rm -f /var/lib/fail2ban/fail2ban.sqlite3")
+        for minutes, ip in ((61, "192.0.2.61"), (50, "192.0.2.50"), (0, "192.0.2.61"), (0, "192.0.2.50")):
+            sh("echo \"$(date -u -d '-%d min' +%%Y-%%m-%%dT%%H:%%M:%%S+00:00) mir4ge %s trap ban=new canary=0"
+               " rule=trap:/.env\" >> /var/log/nginx/mir4ge-hits.log" % (minutes, ip))
+        sh("fail2ban-client start >/dev/null")
+        self.wait("192.0.2.50")
+        time.sleep(2)
+        self.assertEqual(self.banned(), ["192.0.2.50"])
+
+    def test_3_reload_and_restart_of_nginx(self):
+        self.ask("shop", "/.git/a")
+        self.ask("other", "/.git/a", who="visitor")
+        sh("nginx -s reload; sleep 1.5")
+        self.assertEqual(self.ask("shop", "/.git/b"), 403)              # a reload keeps the ban
+        self.assertEqual(self.ask("other", who="visitor"), 403)
+        sh("sed -i.old 's/zone=own:1m/zone=own:2m/' /etc/nginx/nginx.conf; nginx -s reload; sleep 1.5;"
+           " mv /etc/nginx/nginx.conf.old /etc/nginx/nginx.conf")
+        self.assertEqual(self.ask("other", who="visitor"), 200)         # unless the zone has a new size
+        self.assertEqual(self.began(), 2)
+        self.quiet()
+        sh("nginx -s stop; sleep 1; nginx")                             # a restart forgets it,
+        self.assertEqual(self.ask("shop"), 200)
+        self.ask("shop", "/.git/a")                                     # so this one counts at once
+        self.assertEqual(self.began(), 3)
+        self.wait(self.ip["scanner"])
+
+    def test_4_restart_of_fail2ban(self):
+        restart = "fail2ban-client stop >/dev/null; sleep 1; fail2ban-client start >/dev/null; sleep 2"
+        ip = self.ip["scanner"]
+        self.ask("shop", "/.git/a")
+        self.quiet()
+        sh(restart)                                                     # forgets the first ban,
+        time.sleep(self.BAN)
+        self.ask("shop", "/.git/a")
+        self.assertEqual(self.began(), 2)
+        self.quiet()                                                    # so this one is the first
+        time.sleep(self.BAN)
+        self.ask("shop", "/.git/a")
+        self.wait(ip)
+        sh(restart)                                                     # its own bans it remembers
+        self.wait(ip)
+        self.assertEqual(self.sites(), [0] * 4)
+
+    def test_5_zones_of_their_own(self):
+        """one sweep over two sites with a zone each is two bans"""
+        self.ask("shop", "/.git/a")
+        self.ask("other", "/.git/a")
+        self.wait(self.ip["scanner"])
+        self.assertEqual(self.sites(), [0] * 4)
+
+    def test_6_dry_run(self):
+        """bans that a dry run began are not counted, neither those of a location
+        in the zone of a site that bans, nor what detect noted before"""
+        for _ in range(3):
+            self.assertEqual(self.ask("shop", "/dry/?id=../../../etc/passwd"), 200)
+            self.ask("look", "/.git/a")
+            time.sleep(self.BAN + 1)
+        self.assertEqual(sh("awk '{print $4, $5}' /var/log/nginx/mir4ge-hits.log | sort | uniq -c").split(),
+                         "3 dry_ban ban=new 3 dry_trap ban=none".split())
+        self.quiet()
+        self.assertEqual(self.sites(), [200] * 4)
+        self.ask("shop", "/.git/a")                                     # the first that counts
+        self.assertEqual(self.sites(), [403, 403, 200, 200])
+        self.assertEqual(self.began(), 1)
+        self.quiet()
+
+    def test_7_longer_each_time(self):
+        """bantime.increment: after a first ban in the firewall, one ban of mir4ge
+        is enough for the next, which is longer"""
+        self.switch_on("bantime = 8\nbantime.increment = true\n")
+        ip = self.ip["scanner"]
+        for _ in range(2):
+            self.ask("shop", "/.git/a")
+            time.sleep(self.BAN + 1)
+        self.wait(ip)
+        self.wait(ip, there=False, timeout=20)
+        self.ask("shop", "/.git/a")
+        self.wait(ip)
+        self.assertEqual(self.began(), 3)
+        self.assertRegex(sh("fail2ban-client get mir4ge banip --with-time"), re.escape(ip) + r".*\+ (1[6-9]|[2-9]\d) =")
+
+    def test_8_http3_too(self):
+        """HTTP/3 comes over UDP"""
+        self.ask("shop", "/.git/a")
+        self.ask("other", "/.git/a")
+        self.wait(self.ip["scanner"])
+        rules = sh("nft list ruleset")
+        for proto in ("tcp", "udp"):
+            self.assertRegex(rules, r"%s dport \{ 80, 443 \} ip saddr @\S+ reject" % proto)
+        sh("fail2ban-client set mir4ge unbanip " + self.ip["scanner"])
+        self.assertNotIn(self.ip["scanner"], sh("nft list ruleset"))
+
+
+class Rule(unittest.TestCase):
+    """a second ban cannot begin before the first is over: the jail has to
+    remember for longer than that"""
+
+    @staticmethod
+    def seconds(text):
+        return int(text[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[text[-1]]
+
+    def test_the_window_is_longer_than_the_ban(self):
+        def value(text, name, last=None):
+            found = re.findall(r"(?m)^%s\s*=\s*(\S+)" % name, text)
+            return found[0] if found else last
+        with open(os.path.join(HERE, "jail-mir4ge.conf")) as f:
+            jail = f.read().split("[mir4ge-signal]")[0]
+        for conf, zone, decision in (("modes.conf", "mir4ge_block", 0), ("http.conf", "mir4ge", 1)):
+            with self.subTest(conf=conf), open(os.path.join(HERE, "../../conf", conf)) as f:
+                ban = self.seconds(re.search(r"(?m)^mir4ge_zone zone=%s:.* ban=(\w+)" % zone, f.read()).group(1))
+                own = block("Switch it on", decision, "ini")
+                find, bans, again = (value(own, k, value(jail, k)) for k in ("findtime", "maxretry", "bantime"))
+                self.assertGreaterEqual(self.seconds(find), 3 * ban * (int(bans) - 1))
+                self.assertGreater(self.seconds(again), ban)
+
+
 class Enforced(Server, unittest.TestCase):
     """The administrator asked fail2ban to ban for what detect notes"""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.decide(block("Switch it on", 1, "ini"))
+        cls.decide(block("Switch it on", 2, "ini"))
 
     def test_1_scanner_is_banned_and_let_back_in(self):
         ip = self.ip["scanner"]

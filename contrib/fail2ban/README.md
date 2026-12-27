@@ -1,24 +1,28 @@
 # mir4ge and fail2ban
 
-mir4ge notes who asked for what; fail2ban can keep them out in the firewall. **Nothing
-here bans anybody until you switch it on**, and then you choose what it goes by:
+An optional second step, for those who come back. mir4ge bans on its own, for ten
+minutes, and most need no more than that. Who returns after such a ban and has to be
+banned again, fail2ban can keep out in the firewall: longer, and from the whole server.
+**Nothing here bans anybody until you switch it on**, and then you choose what it goes by:
 
 | | with your site in `block` | with your site in `detect` |
 |---|---|---|
 | the jail as it comes | off | off |
-| switched on | who mir4ge had to ban twice within an hour stays out for an hour | **bans nobody**: `detect` stays what it says |
+| switched on | mir4ge had to ban them a second time within an hour: out for an hour | **bans nobody**: `detect` stays what it says |
 | switched on with `mode=detect` | also counts what mir4ge only notes | **bans people whom mir4ge lets in**, after two hits |
 
 It gives you what mir4ge has not: taking back a single ban, an exception list for all
 sites, longer bans for those who return, mails, and bans that outlive a restart of nginx.
 
-| | mir4ge alone, `block.conf` | fail2ban |
+| | mir4ge alone, `block.conf` | fail2ban on top |
 |---|---|---|
-| the ban starts | with the next request | when fail2ban has read the log, about a second later |
-| covers | the sites that share the zone | ports 80 and 443 of this server: **all its sites**, whoever they belong to |
+| the ban starts | with the next request | about a second after mir4ge began its second ban |
+| covers | the sites that share the zone | ports 80 and 443 of this server: **all its sites**, also those in `detect` or without mir4ge, whoever they belong to |
+| they see | a 403 | nothing: the connection is refused |
 | IPv6 | the network of the client, a /64 unless `ipv6_prefix` says otherwise | the one address |
 | behind a proxy or CDN | works, with the realip module | **does nothing**: the firewall sees the proxy |
 | one hit | bans | does not |
+| nginx is reloaded, or restarted | bans stay, or are forgotten | bans stay |
 | undo | restart nginx: all bans | `fail2ban-client set mir4ge unbanip ADDRESS` |
 
 **Behind a proxy use `block.conf` alone, not this.** With the realip module fail2ban would
@@ -89,6 +93,16 @@ kept out by the firewall.
 enabled = true
 ```
 
+**With `http.conf` and `server.conf`, or a longer ban of your own,** say so here. They ban
+for an hour, and that is how long the jail remembers: the second ban would come too late.
+
+```ini
+[mir4ge]
+enabled  = true
+findtime = 6h
+bantime  = 6h
+```
+
 **For a site in `detect`, only if you want fail2ban to do all the banning:** from then on
 people are banned for real, although your server says `detect`.
 
@@ -96,9 +110,10 @@ people are banned for real, although your server says `detect`.
 [mir4ge]
 enabled  = true
 filter   = mir4ge[mode=detect]
-findtime = 10m
 bantime  = 10m
 ```
+
+When the site goes to `block`, take the lines `filter` and `bantime` out again.
 
 Then `fail2ban-client -t && systemctl restart fail2ban`. Off again: `enabled = false`,
 or delete the file.
@@ -107,6 +122,29 @@ or delete the file.
 mir4ge itself began a ban: `trap` or `ban`, with `ban=new`. To leave out the lines with
 `dry_` would not do. A signature or a User-Agent is `scored` in both modes, so such a line
 does not say whether anybody meant to ban. When a line does not say it clearly, nobody is banned.
+
+**How long is long enough?** A ban of mir4ge has a fixed end. Traps during the ban do not
+make it longer and are not counted, so the next one begins when the first is over, at the
+earliest. `findtime` has to cover that, and the time you give them to come back:
+
+| mir4ge bans for (`ban=`) | `findtime` | they have this long to come back | `bantime` |
+|---|---|---|---|
+| 10 minutes, `block.conf` | 1h, as it comes | 50 minutes | 1h |
+| an hour, `http.conf` | 6h | 5 hours | 6h |
+
+`nginx -T 2>/dev/null | grep '^mir4ge_zone'` shows yours. With `findtime` as long as the ban,
+only those are counted who are back within seconds, and not even all of them. For a higher
+`maxretry` add one more ban to `findtime` for each.
+
+**Two bans can also come at once,** without anybody coming back:
+
+- Sites with a zone each ban each on their own. A scanner that goes from one to the next
+  is out of all of them within seconds.
+- nginx was restarted, or the size of the zone changed. mir4ge has forgotten its bans then,
+  and the next trap begins a new one. A plain reload keeps them.
+
+The other way round, a restart of fail2ban forgets who was banned once; those it banned
+itself stay banned.
 
 **Why not the error log?** Anybody can write lines into it. nginx copies the path
 of a missing file there as it is, line breaks included, and a web application may
@@ -134,8 +172,8 @@ Once the cause is found, `systemctl restart fail2ban` switches the jail on again
 
 **IPv6 is banned one address at a time.** mir4ge counts a whole network as one client,
 and which one depends on `ipv6_prefix`. A log line cannot say that, so fail2ban bans
-less, never more. The price: a scanner that changes its address within its network
-gets two hits with each. Where that matters, use `block.conf`.
+less, never more. The price: a scanner that takes another address of its network each
+time is only ever banned by mir4ge. Where that matters, use `block.conf`.
 
 ## A message for the rare ones
 

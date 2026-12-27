@@ -210,8 +210,8 @@ who was banned in `block` less than ten minutes ago.
 is meant. An address can still get there with many hits: 100 with a private marker, or 10 000
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
 
-For bans in the firewall, that outlive a restart and that you can take back one
-by one, there is a jail for [fail2ban](contrib/fail2ban), to switch on yourself. Programs that
+Those who come back after a ban can be kept out of the whole server for longer, in the
+firewall: there is a jail for [fail2ban](contrib/fail2ban), to switch on yourself. Programs that
 act on hits should read the log `mir4ge_hits` described there, never the error
 log: anybody can write lines into that.
 
