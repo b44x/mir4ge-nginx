@@ -3817,7 +3817,8 @@ class Modes(unittest.TestCase):
         location /app/ { proxy_pass http://127.0.0.1:18985; }
         location /front/ { try_files $uri /app/front; }
         location /page/ { ssi on; default_type text/html; alias html/ssi/; }
-        location /private/ { auth_basic x; auth_basic_user_file none; }
+        # not a word of mir4ge-init: a secret trap could be in it
+        location /members/ { auth_basic x; auth_basic_user_file none; }
         location ~ /\\.(?!well-known/) { deny all; }
         error_page 404 /404.html;
     """
@@ -3911,7 +3912,7 @@ http {
         """(path, headers, user agent): each mechanism, on every kind of
         location"""
         paths = ["/", "/plainfile", "/app/x", "/front/x", "/page/page.html", "/missing",
-                 "/private/x", "/.env", "/.git/config", "/.git/HEAD", "/.git/index",
+                 "/members/x", "/.env", "/.git/config", "/.git/HEAD", "/.git/index",
                  "/.env.production", "/app/.env", "/backup.zip", "/HNAP1/",
                  "/front/.git/config", "/page/.env", self.secret + "/a", self.breadcrumb,
                  self.breadcrumb + "/login"]
@@ -3948,6 +3949,12 @@ http {
         self.assertIn("dry_ban", states)
         self.assertFalse(states & {"ban", "trap"})
         self.assertEqual(request(self.DETECT, "/app/x", ip)[0], 200)
+        # that ban is short: on a slow machine it was over before the loop was, and
+        # points add up again.  Begin with one that has just started
+        for n in range(1000):
+            if self.log(ip)[-1][1] == "dry_ban":
+                break
+            request(self.DETECT, self.secret + "/x", ip)
         # a second later hits have their names again
         time.sleep(2.1)
         request(self.DETECT, self.breadcrumb, ip)
