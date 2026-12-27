@@ -3589,6 +3589,12 @@ mir4ge_zone zone=p:1m; %s
             self.write("".join("server { listen 127.0.0.1:%d; server_name s%d; mir4ge zone=p; %s }\n" % (
                 self.PORT, i, rules) for i in range(n)))
             self.start()
+            # nginx takes connections before it has compiled all patterns; with the
+            # workers there, it has
+            deadline = time.time() + 30
+            while len(self.workers()) < 2:
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.01)
             with open("/proc/%d/smaps_rollup" % self.proc.pid) as f:
                 kb = sum(int(x) for x in re.findall(r"^(?:Private|Shared)_Dirty:\s+(\d+)", f.read(), re.M))
             self.stop()
