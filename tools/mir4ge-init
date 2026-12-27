@@ -674,8 +674,9 @@ breadcrumbs() { # breadcrumbs ENV
     } > "$(tmp "$LOCAL/breadcrumbs.conf")"
     if [ -z "$_c" ]; then
         echo "mir4ge-init: no breadcrumb trap: $DIR/fake/env.txt names no" \
-             "ADMIN_PATH, TELESCOPE_PATH or DJANGO_ADMIN_URL of 8 to 64" \
-             "characters with a letter and a digit" >&2
+             "ADMIN_PATH, TELESCOPE_PATH or DJANGO_ADMIN_URL that can be one:" \
+             "8 to 64 letters, digits, _ or -, not counting the / at its ends," \
+             "with a letter and a digit, and one of these first" >&2
     fi
 }
 

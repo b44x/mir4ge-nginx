@@ -2653,6 +2653,10 @@ class Init(unittest.TestCase):
         for value, trap in (("ADMIN_PATH=/v2", None),
                             ("ADMIN_PATH=/admin", None),
                             ("OTHER=1", None),
+                            ("ADMIN_PATH=/ops/2x7k9q", None),
+                            ("ADMIN_PATH=/_ops-2x7k9q", None),
+                            ("ADMIN_PATH=/ops.2x7k9q", None),
+                            ("DJANGO_ADMIN_URL=ops_2x7k", "/ops_2x7k"),
                             ("ADMIN_PATH=/ops-2x7k9q/", "/ops-2x7k9q")):
             with self.subTest(value=value):
                 with open(env_file, "w") as f:
