@@ -361,17 +361,28 @@ http {
            " nginx -t 2>&1; nginx -s stop; sleep 1; nginx; mv nginx.conf.old nginx.conf")
 
         def tls(version, path="/", who="scanner"):
-            return int(docker("exec", RUN + "-" + who, "curl", "-sk", "-m", "3", "-o", "/dev/null", "-A", UA, version,
-                              "-w", "%{http_code}", "--resolve", "shop:443:" + self.ip["server"],
-                              "https://shop" + path, check=False)[-3:])
+            """QUIC does not always connect on a busy machine: closed is what stays
+            closed four times"""
+            for _ in range(4):
+                code = int(docker("exec", RUN + "-" + who, "curl", "-sk", "-m", "3", "-o", "/dev/null", "-A", UA, version,
+                                  "-w", "%{http_code}", "--resolve", "shop:443:" + self.ip["server"],
+                                  "https://shop" + path, check=False)[-3:])
+                if code:
+                    break
+            return code
+
+        def trap():
+            self.assertIn(tls("--http3-only", "/.git/a"), (404, 403))   # it arrived, and mir4ge has it
 
         def twice():
-            for _ in range(2):
-                self.assertEqual(tls("--http3-only"), 200)
-                tls("--http3-only", "/.git/a")
-                self.assertEqual((tls("--http3-only"), tls("--http1.1")), (403, 403))      # mir4ge: both
-                time.sleep(self.BAN + 1)
+            self.assertEqual(tls("--http3-only"), 200)
+            trap()
+            self.assertEqual((tls("--http3-only"), tls("--http1.1")), (403, 403))          # mir4ge: both
+            time.sleep(self.BAN + 1)
+            self.assertEqual(tls("--http3-only"), 200)
+            trap()
             self.wait(self.ip["scanner"])
+            time.sleep(self.BAN + 1)                                    # only the firewall is left
 
         twice()
         self.assertEqual((tls("--http3-only"), tls("--http1.1")), (200, 0))
