@@ -666,7 +666,7 @@ look different from a real site:
   has `canary=yes`): to watch for this, use [detect](https://github.com/b44x/mir4ge-nginx#detect-then-block). Rewritten from `fake/env.txt` on every
   run; the trap is that path and what is under it, not every path it
   begins, and a value without a letter and a digit or shorter than 8
-  characters (`/v2`, `/admin`) gets no trap. Never put a real path there.
+  characters (`/v2`, `/admin`) gets no trap: `mir4ge-init` says so. Never put a real path there.
 
   Have a `robots.txt` already? `mir4ge-init --robots /var/www/robots.txt`
   puts the paths into **every** group of it (a crawler obeys only the most
