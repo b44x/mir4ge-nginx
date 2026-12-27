@@ -64,6 +64,13 @@ New, if you want them, are the [modes](README.md#detect-then-block): copy `modes
 The [examples](examples) use them and do not start with an older image. Do you run one from a
 clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
 
+**Did you switch blocking on in an example,** with `mir4ge_dry_run off`? Then `git pull` stops at
+your `conf.d/site.conf`, and nothing changes until you decide. You may keep your file: it works
+with the new image as before. If you take the new one, it begins with `detect` and bans nobody:
+write `block-docker` in place of `detect`. That is not the same as before. A ban is ten minutes
+and a plain 403, where it was an hour, in some examples in the tarpit. Missing pages no longer
+count, and private addresses are never banned.
+
 ## To 0.1.10
 
 Nothing in your configuration has to change, and no default does.
