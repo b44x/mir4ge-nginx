@@ -185,38 +185,67 @@ names and certificates. It stays the image it is.
 3. Put your services into `compose.yaml` and their names into the list
    `conf.d/services.conf`.
 
-**You run Nginx Proxy Manager already?** Your `compose.yaml` stays as it is, and
-nothing goes through mir4ge until you say so:
+### You run Nginx Proxy Manager already?
 
-1. Copy `add-to-existing.yaml` next to your `compose.yaml` as
-   `compose.override.yaml`, and `nginx.conf`, `bypass.conf` and the directories
-   `conf.d` and `npm` with it. In the copy, change `npm:` to the name your service has. Do you
-   have a `server_proxy.conf` of your own in its `/data/nginx/custom`? Then leave out
-   `volumes` for this service, and add the last line of `npm/server_proxy.conf` to yours.
-   Other files there stay as they are.
-2. Put one service into the list `conf.d/services.conf`, with the host and port its
+Your Compose files stay as they are, and nothing goes through mir4ge until you say so.
+All of this happens in the directory where your `compose.yaml` or `docker-compose.yml` is.
+
+1. Put what mir4ge needs into a new directory `mir4ge`, away from files of yours that may
+   have the same names:
+
+   ```sh
+   E=~/mir4ge-nginx/examples/nginx-proxy-manager      # where you cloned it
+   mkdir mir4ge && cp -r "$E/add-to-existing.yaml" "$E/nginx.conf" "$E/bypass.conf" "$E/conf.d" "$E/npm" mir4ge/
+   ```
+
+   `File exists`? Then nothing was copied. See what you have there, and do not go on over it.
+2. In `mir4ge/add-to-existing.yaml`, change `npm:` to the name your service has. Then look for a
+   `server_proxy.conf` of your own, with that name in place of `npm`:
+   `docker compose exec npm cat /data/nginx/custom/server_proxy.conf`. `No such file`? Go on. You
+   have one? Then leave out `volumes` for this service, or yours would no longer be read, and add
+   the last line of `mir4ge/npm/server_proxy.conf` to yours. Other files there stay as they are.
+3. Tell Compose about the new file. `docker compose ls` shows under `CONFIG FILES` which ones you
+   use now. Write them into the file `.env`, in the same order and with the new one last:
+
+   ```sh
+   COMPOSE_FILE=compose.yaml:mir4ge/add-to-existing.yaml
+   ```
+
+   or, with an override of your own,
+
+   ```sh
+   COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:mir4ge/add-to-existing.yaml
+   ```
+
+   **A file that is not in this list no longer counts**, and its settings are gone. Is there a
+   line `COMPOSE_FILE` already? Add to its end. Every `docker compose` in this directory now uses
+   the whole list, also the commands below. Not so with `-f`, or in a program that names the files
+   itself, such as Portainer: that is not tested here.
+4. Put one service into the list `mir4ge/conf.d/services.conf`, with the host and port its
    proxy host has now. Begin with one you can do without.
-3. `docker compose up -d`. This restarts Nginx Proxy Manager once. All proxy hosts
-   work as before.
-4. In Nginx Proxy Manager, change that proxy host to `10.213.84.3`, port `80`. The
+5. `docker compose config --quiet && docker compose up -d`. This restarts Nginx Proxy Manager
+   once. All proxy hosts work as before, and your own settings hold.
+6. In Nginx Proxy Manager, change that proxy host to `10.213.84.3`, port `80`. The
    address and not the name `mir4ge`, or all visitors look like one. Does the
    service work, with its app and its uploads? Then the next one.
+
+Where this page says `conf.d/site.conf`, yours is `mir4ge/conf.d/site.conf`.
 
 To go back, change the proxy host back: the services never moved. To be rid of it:
 
 1. Change all of them back.
-2. Did you add the line `set_real_ip_from 255.255.255.255;` to a `server_proxy.conf` of
+2. `docker compose --profile bypass rm -sf mir4ge mir4ge-bypass`
+3. Take `:mir4ge/add-to-existing.yaml` out of the line in `.env`, or the whole line if you wrote
+   it for mir4ge. Delete `.env` only if there was none before.
+4. Did you add the line `set_real_ip_from 255.255.255.255;` to a `server_proxy.conf` of
    your own? Take out that line, and keep the file. If you leave the line in, Nginx Proxy
    Manager believes no proxy that you put in front of it later, and all visitors have that
    proxy's address. You had no such file? Then there is nothing to do: an empty one stays
    in `/data/nginx/custom` and does nothing.
-3. Delete the five things you copied. From a `compose.override.yaml` that you had before,
-   take out only what you added.
-4. `docker compose up -d --remove-orphans`. This restarts Nginx Proxy Manager once, and it
-   reads its files again.
-5. Two volumes, with names that end in `_mir4ge-fake` and `_mir4ge-local`, and the network
-   that ends in `_edge` stay until you remove them with `docker volume rm` and
-   `docker network rm`.
+5. `docker compose up -d`. This restarts Nginx Proxy Manager once, with your files alone.
+6. Delete the directory `mir4ge`. Two volumes, with names that end in `_mir4ge-fake` and
+   `_mir4ge-local`, and the network that ends in `_mir4ge-edge` stay until you remove them with
+   `docker volume rm` and `docker network rm`.
 
 ### Everything is down
 
@@ -226,20 +255,20 @@ the same list. Nothing has to be changed in Nginx Proxy Manager:
 
 ```sh
 docker compose stop mir4ge
-docker compose --profile bypass up -d --no-deps bypass
+docker compose --profile bypass up -d --no-deps mir4ge-bypass
 ```
 
 Your services are back, without mir4ge, also after a reboot. Now take your time:
 
 ```sh
 docker compose logs --tail 20 mir4ge
-docker compose --profile bypass exec bypass nginx -t -c /etc/nginx/mir4ge.conf
+docker compose --profile bypass exec mir4ge-bypass nginx -t -c /etc/nginx/mir4ge.conf
 ```
 
 The first says why it stopped, the second whether your files are right now. Then back:
 
 ```sh
-docker compose --profile bypass rm -sf bypass
+docker compose --profile bypass rm -sf mir4ge-bypass
 docker compose up -d mir4ge
 ```
 
@@ -257,7 +286,7 @@ service name `mir4ge` in the command.
 **Scanners that ask for your bare address** instead of a name get the default page of
 Nginx Proxy Manager. mir4ge does not see them, and does not ban them either.
 
-**Keep `npm/server_proxy.conf`.** Without it Nginx Proxy Manager believes the
+**Keep `server_proxy.conf` in `npm`.** Without it Nginx Proxy Manager believes the
 header `X-Real-IP` when a private address sends it. Anybody in your network could
 then claim to be somebody else and get them banned.
 

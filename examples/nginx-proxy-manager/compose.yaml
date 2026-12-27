@@ -26,7 +26,7 @@ services:
       # root the owner of a directory it finds there, and you could not delete it
       - ./npm/server_proxy.conf:/data/nginx/custom/server_proxy.conf
     networks:
-      edge: {ipv4_address: 10.213.84.2}     # the one conf.d/site.conf trusts
+      mir4ge-edge: {ipv4_address: 10.213.84.2}     # the one conf.d/site.conf trusts
 
   mir4ge:
     image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
@@ -39,12 +39,12 @@ services:
       - mir4ge-fake:/etc/nginx/mir4ge/fake
       - mir4ge-local:/etc/nginx/mir4ge/local
     networks:
-      edge: {ipv4_address: 10.213.84.3}
+      mir4ge-edge: {ipv4_address: 10.213.84.3}
       inside:
 
   # nginx without mir4ge, for the day something is wrong; off until you call it:
   # ../README.md, "Everything is down"
-  bypass:
+  mir4ge-bypass:
     image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
     profiles: [bypass]
     restart: unless-stopped
@@ -57,7 +57,7 @@ services:
       - ./conf.d:/etc/nginx/conf.d:ro
       - mir4ge-local:/etc/nginx/mir4ge/local:ro
     networks:
-      edge: {ipv4_address: 10.213.84.3}     # the address of mir4ge: one of the two
+      mir4ge-edge: {ipv4_address: 10.213.84.3}     # the address of mir4ge: one of the two
       inside:
 
   # stand-ins that answer every path; put your services here.  They need no
@@ -75,8 +75,8 @@ services:
 
 networks:
   # outside the ranges Docker gives out by itself.  Taken on your network?
-  # Change it here, twice above and in conf.d/site.conf
-  edge:
+  # Change it here, three times above and in conf.d/site.conf
+  mir4ge-edge:
     ipam: {config: [{subnet: 10.213.84.0/24}]}
   inside:
 

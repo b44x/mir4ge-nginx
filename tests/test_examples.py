@@ -12,6 +12,7 @@ on side by side, next to examples somebody uses.  Only what a run created is
 removed.
 """
 
+import base64
 import contextlib
 import html
 import http.cookiejar
@@ -19,6 +20,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -758,8 +760,19 @@ volumes: {data: , certs: }
     def test(self):
         self.there_and_back(None)
 
-    def test_with_a_server_proxy_conf_of_their_own(self):
-        self.there_and_back("# theirs\nadd_header X-Theirs yes always;\n")
+    # what they may have, with the names mir4ge uses too, blank lines and comments
+    THEIRS = {
+        "docker-compose.override.yml": "# mine\n\nservices:\n  proxy-manager:\n    environment:\n\n"
+                                       "      OWNER_SETTING: keep me   # mine\n    networks: [default, edge]\n"
+                                       "networks:\n  edge: {}\n\n",
+        ".env": "# mine\n\nOWNER_ENV=1\n",
+        "nginx.conf": "mine\n\n", "bypass.conf": "mine\n", "compose.override.yaml.old": "\n",
+        "conf.d/site.conf": "mine\n", "conf.d/services.conf": "", "npm/server_proxy.conf": "\nmine",
+    }
+
+    def test_with_files_of_their_own(self):
+        """an override, a server_proxy.conf, an .env and our names, all at once"""
+        self.there_and_back("# theirs\n\nadd_header X-Theirs yes always;\n\n")
 
     def there_and_back(self, own):
         """own: what their server_proxy.conf says, if they have one"""
@@ -767,8 +780,21 @@ volumes: {data: , certs: }
         self.addCleanup(site.close)
         mine = os.path.join(site.tmp, "mine")
         os.mkdir(mine)
-        with open(mine + "/compose.yaml", "w") as f:
-            f.write(self.COMPOSE)
+        main = "docker-compose.yml" if own else "compose.yaml"
+        for path, text in ({main: self.COMPOSE, **self.THEIRS} if own else {main: self.COMPOSE}).items():
+            os.makedirs(os.path.dirname(os.path.join(mine, path)), exist_ok=True)
+            with open(os.path.join(mine, path), "w") as f:
+                f.write(text)
+
+        def files():
+            """everything in their directory, to the byte"""
+            found = {}
+            for where, _, names in os.walk(mine):
+                for name in names:
+                    with open(os.path.join(where, name), "rb") as f:
+                        found[os.path.relpath(os.path.join(where, name), mine)] = f.read()
+            return found
+        before_files = files()
         example, site.dir = site.dir, mine
         site.compose("up", "-d")
         npm = type("Npm", (), {"site": site, "api": NginxProxyManager.__dict__["api"]})
@@ -843,7 +869,24 @@ volumes: {data: , certs: }
         rest(20)
 
         def custom():
-            return site.compose("exec", "-T", "npm", "sh", "-c", "cd /data/nginx/custom && grep -H . *", check=False)
+            """the files in there, to the byte"""
+            out = site.compose("exec", "-T", "npm", "sh", "-c",
+                               "cd /data/nginx/custom && for f in *; do echo \"$f $(base64 -w0 < \"$f\")\"; done")
+            return {n: base64.b64decode(b).decode() for n, _, b in (l.partition(" ") for l in out.splitlines())}
+
+        def settings():
+            """their own ones hold: in the container, and in what nginx answers"""
+            self.assertEqual(site.compose("exec", "-T", "npm", "printenv", "OWNER_SETTING", check=bool(own)).strip(),
+                             "keep me" if own else "")
+            site.host = "music.example.net"
+            self.assertEqual("X-Theirs: yes" in site.get(29, "/", "-D", "-", "-o", "/dev/null")[1], bool(own))
+            networks = json.loads(subprocess.run(
+                ["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}",
+                 site.compose("ps", "-q", "npm").strip()], capture_output=True, text=True, check=True).stdout)
+            mir4ge = {n: v["IPAddress"] for n, v in networks.items() if v["IPAddress"].startswith(site.net)}
+            self.assertEqual({n.split("_", 1)[1] for n in networks} - {"mir4ge-edge"},
+                             {"default", "edge"} if own else {"default"})
+            return mir4ge
         site.compose("exec", "-T", "npm", "sh", "-c",
                      "mkdir -p /data/nginx/custom && echo '# mine' > /data/nginx/custom/http_top.conf")
 
@@ -856,37 +899,51 @@ volumes: {data: , certs: }
             return site.compose("exec", "-T", "npm", "nginx", "-T")
         if own:
             write_own(own)
+            site.compose("exec", "-T", "npm", "nginx", "-s", "reload")
+            time.sleep(1.5)
         before = custom()
+        self.assertEqual(settings(), {})
 
-        # 1 to 3
-        shutil.copy(example + "/add-to-existing.yaml", mine + "/compose.override.yaml")
-        shutil.copy(example + "/nginx.conf", mine)
-        shutil.copy(example + "/bypass.conf", mine)
-        shutil.copytree(example + "/conf.d", mine + "/conf.d")
-        shutil.copytree(example + "/npm", mine + "/npm")
-        for path, a, b in ((mine + "/compose.override.yaml", "\n  npm: ", "\n  proxy-manager: "),
-                           (mine + "/conf.d/services.conf", "cloud.example.com   cloud:80", "photos.example.net photos:80")):
+        # 1 to 5, with the commands of the guide
+        with open(os.path.join(ROOT, "examples", "README.md")) as f:
+            guide = f.read().split("### You run Nginx Proxy Manager already?\n")[1].split("\n### ")[0]
+        copy = re.search(r"(?m)^ *E=\S+ .*\n.*\n", guide)[0]
+        copy = re.sub(r"E=\S+", "E=" + shlex.quote(example), copy, count=1)
+        os.mkdir(mine + "/mir4ge")
+        self.assertNotEqual(subprocess.run(["bash", "-c", copy], cwd=mine, capture_output=True).returncode, 0)
+        self.assertEqual(files(), before_files)                 # stopped, and nothing written
+        os.rmdir(mine + "/mir4ge")
+        subprocess.run(["bash", "-c", copy], cwd=mine, check=True)
+        line = re.findall(r"(?m)^ *(COMPOSE_FILE=.*\n)", guide)[bool(own)]
+        self.assertTrue(line.startswith("COMPOSE_FILE=%s:" % main))
+        with open(mine + "/.env", "a") as f:
+            f.write(line)
+        added = mine + "/mir4ge/add-to-existing.yaml"
+        for path, a, b in ((added, "\n  npm: ", "\n  proxy-manager: "),
+                           (mine + "/mir4ge/conf.d/services.conf", "cloud.example.com   cloud:80", "photos.example.net photos:80")):
             with open(path) as f:
                 text = f.read()
             self.assertEqual(text.count(a), 1)
             with open(path, "w") as f:
                 f.write(text.replace(a, b))
         if own:             # no "volumes" for this service, and our line in their file
-            with open(mine + "/compose.override.yaml") as f:
+            with open(added) as f:
                 text = f.read()
             text, n = re.subn(r"(?ms)^    volumes: .*?server_proxy\.conf\n", "", text, count=1)
             self.assertEqual(n, 1)
-            with open(mine + "/compose.override.yaml", "w") as f:
+            with open(added, "w") as f:
                 f.write(text)
             with open(example + "/npm/server_proxy.conf") as f:
                 self.assertEqual(f.readlines()[-1], self.LINE)
             write_own(own + self.LINE)
+        site.compose("config", "--quiet")
         site.compose("up", "-d")
         works("photos", False)
         rest(21)
-        self.assertIn("http_top.conf:# mine\n", custom())               # theirs is not hidden
-        self.assertIn("server_proxy.conf:" + self.LINE, custom())
-        self.assertEqual("server_proxy.conf:# theirs\n" in custom(), bool(own))
+        self.assertEqual(custom()["http_top.conf"], "# mine\n")          # theirs is not hidden
+        self.assertTrue(custom()["server_proxy.conf"].endswith(self.LINE))
+        self.assertEqual(custom()["server_proxy.conf"].startswith(own or "\0"), bool(own))
+        self.assertEqual(len(settings()), 1)
         self.assertIn(self.LINE, running())
         self.assertFalse(site.log(r"photos|music", 0))
 
@@ -903,9 +960,9 @@ volumes: {data: , certs: }
         site.host = "diary.example.net"
         self.assertEqual(site.get(7, "/", "-u", "anna:pw")[0], 404)
         # the two with HTTPS and with a password, through mir4ge as well
-        with open(mine + "/conf.d/services.conf") as f:
+        with open(mine + "/mir4ge/conf.d/services.conf") as f:
             text = f.read()
-        with open(mine + "/conf.d/services.conf", "w") as f:
+        with open(mine + "/mir4ge/conf.d/services.conf", "w") as f:
             f.write(text.replace("photos.example.net photos:80;", "photos.example.net photos:80;"
                                  " music.example.net music:80; diary.example.net diary:80;"))
         site.compose("exec", "-T", "mir4ge", "nginx", "-s", "reload")
@@ -919,11 +976,14 @@ volumes: {data: , certs: }
 
         # the way around: the two others do not notice
         site.compose("stop", "mir4ge")
-        site.compose("--profile", "bypass", "up", "-d", "--no-deps", "bypass")
+        site.compose("--profile", "bypass", "up", "-d", "--no-deps", "mir4ge-bypass")
         works("photos", False)
         rest(27)
-        site.compose("--profile", "bypass", "rm", "-sf", "bypass")
+        site.compose("--profile", "bypass", "rm", "-sf", "mir4ge-bypass")
         site.compose("up", "-d", "mir4ge")
+        works("photos", True)
+        site.compose("up", "-d")            # as they do for every update
+        self.assertEqual(len(settings()), 1)
         works("photos", True)
 
         # back, and out
@@ -932,25 +992,32 @@ volumes: {data: , certs: }
         forward("diary", "diary", diary)
         works("photos", False)
         rest(25)
+        remove = re.search(r"`docker compose (--profile bypass rm [^`]*)`", guide)[1]
+        site.compose(*remove.split())
+        with open(mine + "/.env") as f:
+            text = f.read()
+        self.assertEqual(text.count(line), 1)
         if own:
+            with open(mine + "/.env", "w") as f:
+                f.write(text.replace(line, ""))
             write_own(own)
-        os.remove(mine + "/compose.override.yaml")
-        os.remove(mine + "/nginx.conf")
-        os.remove(mine + "/bypass.conf")
-        shutil.rmtree(mine + "/conf.d")
-        shutil.rmtree(mine + "/npm")
-        site.compose("up", "-d", "--remove-orphans")
+        else:
+            os.remove(mine + "/.env")
+        site.compose("up", "-d")
+        shutil.rmtree(mine + "/mir4ge")
         # what the guide says stays, by its own name
         left = ["%s_mir4ge-%s" % (site.env["COMPOSE_PROJECT_NAME"], n) for n in ("fake", "local")]
         subprocess.run(["docker", "volume", "rm", *left], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["docker", "network", "rm", site.env["COMPOSE_PROJECT_NAME"] + "_edge"], check=True,
+        subprocess.run(["docker", "network", "rm", site.env["COMPOSE_PROJECT_NAME"] + "_mir4ge-edge"], check=True,
                        stdout=subprocess.DEVNULL)
         site.host, end = "photos.example.net", time.time() + 60
         while site.get(10, "/")[0] != 200:
             self.assertLess(time.time(), end)
             time.sleep(1)
         rest(26)
-        self.assertEqual(custom(), before)              # their files, to the letter
+        self.assertEqual(custom(), before if own else {**before, "server_proxy.conf": ""})
+        self.assertEqual(files(), before_files)
+        self.assertEqual(settings(), {})
         self.assertNotIn(self.LINE, running())
         self.assertNotIn("mir4ge", site.compose("ps", "--format", "{{.Service}}"))
 
