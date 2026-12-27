@@ -59,6 +59,7 @@ release:
 ## start every directory of examples/ with the release image and use it
 examples: release
 	MIR4GE_IMAGE=$(IMAGE) python3 -B tests/test_examples.py
+	MIR4GE_IMAGE=$(IMAGE) python3 -B tests/test_upgrade.py
 
 ## start the release image with examples/nginx.conf and poke it
 smoke: release

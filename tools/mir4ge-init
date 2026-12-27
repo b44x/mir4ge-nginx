@@ -207,7 +207,7 @@ fi
 
 # What this installation has: secret traps from before 0.2.0, listed traps, or
 # neither.  Nobody who has secret traps gets others in their place unasked.
-if grep -q '^mir4ge_trap ' "$LOCAL/secret-traps.conf" 2>/dev/null; then
+if grep -q '^[[:space:]]*mir4ge_trap[[:space:]]' "$LOCAL/secret-traps.conf" 2>/dev/null; then
     KIND=secret
 elif [ -n "$ROBOTS" ] || [ -e "$LOCAL/listed.http" ]; then
     KIND=listed
