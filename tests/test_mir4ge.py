@@ -3712,7 +3712,11 @@ server { listen 127.0.0.1:18993; server_name auth; location / { mir4ge_dry_run o
                 self.assertIn("no-store", refused[1])
                 self.assertEqual((self.ask(host, "/", other, front)[0::3]), (200, "MISS"))
                 # what is not about one client is kept as before
-                self.assertEqual((self.ask(host, "/", fresh_ip(), front)[0::3]), (200, "HIT"))
+                # (the answer is with the client a moment before it is in the cache)
+                deadline = time.time() + 5
+                while self.ask(host, "/", fresh_ip(), front)[0::3] != (200, "HIT"):
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.05)
 
 
 class Zones(unittest.TestCase):
