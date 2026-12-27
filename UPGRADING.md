@@ -46,6 +46,52 @@ using, and its workers crash at once. The README said `cp` until 0.1.8. Here the
 file is written beside the old one and then takes its name, so nginx goes on with
 the old one until the restart.
 
+## To 0.1.10
+
+Nothing in your configuration has to change, and no default does.
+
+**Does your nginx use the old PCRE?** Then take the new module, and restart nginx.
+With it, 0.1.2 to 0.1.9 could refuse to start or to reload, at random, saying `the PCRE
+library does not support the match limits mir4ge needs`. Look:
+
+```sh
+nginx -V 2>&1 | tr ' ' '\n' | grep -i pcre
+ldd "$(command -v nginx)" | grep pcre
+```
+
+`libpcre.so.3`, `--without-pcre2` or `--with-pcre=.../pcre-8...` is the old one;
+`libpcre2-8.so.0` is not. The Docker images and the nginx of Debian 12 and 13 have the new
+one. For these the module does the same as that of 0.1.9, so you may update it another time.
+You built it yourself: [put it in place](#put-a-new-module-in-place).
+
+**`robots.txt` changes with the next run of `mir4ge-init`**, which the Docker image does at
+every start. Google's AdsBot ignores `User-agent: *`, so it gets a group with the secret trap
+paths, and a file that names only some crawlers gets one for `*`:
+
+- `local/robots.txt`, unless you changed it;
+- your own file, if you name it with `--robots` or `MIR4GE_ROBOTS`. None of your lines
+  changes, nor what they mean for any crawler;
+- your application makes the file: add the group for AdsBot [there](README.md#staying-invisible).
+
+**Did you use `--robots` or `MIR4GE_ROBOTS` before, and does a `Sitemap` or `Crawl-delay` stand
+between two `User-agent` lines of your file?** Older versions put the trap paths there, and the
+first of the two crawlers lost the rules below. `mir4ge-init` now names the two, but does not put
+them together again: only you know what you meant. What it adds to every file, such as a missing
+group for `*`, it adds here too. Compare the file with `local/robots.txt.orig`, the copy from before
+the first run, and put the names together yourself. The next run adds the paths in the right place.
+
+New, if you want them:
+
+- four fields in the JSON log: `request_id`, `server_name`, `rule` and `upstream_status`.
+  Copy the `log_format` under [Variables](README.md#variables), then `nginx -t` and reload. They
+  are at the end of the line. The exporter and the dashboard count as before, with old
+  lines, new ones, or both in one file. A SIEM that knows the fields by heart has to learn them first;
+- `tools/mir4ge-remove` takes mir4ge out of a configuration and puts it back. Copy it to
+  `/usr/local/bin` before you need it: [when something is wrong](TROUBLESHOOTING.md).
+
+Back to 0.1.9: put the old module or image back and restart nginx. The JSON fields and the
+new groups in `robots.txt` can stay.
+
 ## To 0.1.9
 
 **The module is new, the first change since 0.1.5: restart nginx.** A reload is not
