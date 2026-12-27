@@ -48,9 +48,14 @@ the old one until the restart.
 
 ## To 0.2.0
 
-The module is the one of 0.1.10, so a reload is enough. From an older version, do what
-[0.1.10](#to-0110) and [0.1.9](#to-019) ask for first: these can need a restart. Nothing of what you have
-changes by itself: `http.conf` with `server.conf` stays as it is.
+Take the new module and restart nginx: you built it yourself, then
+[put it in place](#put-a-new-module-in-place); with Docker, take the new image. The restart
+forgets bans and scores. From an older version, read [0.1.10](#to-0110) and
+[0.1.9](#to-019) too. Nothing of what you have changes by itself: `http.conf` with
+`server.conf` stays as it is.
+
+The new module compiles a pattern once, however many of your sites include it. With many
+sites nginx needs much less memory. What the rules do is the same.
 
 New, if you want them, are the [modes](README.md#detect-then-block): copy `modes.conf`,
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and

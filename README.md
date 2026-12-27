@@ -170,6 +170,8 @@ they collect, because it is a [dry run](#mir4ge_dry_run). That holds for every
 location that does not set `mir4ge_dry_run off` or a mode of its own.
 **Other programs still can.** One that reads mir4ge's lines and acts on them, such as
 fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for nginx only.
+Leaving out `dry_trap` and `dry_ban` is not enough. A signature or a User-Agent is `scored`
+in both modes, so let such a program act on `trap` and `ban` only.
 
 **It hides nothing you really have.** Is there an `/api/.env` or a `backup.sql` in
 your site, nginx hands it out in `detect`, as it did before. Look for such files
@@ -521,6 +523,8 @@ of `local/canaries.conf` included. Include that file again there:
 
 - `$mir4ge_status`: `pass`, `allow`, `scored`, `trap`, `ban`, `dry_trap`,
   `dry_ban`, or `-` in logs when the module did not look at the request.
+  `trap` and `ban` are enforcement, `dry_trap` and `dry_ban` a dry run. `scored`
+  can be either: a signature or a User-Agent that started no ban.
 - `$mir4ge_score`: the client's score after this request.
 - `$mir4ge_rule`: what scored this request, such as `trap:/.env`,
   `sig:rce` or `ua:scanner`: a rule's name, or its pattern if it has none.

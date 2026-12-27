@@ -3980,6 +3980,21 @@ http {
         self.assertIn("canary=yes", lines[-1])
         self.assertTrue(all("banned=no dry_run=on" in l for l in lines), lines)
 
+    def test_what_a_program_may_act_on(self):
+        """"trap" and "ban" are written by block only; "scored" by both, so it
+        says nothing about the mode"""
+        hits = (("/.env", {}), ("/.git/x", {}), (self.breadcrumb, {}), (self.secret, {}),
+                ("/", {"ua": "sqlmap/1.7"}), ("/?id=../../../etc/passwd", {}),
+                ("/?q=%3Cscript%3E", {}), ("/", {"headers": {"Authorization": "Bearer " + self.token}}))
+        seen = {}
+        for port in (self.DETECT, self.BLOCK):
+            for path, more in hits:
+                ip = fresh_ip()
+                request(port, path, ip, **more)
+                seen.setdefault(port, []).append(self.log(ip)[0][1])
+        self.assertEqual(seen[self.DETECT], ["dry_trap"] * 4 + ["scored"] * 4)
+        self.assertEqual(seen[self.BLOCK], ["trap"] * 4 + ["ban", "ban", "scored", "ban"])
+
     def test_decoys_look_the_same_in_both_modes(self):
         # one file, whether the module or nginx sends it
         for path in ("/.env", "/.git/config", "/.git/HEAD"):
