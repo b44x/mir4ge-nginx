@@ -38,8 +38,8 @@
 #
 # An installation from before 0.2.0 has secret traps in their place, in
 # local/secret-traps.conf: the same kind of paths, but one hit bans.  They stay
-# as they are, with their robots.txt and local/hidden-links.html, until you
-# take that file away: see "To 0.2.0" in UPGRADING.md.
+# as they are, with their robots.txt and local/hidden-links.html, until that
+# file has no mir4ge_trap any more: see "To 0.2.0" in UPGRADING.md.
 #
 # Afterwards: nginx -t && nginx -s reload
 #
@@ -205,9 +205,23 @@ if [ -e "$LOCAL/.initialized" ] && [ "${MIR4GE_FORCE:-0}" != 1 ]; then
     GENERATE=0
 fi
 
+# The paths of local/secret-traps.conf as robots.txt shows them, with the final
+# "/".  A trap missed here loses its line in robots.txt, and then bans the
+# crawlers that obey it.  So what people do to the lines of this file is
+# understood: blanks, tabs and line breaks between the words, quotes around the
+# path, several traps on a line, comments.  This is no parser for nginx: not
+# understood are a path with a blank, "#", ";", a quote or "\" in it, and
+# "include".  mir4ge-init writes none of these.
+secret_paths() {
+    [ -f "$LOCAL/secret-traps.conf" ] || return 0
+    sed 's/#.*//' "$LOCAL/secret-traps.conf" | tr -d "\"'" | tr '\n;' ' \n' \
+        | awk '$1 == "mir4ge_trap" && $2 ~ /^\/./ { sub(/\/+$/, "", $2); print $2 "/" }'
+}
+
 # What this installation has: secret traps from before 0.2.0, listed traps, or
-# neither.  Nobody who has secret traps gets others in their place unasked.
-if grep -q '^[[:space:]]*mir4ge_trap[[:space:]]' "$LOCAL/secret-traps.conf" 2>/dev/null; then
+# neither.  Nobody who has secret traps gets others in their place unasked.  What
+# the file says decides, not that it is there.
+if [ -n "$(secret_paths)" ]; then
     KIND=secret
 elif [ -n "$ROBOTS" ] || [ -e "$LOCAL/listed.http" ]; then
     KIND=listed
@@ -746,12 +760,10 @@ if [ "$GENERATE" = 1 ]; then
     commit
     : > "$LOCAL/.initialized"
 else
-    # as robots.txt shows them: with the final "/"
     paths=
     case $KIND in
     secret)
-        paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*[^/ ;]\)\/\{0,1\}[ ;].*$/\1\//p' \
-                    "$LOCAL/secret-traps.conf" | tr '\n' ' ')
+        paths=$(secret_paths | tr '\n' ' ')
         if [ ! -e "$LOCAL/robots-paths" ]; then
             for p in $paths; do echo "$p"; done > "$(tmp "$LOCAL/robots-paths")"
         fi

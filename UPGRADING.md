@@ -77,9 +77,17 @@ The [examples](examples) use them and do not start with an older image. Do you r
 clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
 
 **`mir4ge-init` makes no secret traps any more.** Their paths are in your public `robots.txt`, so
-anybody can put one into a page as a picture, and your visitors are banned for looking at it. Do you
-have `local/secret-traps.conf`? Then nothing changes: the traps, `robots.txt` and hidden links stay,
-also with `MIR4GE_FORCE=1`. To give them up, in this order:
+anybody can put one into a page as a picture, and your visitors are banned for looking at it.
+
+Do you have some already? What `local/secret-traps.conf` says decides, not that the file is there:
+
+- **It has a `mir4ge_trap` line that is not commented out:** nothing changes. The traps, `robots.txt`
+  and hidden links stay. `MIR4GE_FORCE=1` makes new ones, as before.
+- **It has none, or there is no such file:** you have no secret traps, and `mir4ge-init` makes none,
+  also with `MIR4GE_FORCE=1`. With `--robots` or `MIR4GE_ROBOTS` you get listed traps, and their
+  paths take the place of the old ones in `robots.txt`.
+
+To give them up, in this order:
 
 1. take the links of `local/hidden-links.html` out of your pages, if you put them there;
 2. delete `local/secret-traps.conf` and `local/hidden-links.html`, then `nginx -t` and reload.

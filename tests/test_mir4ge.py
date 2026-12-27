@@ -3743,6 +3743,59 @@ class ListedTraps(unittest.TestCase):
         self.assertEqual(self.disallowed(), set(self.listed()))
         self.assertFalse(old & self.disallowed())
 
+    def test_what_the_file_says_decides(self):
+        """traps are found in each way of writing that mir4ge-init names: one that is
+        missed loses its line in robots.txt, and bans the crawlers that obey it"""
+        traps = lambda text: re.findall(r"(?m)^mir4ge_trap /(\S+) score=1000 name=secret;$", text)
+        path = os.path.join(self.dir, "local/secret-traps.conf")
+
+        def fresh():
+            shutil.rmtree(os.path.join(self.dir, "local"), True)
+            before_0_2_0(self.dir)
+            self.owner()
+            self.init(robots=True, force=True)
+            text = slurp(path)
+            self.assertEqual(self.disallowed(), set(traps(text)))
+            return text
+        for how, write in (
+                ("indented", lambda t: re.sub("(?m)^mir4ge_trap", " \t mir4ge_trap", t)),
+                ("more blanks", lambda t: t.replace("mir4ge_trap ", "mir4ge_trap \t ")),
+                ("quoted", lambda t: re.sub(r"(?m)^mir4ge_trap (\S+)", r'mir4ge_trap "\1"', t)),
+                ("with the final /", lambda t: t.replace(" score=1000", "/ score=1000")),
+                ("on one line", lambda t: " ".join(l for l in t.splitlines() if l[:1] != "#")),
+                ("on several", lambda t: t.replace(" score=1000", "\n    score=1000")),
+                ("a comment behind", lambda t: t.replace(";", ";   # mine"))):
+            with self.subTest(how):
+                old = fresh()
+                with open(path, "w") as f:
+                    f.write(write(old))
+                changed, robots = slurp(path), slurp(self.robots)
+                self.assertNotEqual(changed, old)
+                self.init(robots=True)
+                self.assertEqual((slurp(path), slurp(self.robots)), (changed, robots))
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "local/listed.http")))
+        for how, write in (("empty", lambda t: ""), ("commented out", lambda t: t.replace("mir4ge_trap", "  # mir4ge_trap"))):
+            with self.subTest(how):
+                old = traps(fresh())
+                with open(path, "w") as f:
+                    f.write(write(slurp(path)))
+                changed, robots = slurp(path), slurp(self.robots)
+                for force in (False, True):
+                    self.init(force=force)
+                    self.assertFalse(traps(slurp(path)))
+                    self.assertEqual(slurp(self.robots), robots)
+                self.init(robots=True)
+                self.assertEqual(slurp(path), changed)
+                self.assertEqual(self.disallowed(), set(self.listed()))
+                self.assertFalse(set(old) & self.disallowed())
+        # one of them taken out: the others keep their lines, its own goes
+        old = fresh()
+        gone = traps(old)[0]
+        with open(path, "w") as f:
+            f.write(old.replace("mir4ge_trap /%s score" % gone, "#mir4ge_trap /%s score" % gone))
+        self.init(robots=True)
+        self.assertEqual(self.disallowed(), set(traps(old)) - {gone})
+
     def test_watched_and_never_judged(self):
         self.owner()
         self.init(robots=True)

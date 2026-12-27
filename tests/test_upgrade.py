@@ -232,14 +232,21 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(i.files(), files)
         self.assertTrue(i.bans(old[0]))
         i.robots = True
-        i.run(NEW)
-        self.assertEqual(i.listed(), [])                     # no second kind beside the first
+        for _ in range(2):
+            i.run(NEW)
+            self.assertEqual(i.listed(), [])                 # no second kind beside the first
+            self.in_robots(i, old)                           # and crawlers are told of those that ban
+            self.assertTrue(i.bans(old[0]))
         i.robots = False
         i.sh("sed -i 's/^ *mir4ge_trap/#mir4ge_trap/' " + conf)
         files = i.files()
         i.run(NEW)
         self.assertEqual(i.files(), files)
         self.assertFalse(i.bans(old[0]))
+        i.robots = True                                      # the file is there, but has no trap
+        i.run(NEW)
+        self.assertTrue(i.listed())
+        self.in_robots(i, i.listed())
 
 
 if __name__ == "__main__":
