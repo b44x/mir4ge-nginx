@@ -18,8 +18,9 @@ goes on with the configuration it has.
 | `module "...mir4ge_module.so" version 1026002 instead of 1026003` | nginx was updated to another version | [build the module again](#build-the-module-again), or [take mir4ge out](#take-mir4ge-out) for now |
 | `... is not binary compatible` | the module was built without `--with-compat` | build it with the commands of the README |
 | `unknown directive "mir4ge_..."` | `load_module` is missing, or below another line than the first | put it at the top of `nginx.conf` |
-| `duplicate zone "mir4ge"` | `http.conf` is included twice | keep one of the two lines |
-| `"mir4ge..." directive is duplicate` | `server.conf` is included twice in one server, or a line of yours sets what it sets too | change the line in `mir4ge/server.conf` instead |
+| `duplicate zone "mir4ge"` | `modes.conf` and `http.conf` are both included | keep `modes.conf`, it contains the other |
+| `"mir4ge..." directive is duplicate` | two modes in one server, or a line that the mode sets too | keep one mode; for settings of your own see [a mode of your own](README.md#detect-then-block) |
+| `duplicate location "/.env"` | your site has that location, and `detect.conf` brings one | remove yours |
 | `open() ".../mir4ge/..." failed` | a file is missing | copy `conf/`, `rules/` and `fake/` again, then run `mir4ge-init` |
 
 ## Build the module again
@@ -115,7 +116,7 @@ from your pages, if you put them there. The exporter has
 
 With Docker, go back to the image you had.
 
-**Less than out:** `mir4ge_dry_run on;` in the server. Nobody is refused any more,
+**Less than out:** write `detect` in place of `block`. Nobody is banned any more,
 from the next reload on.
 
 ## Somebody cannot get in
@@ -138,8 +139,8 @@ look for the first four groups: `key=2001:db8:1:2:`. No line at all? Then it was
 not mir4ge. Strangers can add lines to this log, so it is a hint; the
 [access log](README.md#variables) with `mir4ge_status` is the proof.
 
-- With `server.conf` they are back an hour after the ban began. Until then the
-  site just hangs for them, or says 403 where you set `mir4ge_action deny`.
+- With `block.conf` they are back ten minutes after the ban began. With
+  `server.conf` it takes an hour, and until then the site just hangs.
 - To let one address in at once, add `mir4ge_allow 192.0.2.7;` to the server and
   reload. **A server with a `mir4ge_allow` of its own does not see those in
   `http`:** repeat them. The ban goes on underneath: remove the line only when it
@@ -150,9 +151,12 @@ Then see to the cause: [Keeping visitors in](README.md#keeping-visitors-in).
 
 ## Everybody is banned
 
-First open the site again: add the line `mir4ge_dry_run on;` below
-`include mir4ge/server.conf;`, then `nginx -t` and reload. From then on nobody is
-refused.
+First open the site again. What helps depends on what your server includes:
+
+| in your server | do this |
+|---|---|
+| `block.conf` or `block-docker.conf` | write `detect` in its place, `nginx -t`, reload |
+| `server.conf`, also the Docker image as it comes | add the line `mir4ge_dry_run on;` below it, `nginx -t`, reload |
 
 mir4ge sees one address for all visitors, that of a proxy or of Docker, and one
 of them hit a trap. Find out which addresses it sees (with Docker, put `docker
@@ -171,7 +175,7 @@ Try it yourself: `curl -i http://localhost/.env`. Then, one after the other:
 
 1. The level. `error_log` needs `warn` at the end, in `nginx.conf` **and** in
    every site with an `error_log` of its own.
-2. The site. Is `mir4ge/server.conf` included in the server that answers? `nginx -T` shows the
+2. The site. Is the mode included in the server that answers? `nginx -T` shows the
    configuration nginx reads.
 3. Redirects. A server that only does `return 301 https://...` answers before
    mir4ge looks. That is fine: the other server sees the request.
@@ -180,8 +184,8 @@ Try it yourself: `curl -i http://localhost/.env`. Then, one after the other:
 5. An exception. With `mir4ge_allow` for your own network your tests are not
    logged.
 
-`/.env` answers 403 and not with the decoy? Either you are banned already, or
-nginx's workers cannot read the file: `chmod 644 /etc/nginx/mir4ge/fake/*.txt`. On a site behind a
+`/.env` answers 403 in `detect` and not with the decoy? nginx's workers cannot
+read the file: `chmod 644 /etc/nginx/mir4ge/fake/*.txt`. On a site behind a
 password 401 is right: the decoys are behind it too.
 
 ## Before nginx is updated

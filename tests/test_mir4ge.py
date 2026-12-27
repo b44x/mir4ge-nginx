@@ -4819,6 +4819,35 @@ class Remove(unittest.TestCase):
         self.assertEqual(sorted(line.split("/")[-1] for line in slurp(glob.glob(self.backups + "/*/files")[0]).split("\n")
                                 if line), ["nginx.conf", "ours.conf"])
 
+    def test_the_modes(self):
+        """detect.conf brings locations of its own, and they go with it"""
+        for mode in ("detect", "block", "block-docker"):
+            with self.subTest(mode=mode):
+                self.write("nginx.conf", "load_module %s;\nevents {}\nhttp {\n    include mir4ge/modes.conf;\n"
+                           "    server { listen 18990; root html; include mir4ge/%s.conf; }\n}\n" % (MODULE, mode))
+                self.good()
+                before = self.tree()
+                self.run_tool("--apply")
+                self.good()
+                self.assertEqual(re.sub(r"\s+", " ", slurp(self.dir + "/nginx.conf")).strip(),
+                                 "events {} http { server { listen 18990; root html; } }")
+                self.run_tool("--restore")
+                self.assertEqual(self.tree(), before)
+        # but not what the owner wrote there
+        shipped = slurp(self.dir + "/mir4ge/detect.conf")
+        for text, where in (("location = /.env.local { alias /etc/nginx/mir4ge/fake/env.txt; }", "location ="),
+                            ("location = /x { alias /srv/x.txt; }", "location ="),
+                            ("location ^~ /.git/config { deny all; }", "location"),
+                            ("location ~ \\.bak$ { deny all; }", "location ~")):
+            with self.subTest(text=text):
+                self.write("mir4ge/detect.conf", shipped + "\n" + text + "\n")
+                self.write("nginx.conf", "load_module %s;\nevents {}\nhttp { include mir4ge/modes.conf;"
+                           " server { listen 18990; include mir4ge/detect.conf; } }\n" % MODULE)
+                self.good()
+                before = self.tree()
+                self.assertRegex(self.run_tool("--apply", status=1), r"mir4ge/detect\.conf:\d+: " + where)
+                self.assertEqual(self.tree(), before)
+
     def test_a_rule_of_the_owners_in_a_file_of_mir4ge(self):
         """it would go with the include, and what it kept closed would be open"""
         shipped = slurp(self.dir + "/mir4ge/server.conf")
