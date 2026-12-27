@@ -190,7 +190,7 @@ class Escalation(Server, unittest.TestCase):
 user nginx; pid /run/nginx.pid; error_log /var/log/nginx/error.log warn; events {}
 http {
     include mir4ge/modes.conf; include mir4ge/hits.conf;
-    mir4ge_zone zone=own:1m threshold=10 ban=%ds window=10m;
+    ZONE
     access_log /var/log/nginx/mir4ge-hits.log mir4ge_hits if=$mir4ge_hit;
     root /usr/share/nginx/html;
     server { listen 80; server_name shop blog; include mir4ge/block.conf;
@@ -199,13 +199,17 @@ http {
     server { listen 80; server_name look; include mir4ge/detect.conf; }
     server { listen 8080; }
 }
-""" % BAN
+"""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        sh("cat > /etc/nginx/nginx.conf; cd /etc/nginx/mir4ge; sed -i '/zone=mir4ge_block/s/ban=10m/ban=%ds/' modes.conf;"
-           " sed 's/zone=mir4ge_block/zone=own/' block.conf > own.conf" % cls.BAN, stdin=cls.CONF)
+        with open(os.path.join(HERE, "../../README.md")) as f:            # a zone of its own, as written there
+            guide = f.read()
+        copy = re.search(r"(?m)^cd /etc/nginx/mir4ge && sed .*own\.conf$", guide)[0]
+        zone = re.search(r"`(mir4ge_zone zone=own:.*;)`", guide)[1].replace("ban=10m", "ban=%ds" % cls.BAN)
+        sh("cat > /etc/nginx/nginx.conf; sed -i '/zone=mir4ge_block/s/ban=10m/ban=%ds/' /etc/nginx/mir4ge/modes.conf; %s"
+           % (cls.BAN, copy), stdin=cls.CONF.replace("ZONE", zone))
 
     def setUp(self):
         """no bans, no counts, an empty log; the jail as the guide switches it on"""
@@ -251,6 +255,7 @@ http {
         self.ask("blog", "/.git/a")
         self.wait(ip)
         self.assertEqual(self.began(), 2)
+        self.assertEqual(sh(block("Switch it on", 0)).split(), ["2", ip])      # the guide's look at the log
         self.assertEqual(self.sites(), [0] * 4)
         self.assertEqual(self.ask("shop", port=8080), 200)
         self.assertEqual(self.sites("visitor"), [200] * 4)
@@ -280,7 +285,7 @@ http {
         sh("nginx -s reload; sleep 1.5")
         self.assertEqual(self.ask("shop", "/.git/b"), 403)              # a reload keeps the ban
         self.assertEqual(self.ask("other", who="visitor"), 403)
-        sh("sed -i.old 's/zone=own:1m/zone=own:2m/' /etc/nginx/nginx.conf; nginx -s reload; sleep 1.5;"
+        sh("sed -i.old 's/zone=own:10m/zone=own:11m/' /etc/nginx/nginx.conf; nginx -s reload; sleep 1.5;"
            " mv /etc/nginx/nginx.conf.old /etc/nginx/nginx.conf")
         self.assertEqual(self.ask("other", who="visitor"), 200)         # unless the zone has a new size
         self.assertEqual(self.began(), 2)
@@ -346,16 +351,38 @@ http {
         self.assertEqual(self.began(), 3)
         self.assertRegex(sh("fail2ban-client get mir4ge banip --with-time"), re.escape(ip) + r".*\+ (1[6-9]|[2-9]\d) =")
 
-    def test_8_http3_too(self):
-        """HTTP/3 comes over UDP"""
-        self.ask("shop", "/.git/a")
-        self.ask("other", "/.git/a")
-        self.wait(self.ip["scanner"])
-        rules = sh("nft list ruleset")
-        for proto in ("tcp", "udp"):
-            self.assertRegex(rules, r"%s dport \{ 80, 443 \} ip saddr @\S+ reject" % proto)
+    def test_8_http3(self):
+        """HTTP/3 comes over UDP: the jail as it comes leaves it alone, and mir4ge
+        does not; with the line of the guide the firewall has both"""
+        sh("command -v openssl >/dev/null || apt-get install -y -qq openssl >/dev/null 2>&1; cd /etc/nginx;"
+           " openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout k.pem -out c.pem -days 2"
+           " -subj /CN=shop 2>/dev/null; cp nginx.conf nginx.conf.old; sed -i 's#listen 80; server_name shop blog;#&"
+           " listen 443 ssl; listen 443 quic; ssl_certificate c.pem; ssl_certificate_key k.pem;#' nginx.conf;"
+           " nginx -t 2>&1; nginx -s stop; sleep 1; nginx; mv nginx.conf.old nginx.conf")
+
+        def tls(version, path="/", who="scanner"):
+            return int(docker("exec", RUN + "-" + who, "curl", "-sk", "-m", "3", "-o", "/dev/null", "-A", UA, version,
+                              "-w", "%{http_code}", "--resolve", "shop:443:" + self.ip["server"],
+                              "https://shop" + path, check=False)[-3:])
+
+        def twice():
+            for _ in range(2):
+                self.assertEqual(tls("--http3-only"), 200)
+                tls("--http3-only", "/.git/a")
+                self.assertEqual((tls("--http3-only"), tls("--http1.1")), (403, 403))      # mir4ge: both
+                time.sleep(self.BAN + 1)
+            self.wait(self.ip["scanner"])
+
+        twice()
+        self.assertEqual((tls("--http3-only"), tls("--http1.1")), (200, 0))
+        with open(os.path.join(HERE, "README.md")) as f:
+            line = re.search(r"`(protocol = [a-z,]+)`", f.read()).group(1)
+        self.switch_on(line + "\n")
+        twice()
+        self.assertEqual((tls("--http3-only"), tls("--http1.1")), (0, 0))
+        self.assertEqual(tls("--http3-only", who="visitor"), 200)
         sh("fail2ban-client set mir4ge unbanip " + self.ip["scanner"])
-        self.assertNotIn(self.ip["scanner"], sh("nft list ruleset"))
+        self.assertEqual((tls("--http3-only"), tls("--http1.1")), (200, 200))
 
 
 class Rule(unittest.TestCase):

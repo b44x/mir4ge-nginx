@@ -1,7 +1,7 @@
 # mir4ge and fail2ban
 
 An optional second step, for those who come back. mir4ge bans on its own, for ten
-minutes, and most need no more than that. Who returns after such a ban and has to be
+minutes, and that can be [all you need](#switch-it-on). Who returns after such a ban and has to be
 banned again, fail2ban can keep out in the firewall: longer, and from the whole server.
 **Nothing here bans anybody until you switch it on**, and then you choose what it goes by:
 
@@ -17,7 +17,7 @@ sites, longer bans for those who return, mails, and bans that outlive a restart 
 | | mir4ge alone, `block.conf` | fail2ban on top |
 |---|---|---|
 | the ban starts | with the next request | about a second after mir4ge began its second ban |
-| covers | the sites that share the zone | ports 80 and 443 of this server: **all its sites**, also those in `detect` or without mir4ge, whoever they belong to |
+| covers | the sites that share the zone | [the whole server](#one-site-or-the-whole-server) |
 | they see | a 403 | nothing: the connection is refused |
 | IPv6 | the network of the client, a /64 unless `ipv6_prefix` says otherwise | the one address |
 | behind a proxy or CDN | works, with the realip module | **does nothing**: the firewall sees the proxy |
@@ -30,9 +30,21 @@ ban addresses that never reach your firewall; without it, it would ban your prox
 and all visitors with it. nginx in Docker with a published port is not
 covered here either: that traffic does not pass the chain fail2ban fills.
 
-**On a server with sites of several owners use `block.conf` with a
-[zone for each](../../README.md#detect-then-block), not this.** A firewall cannot
-tell the sites apart.
+### One site, or the whole server
+
+mir4ge decides for each request and knows the site. A firewall sees an address and a port:
+
+| after a ban for a trap on `shop` | mir4ge | the firewall |
+|---|---|---|
+| `shop`, and sites in the same zone | 403 | closed |
+| a site with a zone of its own | open | **closed** |
+| a site in `detect`, or without mir4ge | open | **closed** |
+| other ports, such as SSH | open | open |
+| HTTP/3 | 403 | open, unless you say `protocol = tcp,udp` |
+
+So switch it on for a server with one site, or where one rule for all of them is what you
+want. **On a server with sites of several owners use `block.conf` with a
+[zone for each](../../README.md#detect-then-block), not this.**
 
 ## Set it up
 
@@ -73,6 +85,15 @@ The jail is there now, and off.
 
 ## Switch it on
 
+First see whether you need it. This lists the addresses mir4ge banned, and how often:
+
+```sh
+grep -hE ' mir4ge \S+ (trap|ban) ban=new ' /var/log/nginx/mir4ge-hits.log | awk '{print $3}' | sort | uniq -c | sort -rn | head
+```
+
+Is it `1` everywhere, after some weeks in `block`? Then nobody came back, the jail would have
+nothing to do, and mir4ge alone is enough.
+
 Your own addresses first: `ignoreip` in the section `[DEFAULT]` of
 `/etc/fail2ban/jail.local` holds for this jail too, as for all others. Then look what
 it would find in the log you have, line by line:
@@ -92,6 +113,9 @@ kept out by the firewall.
 [mir4ge]
 enabled = true
 ```
+
+**Does your nginx answer HTTP/3** (`listen ... quic`)? That is UDP, which the jail leaves
+alone. Add `protocol = tcp,udp` to the lines above.
 
 **With `http.conf` and `server.conf`, or a longer ban of your own,** say so here. They ban
 for an hour, and that is how long the jail remembers: the second ban would come too late.

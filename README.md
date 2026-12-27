@@ -210,6 +210,18 @@ who was banned in `block` less than ten minutes ago.
 is meant. An address can still get there with many hits: 100 with a private marker, or 10 000
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
 
+**All sites in `block` share their bans:** who is banned on one gets 403 on the others.
+For a site that is to ban on its own, such as that of another owner, make a copy with
+another zone:
+
+```sh
+cd /etc/nginx/mir4ge && sed 's/zone=mir4ge_block/zone=own/' block.conf > own.conf
+```
+
+Below `include mir4ge/modes.conf;` add
+`mir4ge_zone zone=own:10m threshold=10 ban=10m window=10m;`, and include
+`mir4ge/own.conf` in that server.
+
 Those who come back after a ban can be kept out of the whole server for longer, in the
 firewall: there is a jail for [fail2ban](contrib/fail2ban), to switch on yourself. Programs that
 act on hits should read the log `mir4ge_hits` described there, never the error
