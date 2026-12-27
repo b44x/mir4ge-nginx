@@ -224,6 +224,9 @@ jobs:
       - run: |
           docker pull "$GHCR_IMAGE@$DIGEST"
           MIR4GE_IMAGE="$GHCR_IMAGE@$DIGEST" python3 -B tests/test_examples.py
+      # from the last release to this very image, on both architectures
+      - if: matrix.examples == 'this tag'
+        run: MIR4GE_IMAGE="$GHCR_IMAGE@$DIGEST" python3 -B tests/test_upgrade.py
 
   # the only job that moves "latest" and publishes a release.  A new job with
   # tests belongs into its list
