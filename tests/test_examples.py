@@ -157,6 +157,12 @@ class Site:
 
     def close(self):
         self.compose("--profile", "*", "down", "-v", "--remove-orphans", check=False)
+        # and what a file named that is gone, when a test failed half way
+        for kind in ("network", "volume"):
+            left = subprocess.run(["docker", kind, "ls", "-q", "--filter", "label=com.docker.compose.project="
+                                   + self.env["COMPOSE_PROJECT_NAME"]], capture_output=True, text=True).stdout.split()
+            if left:
+                subprocess.run(["docker", kind, "rm", *left], capture_output=True)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
