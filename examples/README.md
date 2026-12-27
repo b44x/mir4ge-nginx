@@ -79,7 +79,7 @@ docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload
 ```
 
 Everybody starts without points. Whoever asks for `/.env` now still gets the decoy,
-and its address a 403 for ten minutes. If that was you, `docker compose restart
+and after that its address gets 403 for ten minutes. If that was you, `docker compose restart
 nginx` forgets all bans. From this machine itself you will not be banned: Docker
 shows your requests as its own.
 
@@ -89,7 +89,7 @@ instead of a reload.
 ## Your real files
 
 mir4ge does not protect files: it knows only the names on its list, and in
-`detect` lets every request through. That is why each `site.conf` denies dot
+`detect` it refuses nothing. That is why each `site.conf` denies dot
 files, backups, dumps and configuration files with nginx's own `deny all`. Add
 the names your site has, and keep secrets out of the web root in the first place.
 
@@ -125,8 +125,9 @@ proxy's connections, and when it drops them, a proxy may take nginx for down and
 again. In a local test Traefik 3.8.2 sent every blocked GET twice, and each once with
 `deny`; it did not repeat POSTs.
 
-The answers of mir4ge carry `Cache-Control: no-store`, so that a cache in front
-does not give one client's ban to the next visitor. If your CDN is set to ignore
+Here decoys, traps and bans carry `Cache-Control: no-store`, so that a cache in front
+does not give one client's ban to the next visitor. `conf.d/site.conf` adds it, not mir4ge:
+take those lines over into a configuration of your own. If your CDN is set to ignore
 that header, tell it not to cache 403 and 404.
 
 Behind another proxy, mir4ge has to know which address is the client's. Three
