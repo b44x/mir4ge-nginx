@@ -5453,6 +5453,31 @@ class Remove(unittest.TestCase):
                 self.assertRegex(self.run_tool("--apply", status=1), r"mir4ge/detect\.conf:\d+: " + where)
                 self.assertEqual(self.tree(), before)
 
+    def test_the_log_for_fail2ban(self):
+        """contrib/fail2ban/hits.conf and the lines its guide adds"""
+        shutil.copy(os.path.join(ROOT, "contrib/fail2ban/hits.conf"), self.dir + "/mir4ge")
+        log = "access_log logs/hits.log mir4ge_hits if=$mir4ge_hit;"
+        self.gone("""
+    include mir4ge/hits.conf;
+    access_log logs/access.log;
+    %s
+    server { listen 18990; root html; include mir4ge/server.conf;
+        location /own/ { access_log logs/own.log; %s }
+    }
+""" % (log, log), """
+    access_log logs/access.log;
+    server { listen 18990; root html;
+        location /own/ { access_log logs/own.log; }
+    }
+""")
+        # never empty, so nginx sends it without mir4ge too: for the owner to say
+        self.write("nginx.conf", self.HEAD % MODULE + " include mir4ge/hits.conf; server { listen 18990;"
+                   " include mir4ge/server.conf; add_header X-Who $mir4ge_client; } }\n")
+        self.good()
+        before = self.tree()
+        self.assertIn("X-Who", self.run_tool("--apply", status=1))
+        self.assertEqual(self.tree(), before)
+
     def test_a_rule_of_the_owners_in_a_file_of_mir4ge(self):
         """it would go with the include, and what it kept closed would be open"""
         shipped = slurp(self.dir + "/mir4ge/server.conf")

@@ -1,6 +1,9 @@
 # mir4ge and fail2ban
 
-mir4ge notes who asked for what; fail2ban decides and bans, in the firewall.
+mir4ge notes who asked for what; fail2ban decides and bans, in the firewall. **From
+then on people are banned for real, although your server says `detect`.** That mode
+only keeps mir4ge from banning.
+
 Together they give you what mir4ge has not: taking back a single ban, an
 exception list for all sites, longer bans for those who return, mails, and bans
 that outlive a restart of nginx.
