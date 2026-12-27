@@ -67,6 +67,7 @@ services:
     image: mariadb:11.4
     entrypoint: ["sh", "-c", "[ -s /run/db/password ] || { od -An -N24 -tx1 /dev/urandom | tr -d ' \\n' > /run/db/new && mv /run/db/new /run/db/password; }"]
     volumes: ["db-password:/run/db"]
+    tmpfs: [/var/lib/mysql]     # or each "down" leaves an empty volume behind
 
 volumes:
   mir4ge-fake:

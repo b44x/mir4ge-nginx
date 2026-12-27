@@ -258,6 +258,14 @@ class Example:
 
     def test_7_new_containers(self):
         decoy = self.site.decoy()
+        def unnamed():
+            # volumes of these containers without a name: "down" leaves them behind
+            out = subprocess.run(["docker", "inspect", "--format",
+                                  '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}',
+                                  *self.site.compose("ps", "-aq").split()],
+                                 capture_output=True, text=True, check=True).stdout.split()
+            return [v for v in out if not v.startswith(self.site.env["COMPOSE_PROJECT_NAME"])]
+        self.assertEqual(unnamed(), [])
         self.site.compose("down")
         self.site.up()
         self.assertEqual(self.site.decoy(), decoy)
