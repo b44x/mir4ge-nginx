@@ -103,7 +103,7 @@ names can be files people keep there: a `.git` folder synced to Nextcloud, or
 | | restart, reload | new containers (`down`, `up`) | `down -v` |
 |---|---|---|---|
 | your site, WordPress, its database | stay | stay | **deleted** |
-| decoys, secret traps, canaries | stay | stay | new ones |
+| decoys and the markers in them | stay | stay | new ones |
 | bans and scores | a reload keeps them, a restart does not | gone | gone |
 
 To update, run `docker compose pull && docker compose up -d`. For a server,

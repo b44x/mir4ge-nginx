@@ -126,6 +126,10 @@ def install(prefix):
     for d in ("rules", "fake"):
         shutil.copytree(os.path.join(ROOT, d), os.path.join(m, d))
     shutil.copy(os.path.join(ROOT, "examples", "static-site.conf"), os.path.join(m, "static-site.conf"))
+    # as set up before 0.2.0: a new installation has no secret traps
+    os.makedirs(os.path.join(m, "local"))
+    with open(os.path.join(m, "local", "secret-traps.conf"), "w") as f:
+        f.write("mir4ge_trap /admin-x7k2p score=1000 name=secret;\n")
     subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init"), m], check=True,
                    stdout=subprocess.DEVNULL)
     env = open(os.path.join(m, "fake", "env.txt")).read()

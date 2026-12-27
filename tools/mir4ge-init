@@ -3,10 +3,10 @@
 # mir4ge-init: make this mir4ge installation unlike any other.
 #
 #   mir4ge-init [--robots FILE] [DIR]
-#       DIR defaults to /etc/nginx/mir4ge.  --robots puts the secret trap
-#       paths into your existing robots.txt (again and again, if you like:
-#       old trap lines are replaced, nothing else changes); it refuses a
-#       file that is a link or has another name
+#       DIR defaults to /etc/nginx/mir4ge.  --robots also makes listed
+#       traps, see below, and puts their paths into your existing robots.txt
+#       (again and again, if you like: old lines of ours are replaced, nothing
+#       else changes); it refuses a file that is a link or has another name
 #   MIR4GE_FORCE=1 mir4ge-init     generate everything again
 #
 # mir4ge's code and rules are public, so scanners can learn them.  This
@@ -21,23 +21,25 @@
 #       whoever read the decoy, so a request carrying one bans at once
 #       (score 1000, with any threshold up to 1000).
 #       Rewritten on every run: run again after editing fake/env.txt
-#   local/secret-traps.conf
-#       traps on 2 to 5 random paths that exist in no public rule list; one
-#       hit bans (score 1000, the most a rule can give, so with any
-#       threshold up to 1000).  $mir4ge_rule says "trap:secret": one
-#       name to alert on, whatever the paths
 #   local/breadcrumbs.conf
 #       a trap on the admin path that fake/env.txt names, and nothing else
 #       does: whoever asks for it read the decoy and acted on it, maybe
 #       from another address ("trap:breadcrumb", score 1000).
 #       Rewritten on every run, like canaries.conf
+# Only with --robots, listed traps: 2 to 5 random paths that your robots.txt asks
+# crawlers to leave alone.  The file is public, so anybody can know them, and
+# put them into a page of his own as a picture.  They are for looking on:
+# no points, no ban, nothing mir4ge does depends on them.
+#   local/listed.http
+#       a log for who goes there all the same; it says how to switch it on
 #   local/robots.txt
-#       those paths as "Disallow": polite crawlers stay away, while scanners
-#       and AI agents read robots.txt and go exactly there.  Twice: Google's
-#       crawler for ads does not feel addressed by "User-agent: *"
-#   local/hidden-links.html
-#       invisible links to the same paths, for crawlers that follow links:
-#       paste them into your pages, before </body>
+#       the paths as "Disallow".  Twice: Google's crawler for ads does not
+#       feel addressed by "User-agent: *"
+#
+# An installation from before 0.2.0 has secret traps in their place, in
+# local/secret-traps.conf: the same kind of paths, but one hit bans.  They stay
+# as they are, with their robots.txt and local/hidden-links.html, until you
+# take that file away: see "To 0.2.0" in UPGRADING.md.
 #
 # Afterwards: nginx -t && nginx -s reload
 #
@@ -51,7 +53,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --robots) [ $# -ge 2 ] || { echo "mir4ge-init: --robots FILE" >&2; exit 2; }
               ROBOTS=$2; shift 2 ;;
-    -h|--help) sed -n '3,35p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,/^# Afterwards/p' "$0"; exit 0 ;;
     -*)       echo "mir4ge-init: unknown option $1" >&2; exit 2 ;;
     *)        break ;;
     esac
@@ -110,8 +112,8 @@ if [ -n "$ROBOTS" ]; then
     [ -e "$ROBOTS" ] || { echo "mir4ge-init: $ROBOTS not found" >&2; exit 1; }
     _safe=$(safe_path "$ROBOTS") || {
         echo "mir4ge-init: others than root can change $ROBOTS or a" \
-             "directory on its way, not touching it: add the lines of" \
-             "local/robots.txt yourself" >&2
+             "directory on its way, not touching it: name a copy of it" \
+             "and put that in its place yourself" >&2
         exit 1
     }
     ROBOTS=$_safe
@@ -178,7 +180,7 @@ put() {     # put FILE: FILE.tmp in its place
 # nothing in place before it has written everything; then the renames come
 # one after the other, with no local/.initialized meanwhile: a run cut short
 # between two of them leaves none, and the next run makes everything again.
-FILES="local/robots-paths local/secret-traps.conf local/robots.txt
+FILES="local/robots-paths local/secret-traps.conf local/listed.http local/robots.txt
        local/hidden-links.html fake/env.txt fake/git-config.txt
        fake/git-HEAD.txt local/canaries.conf local/breadcrumbs.conf"
 
@@ -201,6 +203,16 @@ done
 GENERATE=1
 if [ -e "$LOCAL/.initialized" ] && [ "${MIR4GE_FORCE:-0}" != 1 ]; then
     GENERATE=0
+fi
+
+# What this installation has: secret traps from before 0.2.0, listed traps, or
+# neither.  Nobody who has secret traps gets others in their place unasked.
+if grep -q '^mir4ge_trap ' "$LOCAL/secret-traps.conf" 2>/dev/null; then
+    KIND=secret
+elif [ -n "$ROBOTS" ] || [ -e "$LOCAL/listed.http" ]; then
+    KIND=listed
+else
+    KIND=none
 fi
 
 
@@ -292,6 +304,31 @@ robots_lines() {
         echo "User-agent: AdsBot-Google-Mobile"
         for p in $paths; do echo "Disallow: $p"; done
     }
+}
+
+
+# $request_uri is what the client sent, whatever try_files or a rewrite make of it
+listed_log() {
+    cat <<'EOF'
+# Written by mir4ge-init: listed traps, the paths your robots.txt asks crawlers
+# to leave alone.  To see who goes there all the same, put into "http { ... }":
+#
+#   include mir4ge/local/listed.http;
+#
+# and beside each access_log you have, as a second one:
+#
+#   access_log /var/log/nginx/listed.log mir4ge_listed if=$mir4ge_listed;
+#
+# It is a log and nothing else: no points, no ban.  Do not let a program ban
+# for it either.  robots.txt is public, and a page elsewhere can send you
+# anybody's browser.
+EOF
+    echo
+    echo 'map $request_uri $mir4ge_listed {'
+    echo '    default 0;'
+    for p in $paths; do echo "    \"~^/+$(echo "${p%/}" | cut -c2-)(?:[/?]|\$)\" 1;"; done
+    echo '}'
+    echo "log_format mir4ge_listed '\$time_iso8601 \$remote_addr \$status \"\$request_uri\" \"\$http_user_agent\"';"
 }
 
 
@@ -403,12 +440,14 @@ cat > "$(tmp "$DIR/fake/git-config.txt")" <<EOF
 EOF
 
 stamp "$DIR/fake/git-config.txt.tmp"
+}
 
 
-# --- secret traps -------------------------------------------------------------
+# --- secret traps and listed traps ----------------------------------------------
 
 # Paths of several shapes, as robots.txt shows them; the traps leave out
 # the final "/", so they catch the path with or without it.
+new_paths() {
 paths=""
 _i=$(num 2 5)
 while [ "$_i" -gt 0 ]; do
@@ -423,6 +462,9 @@ while [ "$_i" -gt 0 ]; do
     _i=$(( _i - 1 ))
 done
 
+if [ "$KIND" = listed ]; then
+    listed_log > "$(tmp "$LOCAL/listed.http")"
+else
 {
     echo "# Written by mir4ge-init on $(date -u +%Y-%m-%d)."
     echo "# Traps on paths only this server knows: keep this file private."
@@ -431,13 +473,14 @@ done
     done
 } > "$(tmp "$LOCAL/secret-traps.conf")"
 
-robots_lines > "$(tmp "$LOCAL/robots.txt")"
-
 {
     for p in $paths; do
         echo "<a href=\"$p\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"display:none\">admin</a>"
     done
 } > "$(tmp "$LOCAL/hidden-links.html")"
+fi
+
+robots_lines > "$(tmp "$LOCAL/robots.txt")"
 
 # every trap path ever written, so --robots can take old ones out again
 # (written whole, from the file it replaces, like every file tmp gives)
@@ -681,8 +724,21 @@ breadcrumbs() { # breadcrumbs ENV
 }
 
 
+# The history is what tells old lines of ours in robots.txt from the owner's
+new_listed() {
+    [ -s "$LOCAL/robots-paths" ] || [ -z "$ROBOTS" ] || \
+        echo "mir4ge-init: new paths for $ROBOTS.  Keep $DIR/fake and $LOCAL (with" \
+             "Docker: in volumes).  A run that does not find them adds others, and" \
+             "cannot take these out again" >&2
+    new_paths
+}
+
 if [ "$GENERATE" = 1 ]; then
     generate
+    case $KIND in
+    secret) new_paths ;;
+    listed) new_listed ;;
+    esac
     git_head "$DIR/fake/git-config.txt.tmp"
     canaries "$DIR/fake/env.txt.tmp"
     breadcrumbs "$DIR/fake/env.txt.tmp"
@@ -691,13 +747,23 @@ if [ "$GENERATE" = 1 ]; then
     : > "$LOCAL/.initialized"
 else
     # as robots.txt shows them: with the final "/"
-    paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*[^/ ;]\)\/\{0,1\}[ ;].*$/\1\//p' \
-                "$LOCAL/secret-traps.conf" | tr '\n' ' ')
-    if [ ! -e "$LOCAL/robots-paths" ]; then
-        for p in $paths; do echo "$p"; done > "$(tmp "$LOCAL/robots-paths")"
-    fi
-    upgrade_secret_traps
-    upgrade_robots
+    paths=
+    case $KIND in
+    secret)
+        paths=$(sed -n 's/^mir4ge_trap \(\/[^ ;]*[^/ ;]\)\/\{0,1\}[ ;].*$/\1\//p' \
+                    "$LOCAL/secret-traps.conf" | tr '\n' ' ')
+        if [ ! -e "$LOCAL/robots-paths" ]; then
+            for p in $paths; do echo "$p"; done > "$(tmp "$LOCAL/robots-paths")"
+        fi
+        upgrade_secret_traps
+        upgrade_robots ;;
+    listed)
+        if [ -e "$LOCAL/listed.http" ]; then
+            paths=$(sed -n 's/^    "~^\/+\([a-z0-9_/-]*\)(.*$/\/\1\//p' \
+                        "$LOCAL/listed.http" | tr '\n' ' ')
+        fi
+        [ -n "$paths" ] || new_listed ;;
+    esac
     git_head "$DIR/fake/git-config.txt"
     canaries "$DIR/fake/env.txt"
     breadcrumbs "$DIR/fake/env.txt"
@@ -713,12 +779,23 @@ if [ "$GENERATE" = 0 ] && [ -z "$ROBOTS" ]; then
     exit 0
 fi
 
-if [ -n "$ROBOTS" ]; then
-    step1="1. $ROBOTS now hides the secret traps from polite crawlers"
-else
-    step1="1. add the lines of $LOCAL/robots.txt to your robots.txt
+step1= links=
+if [ "$KIND" = secret ]; then
+    if [ -n "$ROBOTS" ]; then
+        step1="$ROBOTS now hides the secret traps from polite crawlers"
+    else
+        step1="add the lines of $LOCAL/robots.txt to your robots.txt
      (mir4ge-init --robots /path/to/robots.txt does it for you),
      or serve that file as /robots.txt if you have none"
+    fi
+    links="optional: paste the links of $LOCAL/hidden-links.html into your
+     pages, before </body>: people never see them, crawlers that ignore
+     robots.txt follow them"
+elif [ "$KIND" = listed ]; then
+    step1="to log who goes where $ROBOTS asks nobody to go: see the
+     first lines of $LOCAL/listed.http"
+    [ -n "$ROBOTS" ] || step1="add the lines of $LOCAL/robots.txt to your robots.txt:
+     mir4ge-init --robots /path/to/robots.txt does it for you"
 fi
 
 cat <<EOF
@@ -726,11 +803,12 @@ mir4ge-init: done.
   decoys:       $DIR/fake/env.txt, $DIR/fake/git-config.txt,
                 $DIR/fake/git-HEAD.txt
   canaries:     $LOCAL/canaries.conf, $LOCAL/breadcrumbs.conf
-  secret traps:$(for p in $paths; do printf ' %s' "$p"; done)
-Next:
-  $step1
-  2. optional: paste the links of $LOCAL/hidden-links.html into your
-     pages, before </body>: people never see them, crawlers that ignore
-     robots.txt follow them
-  3. nginx -t && nginx -s reload
 EOF
+[ "$KIND" = none ] || echo "  $KIND traps:$(for p in $paths; do printf ' %s' "$p"; done)"
+echo "Next:"
+_n=0
+for _step in "$step1" "$links" "nginx -t && nginx -s reload"; do
+    [ -n "$_step" ] || continue
+    _n=$(( _n + 1 ))
+    echo "  $_n. $_step"
+done

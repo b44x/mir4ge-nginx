@@ -178,5 +178,5 @@ COPY examples/static-site.conf /etc/nginx/mir4ge/static-site.conf
 # works out of the box; mount your own nginx.conf over it
 COPY examples/nginx.conf /etc/nginx/nginx.conf
 COPY tools/mir4ge-init /usr/local/bin/mir4ge-init
-# every new container gets its own decoys and secret traps at first start
+# every new container gets its own decoys, and markers in them, at first start
 COPY tools/40-mir4ge-init.sh /docker-entrypoint.d/40-mir4ge-init.sh

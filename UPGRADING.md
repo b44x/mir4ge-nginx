@@ -76,6 +76,22 @@ something of yours count refusals or act on `$mir4ge_status`? `refused` is one r
 The [examples](examples) use them and do not start with an older image. Do you run one from a
 clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
 
+**`mir4ge-init` makes no secret traps any more.** Their paths are in your public `robots.txt`, so
+anybody can put one into a page as a picture, and your visitors are banned for looking at it. Do you
+have `local/secret-traps.conf`? Then nothing changes: the traps, `robots.txt` and hidden links stay,
+also with `MIR4GE_FORCE=1`. To give them up, in this order:
+
+1. take the links of `local/hidden-links.html` out of your pages, if you put them there;
+2. delete `local/secret-traps.conf` and `local/hidden-links.html`, then `nginx -t` and reload.
+   Nobody is banned for these paths from here on;
+3. take the lines of `local/robots.txt` out of your `robots.txt`. Or run
+   `mir4ge-init --robots /path/to/robots.txt`: it puts [listed traps](README.md#staying-invisible) in
+   their place, which are only logged. With Docker and `MIR4GE_ROBOTS`, the next start does that.
+
+A container without volumes for `fake/` and `local/` has no secret traps from its first start with the
+new image on. With `MIR4GE_ROBOTS` it gets listed traps. The lines of earlier containers stay
+in your `robots.txt`, since nothing tells them from yours, and do no harm.
+
 **Did you switch blocking on in an example,** with `mir4ge_dry_run off`? A change you did not commit
 stops `git pull`, and nothing changes until you decide. If you committed it, git merges: with a
 conflict, or without one and without asking. So look before you start it again:
