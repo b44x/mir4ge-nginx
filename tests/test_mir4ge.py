@@ -1658,7 +1658,8 @@ class JsonLog(unittest.TestCase):
     and whether the request went to the application."""
 
     FIELDS = ["time", "ip", "status", "mir4ge", "score", "ban", "canary",
-              "mechanism", "upstream"]
+              "mechanism", "upstream", "request_id", "server_name", "rule",
+              "upstream_status"]
 
     def records(self, name, ip, count):
         """Records of log NAME for client IP, once COUNT of them are in."""
@@ -1692,6 +1693,13 @@ class JsonLog(unittest.TestCase):
              (500, "pass", 1)])
         self.assertNotIn('"u":1', read("all.json"))
 
+        # what the application answered, and one id for each request
+        first = self.records("all.json", ip, 4)
+        self.assertEqual(self.brief(first, "upstream_status"), [("",), ("200",), ("404",), ("500",)])
+        for r in first:
+            self.assertRegex(r["request_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(len({r["request_id"] for r in first}), 4)
+
         # banned, then denied on the way to the application
         request(ERRPAGE, "/.env", ip)
         self.assertEqual(request(ERRPAGE, "/app/x", ip)[0], 403)
@@ -1701,8 +1709,8 @@ class JsonLog(unittest.TestCase):
             [(404, "trap", "new", 0), (403, "ban", "active", 0)])
 
         # what caught them, as the error log has it
-        self.assertEqual(self.brief(self.records("all.json", ip, 6)[4:], "mechanism"),
-                         [("trap",), ("",)])
+        self.assertEqual(self.brief(self.records("all.json", ip, 6)[4:], "mechanism", "rule"),
+                         [("trap", "trap:/.env"), ("", "")])
 
         # the README's filter keeps the events only
         self.assertEqual(self.brief(self.records("events.json", ip, 2),
@@ -1717,6 +1725,19 @@ class JsonLog(unittest.TestCase):
             [(405, "", "", "", "", 0)])
         self.assertEqual(self.records("events.json", ip, 0), [])
 
+
+    def test_nothing_a_client_wrote(self):
+        """not the name it asked for, nor an id it sent; also with rules whose
+        patterns need escaping"""
+        ip, mark = fresh_ip(), "written-by-me"
+        self.assertEqual(request(ERRPAGE, "/.env?%s" % mark, ip, ua=mark, headers={
+            "Host": mark + ".example", "X-Request-ID": mark, "Referer": "http://%s/" % mark})[0], 404)
+        got = self.records("all.json", ip, 1)[0]
+        self.assertNotIn(mark, json.dumps(got))
+        self.assertEqual((got["rule"], got["upstream_status"]), ("trap:/.env", ""))
+        ip = fresh_ip()
+        request(MAIN, "/?q=%24%7Bjndi:x%7D", ip)
+        self.records("all.json", ip, 1)             # json.loads() took every line
 
     def test_mechanism_agrees_with_the_error_log(self):
         """the exporter counts from either: one hit, one line, the same word"""

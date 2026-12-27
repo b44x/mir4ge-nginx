@@ -16,6 +16,8 @@ dashboard can tell "nothing refused" from "dry run". `--detections mysite=access
 counts what caught a client from that log; it needs its field `mechanism`, which
 the format has since 0.1.9. Bans by the 404 counter are only in the error log, so
 without `--errorlog` they are not counted.
+The format's `request_id`, `server_name`, `rule` and `upstream_status` are for people
+and a SIEM: the exporter does not read them, and logs without them count the same.
 `python3 mir4ge_exporter.py --help` and the top of the file describe the
 options and every metric.
 

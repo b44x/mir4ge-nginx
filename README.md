@@ -500,7 +500,9 @@ log_format mir4ge_json escape=json
     '{"time":"$time_iso8601","ip":"$remote_addr","status":$status,'
     '"mir4ge":"$mir4ge_status","score":"$mir4ge_score",'
     '"ban":"$mir4ge_ban_state","canary":"$mir4ge_canary_hit",'
-    '"mechanism":"$mir4ge_mechanism","upstream":$mir4ge_upstream_seen}';
+    '"mechanism":"$mir4ge_mechanism","upstream":$mir4ge_upstream_seen,'
+    '"request_id":"$request_id","server_name":"$server_name",'
+    '"rule":"$mir4ge_rule","upstream_status":"$upstream_status"}';
 
 access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
 ```
@@ -509,8 +511,25 @@ access_log /var/log/nginx/mir4ge.json mir4ge_json if=$mir4ge_event;
 those nginx answered itself. A failed connection counts as 1: it says
 nginx tried, not that the application ran.
 
-`$mir4ge_rule` holds the pattern of a rule without a name; the traps
-`mir4ge-init` writes are named `secret` and `breadcrumb`.
+`upstream_status` has the status of each attempt to pass the request on
+(`502, 200`), and is empty when there was none. **It does not prove that your
+application answered:** it can be a `502` when nginx could not even select a
+server. To know, pass the id on with `proxy_set_header X-Request-ID $request_id;`,
+let your application log it, and look for the same `request_id` in both logs.
+
+**A trap with the status 200 is not a leak by itself.** It can be a decoy, a file of
+yours, or the page your application has for every address: look what was sent.
+
+`server_name` is the first name of the `server` block in your configuration, not
+what the client asked for. `request_id` is made by nginx, new for each request.
+
+`rule` is the pattern of a rule without a name; the traps `mir4ge-init` writes
+are named `secret` and `breadcrumb`. A request that is refused because of an earlier
+one has none: look for the line of the same address with `"ban":"new"`.
+
+This log has the address of the client, so keep it as short a time as your access
+log. The error log has more: nginx adds the request to each line, with whatever
+was in its query string.
 
 ## Rule packs
 
