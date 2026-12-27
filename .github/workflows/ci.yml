@@ -16,7 +16,8 @@ concurrency:
 env:
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
   # develop is only tested; main is published as "edge", tag v1.2.3 as
-  # "1.2.3" and "latest", tag v1.2.3-rc1 as "1.2.3-rc1" only
+  # "1.2.3" and, when everything below is green, as "latest"; tag v1.2.3-rc1 as
+  # "1.2.3-rc1" only
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'edge' }}
 
 jobs:
@@ -51,7 +52,8 @@ jobs:
       - run: python3 -I -B -W error contrib/prometheus/test_exporter.py
       - run: python3 -I -B -W error tests/efficacy/test_efficacy.py
 
-  # what a new user starts after a clone; no image or release waits for it
+  # what a new user starts after a clone; "latest" and a release wait for it,
+  # "edge" does not
   examples:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -140,31 +142,73 @@ jobs:
           done
           exit 1
 
+  # both architectures under one name: "edge", or the version.  Nobody gets the
+  # version yet who does not ask for it
   manifest:
     needs: image
     runs-on: ubuntu-24.04
     permissions:
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
-      - env:
+      - id: push
+        env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           v=${VERSION#v}
-          case $v in edge|*-*) tags=$v ;; *) tags="$v latest" ;; esac
-          for tag in $tags; do
-            docker buildx imagetools create -t "$GHCR_IMAGE:$tag" \
-              "$GHCR_IMAGE:$v-amd64" "$GHCR_IMAGE:$v-arm64"
-          done
+          docker buildx imagetools create -t "$GHCR_IMAGE:$v" \
+            "$GHCR_IMAGE:$v-amd64" "$GHCR_IMAGE:$v-arm64"
+          docker buildx imagetools inspect --raw "$GHCR_IMAGE:$v" > manifest.json
+          grep -q '"manifests"' manifest.json
+          echo "digest=sha256:$(sha256sum < manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  release:
+  # the published image, by its digest, in the examples of this tag and in those
+  # of main: these are what people have who get this image as "latest"
+  published:
     needs: manifest
+    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        examples: [this tag, main]
+    runs-on: ${{ matrix.runner }}
+    env:
+      DIGEST: ${{ needs.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.examples == 'main' && 'refs/heads/main' || github.ref }}
+      - run: |
+          docker pull "$GHCR_IMAGE@$DIGEST"
+          MIR4GE_IMAGE="$GHCR_IMAGE@$DIGEST" python3 -B tests/test_examples.py
+
+  # the only job that moves "latest" and publishes a release.  A new job with
+  # tests belongs into its list
+  release:
+    needs: [test, test-pcre1, tools, examples, install, monitoring, service, fuzz, manifest, published]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
+      - name: Give the tested image the name "latest"
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx imagetools create -t "$GHCR_IMAGE:latest" "$GHCR_IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$GHCR_IMAGE:latest" > manifest.json
+          [ "sha256:$(sha256sum < manifest.json | cut -d' ' -f1)" = "$DIGEST" ]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
