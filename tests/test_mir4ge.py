@@ -3473,6 +3473,130 @@ class Init(unittest.TestCase):
         self.assertEqual(slurp(robots), "Sitemap: /s.xml\n\nUser-agent: *\n" + lines + ads + lines)
 
 
+class SharedPatterns(unittest.TestCase):
+    """A pattern that stands in many places is compiled once.  Nobody may
+    notice, except by the memory it takes."""
+
+    PORT = 18997
+    HEAD = """
+load_module %s;
+daemon off; worker_processes 2; pcre_jit on; error_log logs/error.log info; pid logs/p.pid;
+events { worker_connections 512; }
+http { access_log off; server_names_hash_max_size 4096; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;
+mir4ge_zone zone=p:1m; %s
+}
+"""
+    # the same text as a pattern of each kind: with a "~" capitals matter
+    SITES = {"exact": "mir4ge_trap ~ /AbC;", "any": "mir4ge_trap ~* /AbC;", "sig": 'mir4ge_sig "/AbC" in=args;',
+             "ua": 'mir4ge_ua "/AbC";', "off": "mir4ge_trap ~* /AbC; mir4ge off;",
+             "own": "mir4ge_trap ~* /other;"}
+    ASKED = (("/AbC", "x"), ("/abc", "x"), ("/?q=/abc", "x"), ("/", "z/abc"), ("/OTHER", "x"))
+    HITS = {"exact": (1, 0, 0, 0, 0), "any": (1, 1, 0, 0, 0), "sig": (0, 0, 1, 0, 0), "ua": (0, 0, 0, 1, 0),
+            "off": (0, 0, 0, 0, 0), "own": (0, 0, 0, 0, 1)}
+
+    def setUp(self):
+        self.prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, self.prefix, True)
+        self.proc = None
+        self.addCleanup(self.stop)
+
+    def write(self, http):
+        with open(os.path.join(self.prefix, "conf/p.conf"), "w") as f:
+            f.write(self.HEAD % (MODULE, http))
+
+    def sites(self, names, extra=""):
+        self.write("".join("server { listen 127.0.0.1:%d; server_name %s; add_header X-Rule $mir4ge_rule always; %s"
+                           " location / { %s try_files $uri /index.html; } }\n" % (
+                               self.PORT, n, "" if n == "off" else "mir4ge zone=p; mir4ge_dry_run on;",
+                               self.SITES[n]) for n in names) + extra)
+
+    def start(self):
+        with open(os.path.join(self.prefix, "logs/stderr.log"), "wb") as err:
+            self.proc = subprocess.Popen([NGINX, "-p", self.prefix, "-c", "conf/p.conf"], stderr=err)
+        deadline = time.time() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.PORT), 1).close()
+                return
+            except OSError:
+                self.assertIsNone(self.proc.poll(), slurp(os.path.join(self.prefix, "logs/stderr.log")))
+                self.assertLess(time.time(), deadline)
+                time.sleep(0.1)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGQUIT)
+            self.proc.wait(30)
+
+    def workers(self):
+        with open("/proc/%d/task/%d/children" % (self.proc.pid, self.proc.pid)) as f:
+            return set(f.read().split())
+
+    def reload(self):
+        before = self.workers()
+        self.proc.send_signal(signal.SIGHUP)
+        deadline = time.time() + 30
+        while self.workers() & before or len(self.workers()) != 2:
+            self.assertLess(time.time(), deadline, slurp(os.path.join(self.prefix, "logs/error.log"))[-900:])
+            time.sleep(0.05)
+
+    def table(self):
+        return {n: tuple(int(bool(request(self.PORT, path, fresh_ip(), ua=ua, headers={"Host": n})[1].get("x-rule")))
+                         for path, ua in self.ASKED) for n in self.SITES}
+
+    def test_each_place_keeps_its_own_meaning(self):
+        names = list(self.SITES)
+        self.sites(names)
+        self.start()
+        self.assertEqual(self.table(), self.HITS)
+        for turn in range(1, len(names) + 1):               # whoever comes first compiles it
+            self.sites(names[turn:] + names[:turn])
+            self.reload()
+            self.assertEqual(self.table(), self.HITS, turn)
+
+    def test_reloads_under_traffic(self):
+        """the patterns of the old configuration go with its workers"""
+        names, wrong, done, count = list(self.SITES), [], threading.Event(), [0]
+        self.sites(names)
+        self.start()
+
+        def ask():
+            while not done.is_set():
+                for host in ("exact", "any"):
+                    status, headers, _ = request(self.PORT, "/abc", fresh_ip(), headers={"Host": host})
+                    count[0] += 1
+                    if (status, bool(headers.get("x-rule"))) != (200, host == "any"):
+                        wrong.append((host, status, headers))
+        threads = [threading.Thread(target=ask) for _ in range(3)]
+        for t in threads:
+            t.start()
+        try:
+            for n in range(12):
+                self.sites(names if n % 2 else names[::-1],
+                           "" if n % 3 else "server { listen 127.0.0.1:18998; mir4ge zone=p; mir4ge_trap ~ /n%d; }" % n)
+                self.reload()
+        finally:
+            done.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(wrong[:3], [])
+        self.assertGreater(count[0], 100)
+        self.assertEqual(self.table(), self.HITS)
+
+    def test_memory_does_not_grow_with_the_sites(self):
+        def used(n, rules):
+            self.write("".join("server { listen 127.0.0.1:%d; server_name s%d; mir4ge zone=p; %s }\n" % (
+                self.PORT, i, rules) for i in range(n)))
+            self.start()
+            with open("/proc/%d/smaps_rollup" % self.proc.pid) as f:
+                kb = sum(int(x) for x in re.findall(r"^(?:Private|Shared)_Dirty:\s+(\d+)", f.read(), re.M))
+            self.stop()
+            return kb
+        rules = "".join("include mir4ge/rules/%s.conf;" % r for r in ("traps-common", "scanners-ua", "sigs-common"))
+        self.PER_SITE = (used(41, rules) - used(1, rules) - (used(41, "") - used(1, ""))) / 40
+        self.assertLess(self.PER_SITE, 150, "KB for the rules of each more site")
+
+
 class Zones(unittest.TestCase):
     """Bans in a zone that is full, tarpits of clients that left, and what a
     reload may change.  Each case has an nginx of its own."""

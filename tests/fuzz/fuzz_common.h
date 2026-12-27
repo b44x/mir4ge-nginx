@@ -84,6 +84,33 @@ fz_init_nginx(void)
 
 
 /*
+ * A configuration to read directives into, with the main configuration of the
+ * module, where the patterns compiled so far are.
+ */
+
+FZ_UNUSED static void
+fz_conf(ngx_conf_t *cf)
+{
+    static void                 *main_conf[1];
+    static ngx_http_conf_ctx_t   ctx;
+
+    ngx_memzero(cf, sizeof(ngx_conf_t));
+    cf->pool = fz_conf_pool;
+    cf->temp_pool = fz_conf_pool;
+    cf->log = &fz_log;
+
+    if (main_conf[0] == NULL) {
+        ngx_http_mir4ge_module.ctx_index = 0;
+        main_conf[0] = ngx_http_mir4ge_create_main_conf(cf);
+        FZ_CHECK(main_conf[0] != NULL);
+        ctx.main_conf = main_conf;
+    }
+
+    cf->ctx = &ctx;
+}
+
+
+/*
  * Splits one line of a rule pack into arguments the way nginx does: quotes,
  * the escapes nginx knows (\" \' \\ \t \r \n), the final ";".
  */
@@ -174,10 +201,7 @@ fz_load_rules(ngx_http_mir4ge_loc_conf_t *lcf, const char *dir)
     ngx_conf_t    cf;
     ngx_array_t  *args;
 
-    ngx_memzero(&cf, sizeof(ngx_conf_t));
-    cf.pool = fz_conf_pool;
-    cf.temp_pool = fz_conf_pool;
-    cf.log = &fz_log;
+    fz_conf(&cf);
 
     snprintf(pattern, sizeof(pattern), "%s/*.conf", dir);
     FZ_CHECK(glob(pattern, 0, NULL, &g) == 0 && g.gl_pathc > 0);

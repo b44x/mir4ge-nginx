@@ -110,10 +110,7 @@ fz_add_sig(ngx_http_mir4ge_loc_conf_t *lcf, const char *directive)
 {
     ngx_conf_t  cf;
 
-    ngx_memzero(&cf, sizeof(ngx_conf_t));
-    cf.pool = fz_conf_pool;
-    cf.temp_pool = fz_conf_pool;
-    cf.log = &fz_log;
+    fz_conf(&cf);
     cf.args = fz_tokenize(fz_conf_pool, directive);
 
     FZ_CHECK(ngx_http_mir4ge_sig(&cf, NULL, lcf) == NGX_CONF_OK);
