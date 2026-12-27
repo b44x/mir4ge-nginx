@@ -61,6 +61,24 @@ New, if you want them, are the [modes](README.md#detect-then-block): copy `modes
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
 `ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`. The Docker image has them.
 
+The [examples](examples) use them and do not start with an older image. Do you run one from a
+clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
+
+**Did you switch blocking on in an example,** with `mir4ge_dry_run off`? A change you did not commit
+stops `git pull`, and nothing changes until you decide. If you committed it, git merges: with a
+conflict, or without one and without asking. So look before you start it again:
+
+```sh
+grep -nE 'include mir4ge/|mir4ge_dry_run' conf.d/site.conf
+```
+
+You may keep your file: it works with the new image as before. The new one says
+`include mir4ge/detect.conf` and bans nobody: write `block-docker` in place of `detect`. That is
+not the same as before. A ban is ten minutes
+and a plain 403, where it was an hour, in some examples in the tarpit. Missing pages no longer
+count, and private addresses are never banned, except in a location with a `mir4ge_allow` of its
+own: that replaces the list.
+
 ## To 0.1.10
 
 Nothing in your configuration has to change, and no default does.

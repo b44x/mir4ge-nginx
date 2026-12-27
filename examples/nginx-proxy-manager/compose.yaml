@@ -1,0 +1,87 @@
+# mir4ge between Nginx Proxy Manager and your services: docker compose up -d
+#   http://127.0.0.1:8181   Nginx Proxy Manager
+#   http://127.0.0.1:8080   your services, by name
+# You run Nginx Proxy Manager already?  See "Nginx Proxy Manager" in ../README.md
+name: mir4ge-npm
+
+# Docker keeps logs without end unless told otherwise
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 20m, max-file: "5"}
+
+services:
+  # visitors -> npm (names, certificates) -> mir4ge -> your services
+  npm:
+    image: jc21/nginx-proxy-manager:2
+    restart: unless-stopped
+    logging: *logging
+    ports:                                  # on a server: "80:80", "443:443"
+      - "127.0.0.1:${PORT:-8080}:80"
+      - "127.0.0.1:${TLS_PORT:-8443}:443"
+      - "127.0.0.1:${ADMIN_PORT:-8181}:81"  # leave this one on 127.0.0.1
+    volumes:
+      - npm:/data
+      - letsencrypt:/etc/letsencrypt
+      # whose word it takes for an address.  Only the file: at every start npm makes
+      # root the owner of a directory it finds there, and you could not delete it
+      - ./npm/server_proxy.conf:/data/nginx/custom/server_proxy.conf
+    networks:
+      mir4ge-edge: {ipv4_address: 10.213.84.2}     # the one conf.d/site.conf trusts
+
+  mir4ge:
+    image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      # the decoys and secret traps of this installation: keep both, together
+      - mir4ge-fake:/etc/nginx/mir4ge/fake
+      - mir4ge-local:/etc/nginx/mir4ge/local
+    networks:
+      mir4ge-edge: {ipv4_address: 10.213.84.3}
+      inside:
+
+  # nginx without mir4ge, for the day something is wrong; off until you call it:
+  # ../README.md, "Everything is down"
+  mir4ge-bypass:
+    image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
+    profiles: [bypass]
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    volumes:
+      - ./bypass.conf:/etc/nginx/nginx.conf:ro
+      # only to test the configuration of mir4ge from here
+      - ./nginx.conf:/etc/nginx/mir4ge.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - mir4ge-local:/etc/nginx/mir4ge/local:ro
+    networks:
+      mir4ge-edge: {ipv4_address: 10.213.84.3}     # the address of mir4ge: one of the two
+      inside:
+
+  # stand-ins that answer every path; put your services here.  They need no
+  # "ports": nobody should get to them past npm and mir4ge
+  cloud:
+    image: traefik/whoami:v1.11
+    restart: unless-stopped
+    logging: *logging
+    networks: [inside]
+  git:
+    image: traefik/whoami:v1.11
+    restart: unless-stopped
+    logging: *logging
+    networks: [inside]
+
+networks:
+  # outside the ranges Docker gives out by itself.  Taken on your network?
+  # Change it here, three times above and in conf.d/site.conf
+  mir4ge-edge:
+    ipam: {config: [{subnet: 10.213.84.0/24}]}
+  inside:
+
+volumes:
+  npm:
+  letsencrypt:
+  mir4ge-fake:
+  mir4ge-local:

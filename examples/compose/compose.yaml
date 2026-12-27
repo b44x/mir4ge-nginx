@@ -1,10 +1,16 @@
 # A static site: docker compose up -d, then http://127.0.0.1:8080
 name: mir4ge-static
 
+# Docker keeps logs without end unless told otherwise
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 20m, max-file: "5"}
+
 services:
   nginx:
     image: ${MIR4GE_IMAGE:-ghcr.io/b44x/mir4ge-nginx:latest}
     restart: unless-stopped
+    logging: *logging
     ports: ["127.0.0.1:${PORT:-8080}:80"]
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
