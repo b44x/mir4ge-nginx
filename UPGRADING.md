@@ -61,6 +61,9 @@ New, if you want them, are the [modes](README.md#detect-then-block): copy `modes
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
 `ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`. The Docker image has them.
 
+The [examples](examples) use them and do not start with an older image. Do you run one from a
+clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
+
 ## To 0.1.10
 
 Nothing in your configuration has to change, and no default does.

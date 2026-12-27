@@ -108,7 +108,8 @@ names can be files people keep there: a `.git` folder synced to Nextcloud, or
 
 To update, run `docker compose pull && docker compose up -d`. For a server,
 name a version instead of `latest`:
-`MIR4GE_IMAGE=ghcr.io/b44x/mir4ge-nginx:0.1.7 docker compose up -d`. Put the
+`MIR4GE_IMAGE=ghcr.io/b44x/mir4ge-nginx:0.2.0 docker compose up -d`, not an
+older one, which lacks the modes. Put the
 line `MIR4GE_IMAGE=...` in a file `.env` next to `compose.yaml` to keep it.
 
 ## Your application (`reverse-proxy`, `behind-proxy`)

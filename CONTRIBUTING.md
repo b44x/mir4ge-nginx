@@ -41,6 +41,9 @@ You need Docker, and Python 3 for some tests.
   [configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html)
   is made from it. Headings there are link targets, so do not rename them.
 - One change for each pull request. CI has to pass.
+- Pull requests go to `main`. One that changes the examples together with what is in the
+  image goes to `develop`: a clone of `main` has to run with the image that is published
+  (`python3 tests/test_fresh_clone.py`).
 
 By contributing you agree that your work is published under the project's
 [BSD 2-Clause licence](LICENSE).
