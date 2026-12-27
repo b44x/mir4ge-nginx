@@ -275,6 +275,7 @@ static ngx_uint_t ngx_http_mir4ge_banned_here(ngx_http_request_t *r,
     ngx_uint_t *score);
 static ngx_int_t ngx_http_mir4ge_tarpit_full(ngx_http_request_t *r,
     ngx_http_mir4ge_main_conf_t *mcf);
+static ngx_int_t ngx_http_mir4ge_forbidden(ngx_http_request_t *r);
 static ngx_int_t ngx_http_mir4ge_block(ngx_http_request_t *r,
     ngx_http_mir4ge_loc_conf_t *lcf);
 static void ngx_http_mir4ge_tarpit_handler(ngx_http_request_t *r);
@@ -638,7 +639,7 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
                                 "blocked", lcf->shm_zone->data, key, key_len,
                                 score, NULL, 1, 0);
                 r->error_page = 1;
-                return NGX_HTTP_FORBIDDEN;
+                return ngx_http_mir4ge_forbidden(r);
             }
 
             return NGX_DECLINED;
@@ -903,6 +904,42 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
 
 /*
+ * A 403 for this client alone: no cache may keep it and give it to others.
+ * The header stays when the site's error page answers.  It is only put on the
+ * list, not in headers_out.cache_control, where "expires" in the location of
+ * that page would write over it.  A trap's 404 does not get it: that would
+ * tell a trap from a missing page.
+ *
+ * In a subrequest (auth_request, an SSI include) it is the answer to the
+ * client that depends on who asks.
+ */
+
+static ngx_int_t
+ngx_http_mir4ge_forbidden(ngx_http_request_t *r)
+{
+    ngx_table_elt_t  *h;
+
+    if (r->main->header_sent) {
+        return NGX_HTTP_FORBIDDEN;
+    }
+
+    h = ngx_list_push(&r->main->headers_out.headers);
+    if (h == NULL) {
+        return NGX_HTTP_CLOSE;
+    }
+
+    h->hash = 1;
+    ngx_str_set(&h->key, "Cache-Control");
+    ngx_str_set(&h->value, "no-store");
+#if (nginx_version >= 1023000)
+    h->next = NULL;
+#endif
+
+    return NGX_HTTP_FORBIDDEN;
+}
+
+
+/*
  * Banned clients get 403, a closed connection, or the tarpit: the request
  * is held for a random 50% to 100% of the tarpit delay and then the
  * connection is closed without an answer, like an overloaded server would.
@@ -942,7 +979,7 @@ ngx_http_mir4ge_block(ngx_http_request_t *r, ngx_http_mir4ge_loc_conf_t *lcf)
         break;
 
     default:
-        return NGX_HTTP_FORBIDDEN;
+        return ngx_http_mir4ge_forbidden(r);
     }
 
     mcf = ngx_http_get_module_main_conf(r, ngx_http_mir4ge_module);
@@ -1068,8 +1105,7 @@ static ngx_int_t
 ngx_http_mir4ge_tarpit_full(ngx_http_request_t *r,
     ngx_http_mir4ge_main_conf_t *mcf)
 {
-    time_t            now;
-    ngx_table_elt_t  *h;
+    time_t  now;
 
     now = ngx_time();
 
@@ -1087,24 +1123,9 @@ ngx_http_mir4ge_tarpit_full(ngx_http_request_t *r,
         return NGX_HTTP_CLOSE;
     }
 
-    h = ngx_list_push(&r->headers_out.headers);
-    if (h == NULL) {
-        return NGX_HTTP_CLOSE;
-    }
-
-    h->hash = 1;
-    ngx_str_set(&h->key, "Cache-Control");
-    ngx_str_set(&h->value, "no-store");
-
-#if (nginx_version >= 1023000)
-    /* before 1.23 an array; the header goes out from the list either way */
-    h->next = NULL;
-    r->headers_out.cache_control = h;
-#endif
-
     r->error_page = 1;
 
-    return NGX_HTTP_FORBIDDEN;
+    return ngx_http_mir4ge_forbidden(r);
 }
 
 

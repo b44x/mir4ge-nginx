@@ -57,6 +57,10 @@ forgets bans and scores. From an older version, read [0.1.10](#to-0110) and
 The new module compiles a pattern once, however many of your sites include it. With many
 sites nginx needs much less memory. What the rules do is the same.
 
+A ban's 403 now says `Cache-Control: no-store`, so that a cache in front does not give it to
+others. Who is refused, and with what page, is the same. Did you add that header yourself? Then
+it is there twice, which does no harm.
+
 New, if you want them, are the [modes](README.md#detect-then-block): copy `modes.conf`,
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
 `ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`. The Docker image has them.

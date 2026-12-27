@@ -49,7 +49,7 @@ RUN cd nginx \
       --with-debug \
       --with-compat \
       --with-http_realip_module \
-      --with-http_v2_module \
+      --with-http_v2_module --with-http_auth_request_module \
       ${PCRE_OPTIONS} \
       --add-dynamic-module=/build/mir4ge \
       --with-cc-opt="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -DNGX_DEBUG_PALLOC=1" \

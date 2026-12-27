@@ -3623,6 +3623,121 @@ mir4ge_zone zone=p:1m; %s
         self.assertLess(self.PER_SITE, 150, "KB for the rules of each more site")
 
 
+class NoStore(unittest.TestCase):
+    """What only one client is told, no cache may keep: whatever page the site
+    answers a ban with.  Everybody else's answers stay as they are."""
+
+    PORT = 18993
+    CONF = """
+load_module %s;
+daemon off; worker_processes 2; error_log logs/error.log info; pid logs/p.pid;
+events { worker_connections 512; }
+http { access_log off; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; root html;
+mir4ge_zone zone=n:1m threshold=10 ban=1h; mir4ge_zone zone=few:1m threshold=5 ban=1h;
+mir4ge zone=n; mir4ge_action deny; mir4ge_trap /trap; mir4ge_ua badbot; mir4ge_sig "jndi" in=args;
+proxy_cache_path cache keys_zone=c:1m; proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr;
+server { listen 127.0.0.1:18994; mir4ge off; proxy_cache c; proxy_cache_key $host$uri; proxy_cache_valid any 1m;
+    add_header X-Cache $upstream_cache_status always; location / { proxy_pass http://127.0.0.1:18993; } }
+server { listen 127.0.0.1:18992; mir4ge off; add_header Cache-Control "public, max-age=60" always;
+    location / { return 200 app; } location /no { return 403; } }
+server { listen 127.0.0.1:18993; server_name plain; location /closed { deny all; } location /app/ { proxy_pass http://127.0.0.1:18992/; } }
+server { listen 127.0.0.1:18993; server_name page; error_page 403 /403.html; location = /403.html { internal; expires 1h; } }
+server { listen 127.0.0.1:18993; server_name home; error_page 403 =200 /403.html;
+    location = /403.html { internal; expires 1h; add_header Cache-Control public always; } }
+server { listen 127.0.0.1:18993; server_name app; error_page 403 = @app; location @app { proxy_pass http://127.0.0.1:18992; } }
+server { listen 127.0.0.1:18993; server_name away; error_page 403 https://example.org/; }
+server { listen 127.0.0.1:18993; server_name few; mir4ge zone=few; mir4ge_notfound 2/10s score=5; location /none/ { } }
+server { listen 127.0.0.1:18993; server_name dry; mir4ge_dry_run on; }
+server { listen 127.0.0.1:18993; server_name auth; location / { mir4ge_dry_run on; auth_request /auth; }
+    location = /auth { mir4ge_dry_run off; proxy_pass http://127.0.0.1:18992/; } }
+}
+"""
+
+    def setUp(self):
+        self.prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, self.prefix, True)
+        self.proc = None
+        self.addCleanup(self.stop)
+        with open(os.path.join(self.prefix, "conf/p.conf"), "w") as f:
+            f.write(self.CONF % MODULE)
+        self.start()
+
+    start = SharedPatterns.start
+    stop = SharedPatterns.stop
+
+    def ask(self, host, path, ip, port=PORT, ua="x"):
+        """status, every Cache-Control, the names of all headers, X-Cache"""
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", path, headers={"Host": host, "X-Forwarded-For": ip, "User-Agent": ua})
+            r = conn.getresponse()
+            r.read()
+            return (r.status, r.headers.get_all("Cache-Control") or [], sorted(k for k, _ in r.getheaders()),
+                    r.getheader("X-Cache"))
+        finally:
+            conn.close()
+
+    def banned(self, host="plain"):
+        ip = fresh_ip()
+        self.assertEqual(self.ask(host, "/trap", ip)[0], 404)
+        return ip
+
+    def test_each_way_to_a_ban(self):
+        self.assertEqual(self.ask("plain", "/", fresh_ip(), ua="badbot")[:2], (403, ["no-store"]))
+        self.assertEqual(self.ask("plain", "/?q=jndi", fresh_ip())[:2], (403, ["no-store"]))
+        ip = self.banned()
+        for path in ("/", "/trap", "/closed", "/app/", "/none"):
+            self.assertEqual(self.ask("plain", path, ip)[:2], (403, ["no-store"]), path)
+        ip = fresh_ip()
+        for _ in range(3):
+            self.assertEqual(self.ask("few", "/none/x", ip)[:2], (404, []))
+        time.sleep(0.2)
+        self.assertEqual(self.ask("few", "/", ip)[:2], (403, ["no-store"]))
+
+    def test_whatever_page_answers(self):
+        ip = self.banned()
+        self.assertEqual(self.ask("page", "/", ip)[:2], (403, ["no-store"]))
+        # "expires" and an add_header of the owner's stand beside it
+        status, cache, _, _ = self.ask("home", "/", ip)
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(cache), ["max-age=3600", "no-store", "public"])
+        self.assertEqual(self.ask("app", "/", ip)[:2], (403, ["no-store"]))
+        self.assertEqual(self.ask("away", "/", ip)[:2], (302, ["no-store"]))
+        # asked in a subrequest, by a page that only watches
+        self.assertEqual(self.ask("auth", "/", ip)[:2], (403, ["no-store"]))
+        self.assertEqual(self.ask("auth", "/", fresh_ip())[:2], (200, []))
+
+    def test_nobody_else_gets_it(self):
+        ip = fresh_ip()
+        self.assertEqual(self.ask("plain", "/", ip)[:2], (200, []))
+        self.assertEqual(self.ask("plain", "/closed", ip)[:2], (403, []))
+        self.assertEqual(self.ask("plain", "/app/no", ip)[:2], (403, ["public, max-age=60"]))
+        dry = fresh_ip()
+        for path in ("/trap", "/?q=jndi", "/"):
+            self.assertEqual(self.ask("dry", path, dry)[1], [], path)
+
+    def test_a_trap_looks_like_a_missing_page(self):
+        trap, missing = self.ask("plain", "/trap", fresh_ip()), self.ask("plain", "/none", fresh_ip())
+        self.assertEqual(trap, missing)
+        self.assertEqual(trap[:2], (404, []))
+
+    def test_a_cache_in_front(self):
+        front = self.PORT + 1
+        for host in ("plain", "page", "home", "app", "away", "auth"):
+            with self.subTest(host=host):
+                ip, other = self.banned(), fresh_ip()
+                refused = self.ask(host, "/", ip, front)
+                self.assertEqual(refused[3], "MISS")
+                self.assertIn("no-store", refused[1])
+                self.assertEqual((self.ask(host, "/", other, front)[0::3]), (200, "MISS"))
+                # what is not about one client is kept as before
+                # (the answer is with the client a moment before it is in the cache)
+                deadline = time.time() + 5
+                while self.ask(host, "/", fresh_ip(), front)[0::3] != (200, "HIT"):
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.05)
+
+
 class Zones(unittest.TestCase):
     """Bans in a zone that is full, tarpits of clients that left, and what a
     reload may change.  Each case has an nginx of its own."""
