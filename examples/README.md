@@ -202,12 +202,21 @@ nothing goes through mir4ge until you say so:
    address and not the name `mir4ge`, or all visitors look like one. Does the
    service work, with its app and its uploads? Then the next one.
 
-To go back, change the proxy host back: the services never moved. To be rid of it,
-change all of them back, delete the five things you copied and
-`docker compose up -d --remove-orphans`. An empty `server_proxy.conf` stays in
-`/data/nginx/custom` and does nothing. Its two volumes, with names that end in
-`_mir4ge-fake` and `_mir4ge-local`, and the network that ends in `_edge` stay until you
-remove them with `docker volume rm` and `docker network rm`.
+To go back, change the proxy host back: the services never moved. To be rid of it:
+
+1. Change all of them back.
+2. Did you add the line `set_real_ip_from 255.255.255.255;` to a `server_proxy.conf` of
+   your own? Take out that line, and keep the file. If you leave the line in, Nginx Proxy
+   Manager believes no proxy that you put in front of it later, and all visitors have that
+   proxy's address. You had no such file? Then there is nothing to do: an empty one stays
+   in `/data/nginx/custom` and does nothing.
+3. Delete the five things you copied. From a `compose.override.yaml` that you had before,
+   take out only what you added.
+4. `docker compose up -d --remove-orphans`. This restarts Nginx Proxy Manager once, and it
+   reads its files again.
+5. Two volumes, with names that end in `_mir4ge-fake` and `_mir4ge-local`, and the network
+   that ends in `_edge` stay until you remove them with `docker volume rm` and
+   `docker network rm`.
 
 ### Everything is down
 

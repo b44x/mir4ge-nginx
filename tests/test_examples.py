@@ -753,7 +753,16 @@ services:
 volumes: {data: , certs: }
 """ % SECRET
 
+    LINE = "set_real_ip_from 255.255.255.255;\n"
+
     def test(self):
+        self.there_and_back(None)
+
+    def test_with_a_server_proxy_conf_of_their_own(self):
+        self.there_and_back("# theirs\nadd_header X-Theirs yes always;\n")
+
+    def there_and_back(self, own):
+        """own: what their server_proxy.conf says, if they have one"""
         site = Site("nginx-proxy-manager", "proxy-manager", service="mir4ge")
         self.addCleanup(site.close)
         mine = os.path.join(site.tmp, "mine")
@@ -838,6 +847,17 @@ volumes: {data: , certs: }
         site.compose("exec", "-T", "npm", "sh", "-c",
                      "mkdir -p /data/nginx/custom && echo '# mine' > /data/nginx/custom/http_top.conf")
 
+        def write_own(text):
+            site.compose("exec", "-T", "npm", "sh", "-c",
+                         "printf %s \"$1\" > /data/nginx/custom/server_proxy.conf", "sh", text)
+
+        def running():
+            """the configuration as nginx reads it, and that it is a good one"""
+            return site.compose("exec", "-T", "npm", "nginx", "-T")
+        if own:
+            write_own(own)
+        before = custom()
+
         # 1 to 3
         shutil.copy(example + "/add-to-existing.yaml", mine + "/compose.override.yaml")
         shutil.copy(example + "/nginx.conf", mine)
@@ -851,11 +871,23 @@ volumes: {data: , certs: }
             self.assertEqual(text.count(a), 1)
             with open(path, "w") as f:
                 f.write(text.replace(a, b))
+        if own:             # no "volumes" for this service, and our line in their file
+            with open(mine + "/compose.override.yaml") as f:
+                text = f.read()
+            text, n = re.subn(r"(?ms)^    volumes: .*?server_proxy\.conf\n", "", text, count=1)
+            self.assertEqual(n, 1)
+            with open(mine + "/compose.override.yaml", "w") as f:
+                f.write(text)
+            with open(example + "/npm/server_proxy.conf") as f:
+                self.assertEqual(f.readlines()[-1], self.LINE)
+            write_own(own + self.LINE)
         site.compose("up", "-d")
         works("photos", False)
         rest(21)
         self.assertIn("http_top.conf:# mine\n", custom())               # theirs is not hidden
-        self.assertIn("server_proxy.conf:set_real_ip_from 255.255.255.255;\n", custom())
+        self.assertIn("server_proxy.conf:" + self.LINE, custom())
+        self.assertEqual("server_proxy.conf:# theirs\n" in custom(), bool(own))
+        self.assertIn(self.LINE, running())
         self.assertFalse(site.log(r"photos|music", 0))
 
         # 4: one service through mir4ge, the other as before
@@ -900,6 +932,8 @@ volumes: {data: , certs: }
         forward("diary", "diary", diary)
         works("photos", False)
         rest(25)
+        if own:
+            write_own(own)
         os.remove(mine + "/compose.override.yaml")
         os.remove(mine + "/nginx.conf")
         os.remove(mine + "/bypass.conf")
@@ -916,7 +950,8 @@ volumes: {data: , certs: }
             self.assertLess(time.time(), end)
             time.sleep(1)
         rest(26)
-        self.assertEqual(custom(), "http_top.conf:# mine\n")
+        self.assertEqual(custom(), before)              # their files, to the letter
+        self.assertNotIn(self.LINE, running())
         self.assertNotIn("mir4ge", site.compose("ps", "--format", "{{.Service}}"))
 
 
