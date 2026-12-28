@@ -3546,9 +3546,10 @@ mir4ge_zone zone=p:1m; %s
                                self.PORT, n, "" if n == "off" else "mir4ge zone=p; mir4ge_dry_run on;",
                                self.SITES[n]) for n in names) + extra)
 
-    def start(self):
+    def start(self, before=()):
+        """before: a command that becomes nginx"""
         with open(os.path.join(self.prefix, "logs/stderr.log"), "wb") as err:
-            self.proc = subprocess.Popen([NGINX, "-p", self.prefix, "-c", "conf/p.conf"], stderr=err)
+            self.proc = subprocess.Popen([*before, NGINX, "-p", self.prefix, "-c", "conf/p.conf"], stderr=err)
         deadline = time.time() + 30
         while True:
             try:
@@ -3623,18 +3624,25 @@ mir4ge_zone zone=p:1m; %s
         def used(n, rules):
             self.write("".join("server { listen 127.0.0.1:%d; server_name s%d; mir4ge zone=p; %s }\n" % (
                 self.PORT, i, rules) for i in range(n)))
-            self.start()
+            self.start(before)
             # nginx takes connections before it has compiled all patterns; with the
             # workers there, it has
             deadline = time.time() + 30
             while len(self.workers()) < 2:
                 self.assertLess(time.time(), deadline)
                 time.sleep(0.01)
+            self.assertRegex(slurp("/proc/%d/cmdline" % self.proc.pid), "nginx")
+            self.assertNotRegex(slurp("/proc/%d/status" % self.proc.pid), r"THP_enabled:\s+1")
             with open("/proc/%d/smaps_rollup" % self.proc.pid) as f:
                 kb = sum(int(x) for x in re.findall(r"^(?:Private|Shared)_Dirty:\s+(\d+)", f.read(), re.M))
             self.stop()
             return kb
         rules = "".join("include mir4ge/rules/%s.conf;" % r for r in ("traps-common", "scanners-ua", "sigs-common"))
+        # the kernel may hand out 2 MB at once, to one start and not to the next.  A
+        # process that becomes nginx says no to that, for itself: PR_SET_THP_DISABLE
+        before = [sys.executable, "-c", "import ctypes, os, sys\n"
+                  "if ctypes.CDLL(None).prctl(41, 1, 0, 0, 0): sys.exit('prctl')\n"
+                  "os.execv(sys.argv[1], sys.argv[1:])"]
         self.PER_SITE = (used(41, rules) - used(1, rules) - (used(41, "") - used(1, ""))) / 40
         self.assertLess(self.PER_SITE, 150, "KB for the rules of each more site")
 
