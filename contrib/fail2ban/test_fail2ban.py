@@ -347,11 +347,11 @@ http {
         is enough for the next, which is longer"""
         self.switch_on("bantime = 8\nbantime.increment = true\n")
         ip = self.ip["scanner"]
-        for _ in range(2):
-            self.sweep("shop")
-            time.sleep(self.BAN + 1)
-        self.wait(ip)
-        self.wait(ip, there=False, timeout=20)
+        self.sweep("shop")
+        time.sleep(self.BAN + 1)
+        self.sweep("shop")
+        self.wait(ip)                                   # at once: it is over 8 seconds after the hit
+        self.wait(ip, there=False, timeout=20)          # and by then the one of mir4ge, too
         self.sweep("shop")
         self.wait(ip)
         self.assertEqual(self.began(), 3)
