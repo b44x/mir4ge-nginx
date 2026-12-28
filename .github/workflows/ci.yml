@@ -11,12 +11,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # a tag that is moving "latest" is never cut off halfway
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
   # develop is only tested; main is published as "edge", tag v1.2.3 as
-  # "1.2.3" and "latest", tag v1.2.3-rc1 as "1.2.3-rc1" only
+  # "1.2.3" and, when everything below is green, as "latest"; tag v1.2.3-rc1 as
+  # "1.2.3-rc1" only
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'edge' }}
 
 jobs:
@@ -51,7 +53,8 @@ jobs:
       - run: python3 -I -B -W error contrib/prometheus/test_exporter.py
       - run: python3 -I -B -W error tests/efficacy/test_efficacy.py
 
-  # what a new user starts after a clone; no image or release waits for it
+  # what a new user starts after a clone; "latest" and a release wait for it,
+  # "edge" does not
   examples:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -122,6 +125,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # "Re-run all jobs" of a tag would put another image under its version.
+      # When a job failed after "manifest", "Re-run failed jobs" does not get here
+      - name: Stop when this version is there already
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          answer=$(gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>/dev/null | head -1) || true
+          case $answer in
+            *" 404"*) ;;
+            *" 200"*) echo "::error::$GITHUB_REF_NAME is released: a change needs a new version"; exit 1 ;;
+            *) echo "::error::GitHub does not say whether $GITHUB_REF_NAME is released"; exit 1 ;;
+          esac
+          if answer=$(docker buildx imagetools inspect --raw "$GHCR_IMAGE:${VERSION#v}" 2>&1); then
+            echo "::error::${VERSION#v} is in the registry: run the failed jobs again, not all, or make a new version"; exit 1
+          fi
+          case $answer in
+            *": not found"*) ;;
+            *) echo "::error::the registry does not say whether it has ${VERSION#v}: $answer"; exit 1 ;;
+          esac
       - run: make smoke
       - name: push ${{ matrix.arch }}
         env:
@@ -140,41 +163,145 @@ jobs:
           done
           exit 1
 
+  # both architectures under one name: "edge", or the version.  Nobody gets the
+  # version yet who does not ask for it
   manifest:
     needs: image
     runs-on: ubuntu-24.04
     permissions:
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
-      - env:
+      - id: push
+        env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           v=${VERSION#v}
-          case $v in edge|*-*) tags=$v ;; *) tags="$v latest" ;; esac
-          for tag in $tags; do
-            docker buildx imagetools create -t "$GHCR_IMAGE:$tag" \
+          # a version is written once.  When this job is run again, what is there
+          # must be the two images of this run
+          if [ "$v" != edge ] && there=$(docker buildx imagetools inspect --raw "$GHCR_IMAGE:$v" 2>&1); then
+            for arch in amd64 arm64; do
+              docker buildx imagetools inspect --raw "$GHCR_IMAGE:$v-$arch" > image.json
+              case $there in
+                *"sha256:$(sha256sum < image.json | cut -d' ' -f1)"*) ;;
+                *) echo "::error::$v is in the registry already, with another image for $arch"; exit 1 ;;
+              esac
+            done
+          else
+            case "$v $there" in
+              "edge "*|*": not found"*) ;;
+              *) echo "::error::the registry does not say whether it has $v: $there"; exit 1 ;;
+            esac
+            docker buildx imagetools create -t "$GHCR_IMAGE:$v" \
               "$GHCR_IMAGE:$v-amd64" "$GHCR_IMAGE:$v-arm64"
-          done
+          fi
+          docker buildx imagetools inspect --raw "$GHCR_IMAGE:$v" > manifest.json
+          grep -q '"manifests"' manifest.json
+          echo "digest=sha256:$(sha256sum < manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  release:
+  # the published image, by its digest, in the examples of this tag and in those
+  # of main: these are what people have who get this image as "latest"
+  published:
     needs: manifest
     if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        examples: [this tag, main]
+    runs-on: ${{ matrix.runner }}
+    env:
+      DIGEST: ${{ needs.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.examples == 'main' && 'refs/heads/main' || github.ref }}
+      - run: |
+          docker pull "$GHCR_IMAGE@$DIGEST"
+          MIR4GE_IMAGE="$GHCR_IMAGE@$DIGEST" python3 -B tests/test_examples.py
+      # from the last release to this very image, on both architectures
+      - if: matrix.examples == 'this tag'
+        run: MIR4GE_IMAGE="$GHCR_IMAGE@$DIGEST" python3 -B tests/test_upgrade.py
+
+  # the only job that moves "latest" and publishes a release.  A new job with
+  # tests belongs into its list
+  release:
+    needs: [test, test-pcre1, tools, examples, install, monitoring, service, fuzz, manifest, published]
+    if: startsWith(github.ref, 'refs/tags/v')
+    # one version at a time, whichever tag it is.  The others wait: without
+    # "queue" GitHub cancels the second of three.  In which order they come is
+    # not certain, and does not matter to the steps below
+    concurrency: { group: release, cancel-in-progress: false, queue: max }
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Publish the annotated tag as a GitHub release
+      # The registry and GitHub cannot change in one step.  So this looks at both,
+      # goes on only from a state it knows, and can be run again after a failure
+      # in between.  "latest" never goes back
+      - name: Give the tested image the name "latest", and publish the release
         env:
+          DIGEST: ${{ needs.manifest.outputs.digest }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag $pre \
-              --title "mir4ge $GITHUB_REF_NAME"
+          tag=$GITHUB_REF_NAME
+          stop() { echo "::error::$*. Nothing more was changed" >&2; exit 1; }
+          digest() {
+            docker buildx imagetools inspect --raw "$GHCR_IMAGE:$1" > "$1.json" ||
+              stop "the registry does not say what $1 is"
+            echo "sha256:$(sha256sum < "$1.json" | cut -d' ' -f1)"
+          }
+          release() {
+            gh release create "$tag" --verify-tag --notes-from-tag --title "mir4ge $tag" "$@"
+          }
+
+          answer=$(gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null | head -1) || true
+          case $answer in
+            *" 404"*) released=no ;;
+            *" 200"*) released=yes ;;
+            *) stop "GitHub does not say whether $tag is released" ;;
+          esac
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          this=$(digest "${tag#v}")
+          [ "$this" = "$DIGEST" ] || stop "${tag#v} in the registry is not the image that was tested"
+
+          case $tag in *-*)
+            if [ $released = no ]; then release --prerelease --latest=false; fi
+            exit 0 ;;
+          esac
+
+          now=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || now=
+          [ -n "$now" ] || stop "GitHub does not say which release is the latest"
+          if [ "$(printf '%s\n' "$now" "$tag" | sort -V | tail -1)" != "$tag" ]; then
+            echo "$now is newer: \"latest\" stays"
+            if [ $released = no ]; then release --latest=false; fi
+            exit 0
           fi
+
+          latest=$(digest latest)
+          if [ $released = yes ]; then
+            [ "$now" = "$tag" ] || stop "$tag is released, but GitHub calls $now the latest"
+            [ "$latest" = "$DIGEST" ] || stop "$tag is released, but \"latest\" is another image"
+            echo "all done before"
+            exit 0
+          fi
+          if [ "$latest" != "$DIGEST" ]; then
+            before=$(digest "${now#v}")
+            [ "$latest" = "$before" ] || stop "\"latest\" is neither the image of $now nor that of $tag"
+            docker buildx imagetools create -t "$GHCR_IMAGE:latest" "$GHCR_IMAGE@$DIGEST"
+            latest=$(digest latest)
+            [ "$latest" = "$DIGEST" ] || stop "\"latest\" did not become the image of $tag"
+          fi
+          release --latest=true
