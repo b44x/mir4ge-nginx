@@ -162,8 +162,9 @@ With a module you built yourself, as root:
 3. Let the old module read all of it, while nginx goes on with the new one:
 
    ```sh
-   cd /etc/nginx && sed 's|^ *load_module .*ngx_http_mir4ge_module\.so.*|load_module /root/mir4ge_module.old;|' nginx.conf > nginx.conf.try &&
-     grep mir4ge_module.old nginx.conf.try && nginx -t -c /etc/nginx/nginx.conf.try; rm nginx.conf.try
+   ( cd /etc/nginx && T=$(mktemp nginx.conf.try.XXXXXX) && trap 'rm -f "$T"' EXIT &&
+     sed 's|^ *load_module .*ngx_http_mir4ge_module\.so.*|load_module /root/mir4ge_module.old;|' nginx.conf > "$T" &&
+     grep mir4ge_module.old "$T" && nginx -t -c "/etc/nginx/$T" )
    ```
 
    It has to show the line with `mir4ge_module.old`, and `successful`. An error names the line to
@@ -179,10 +180,12 @@ mkdir mir4ge-back && for f in modes detect block block-docker allow-private rule
   docker compose exec -T nginx cat /etc/nginx/mir4ge/$f.conf > mir4ge-back/$f.conf; done
 sed -i.new -e '/^ *mir4ge_zone /s/ repeat=[0-9]*//' -e 's/sigs-block\.conf/sigs-common.conf/' mir4ge-back/*.conf
 printf 'FROM ghcr.io/b44x/mir4ge-nginx:0.1.10\nCOPY *.conf /etc/nginx/mir4ge/\n' | docker build -t mir4ge:back -f - mir4ge-back
-MIR4GE_IMAGE=mir4ge:back docker compose run --rm --no-deps nginx nginx -t
+C=$(docker compose ps -q nginx) &&
+  docker run --rm --network "container:$C" --volumes-from "$C:ro" --entrypoint nginx mir4ge:back -t
 ```
 
-Does it name a line of your own files? Take `repeat=1` or `refuse` out there, and run the last line
+The last command only reads: nginx of 0.1.10 looks at the files of the container that runs, which goes on.
+Does it name a line of your own files? Take `repeat=1` or `refuse` out there, and run that command
 again. When it says `successful`:
 
 ```sh
@@ -190,8 +193,8 @@ MIR4GE_IMAGE=mir4ge:back docker compose up -d
 ```
 
 Write `MIR4GE_IMAGE=mir4ge:back` into the file `.env` next to `compose.yaml`, or the next `up` takes another
-image. There is no example for Nginx Proxy Manager in 0.1.10, and its fixed address does not allow the test
-beside it: [take mir4ge out](examples/README.md#you-run-nginx-proxy-manager-already) there.
+image. There is no example for Nginx Proxy Manager in 0.1.10:
+[take mir4ge out](examples/README.md#you-run-nginx-proxy-manager-already) there.
 
 What is different then, in `block` and in zones of your own:
 

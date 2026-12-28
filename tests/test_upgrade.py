@@ -268,9 +268,13 @@ class Upgrade(unittest.TestCase):
         write()
         i.sh("nginx -t 2>&1; nginx -s reload; sleep 1")
         # the old module does not take it, and nginx goes on
-        said = i.sh("{ " + attempt.strip() + "; } 2>&1 || true")
+        i.sh("echo mine > /etc/nginx/nginx.conf.try")            # a file of the owner's
+        there = i.sh("ls -l /etc/nginx")
+        said = i.sh("{ " + attempt.strip() + "; } 2>&1 || echo code=$?")
         self.assertIn("load_module /root/mir4ge_module.old;", said)
         self.assertIn('invalid parameter "repeat=1"', said)
+        self.assertRegex(said, r"code=[1-9]")                    # it says so, not only in words
+        self.assertEqual((i.sh("ls -l /etc/nginx"), i.sh("cat /etc/nginx/nginx.conf.try")), (there, "mine\n"))
         self.assertEqual(i.ask("/", 99), 200)
         i.sh(words)
         self.assertRegex(docker("exec", i.name, "sh", "-c", words + "echo again", check=False), "File exists")
@@ -281,7 +285,8 @@ class Upgrade(unittest.TestCase):
         write()
         self.assertEqual(i.sh("{ " + look.strip() + "; } 2>/dev/null"), "")
         self.assertIn("successful", i.sh("{ " + attempt.strip() + "; } 2>&1"))
-        self.assertNotIn("nginx.conf.try", i.sh("ls /etc/nginx"))
+        self.assertEqual(i.sh("ls /etc/nginx/nginx.conf.try*; cat /etc/nginx/nginx.conf.try"),
+                         "/etc/nginx/nginx.conf.try\nmine\n")
         self.assertIn("BACK", i.sh("{ " + place.strip() + "; } 2>&1"))
         docker("restart", i.name)                                # what systemctl would do
         i.ready()
@@ -305,35 +310,61 @@ class Upgrade(unittest.TestCase):
                       " curl -s -o /dev/null http://$a:$p%s; curl -s -o /dev/null -w '%%{http_code} ' http://$a:$p/; done" % trap)
         self.assertEqual(shared.split(), ["200", "200", "200", "200", "403", "403"])
 
-    def test_back_with_compose(self):
+    def back_with_compose(self, name, entry):
+        """Two files of the owner's have a word 0.1.10 does not know, and only
+        compose.override.yaml says that one of them is there"""
         blocks, _ = self.back()
         make, up = blocks[3:]
         tag = "mir4ge-test-back:" + uuid.uuid4().hex[:12]
         self.addCleanup(docker, "rmi", tag, check=False)
         self.assertIn("mir4ge:back", up)
-        s = test_examples.Site("compose", env={"MIR4GE_IMAGE": NEW})
+        s = test_examples.Site(name, entry, {"MIR4GE_IMAGE": NEW})
         self.addCleanup(s.close)
 
         def run(commands):
             p = subprocess.run(["sh", "-c", commands.replace("mir4ge:back", tag)], cwd=s.dir, env=s.env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            return p.stdout
-        extra = os.path.join(s.dir, "conf.d", "own.conf")
-        with open(extra, "w") as f:
-            f.write("mir4ge_zone zone=own:1m threshold=20 ban=5m window=10m repeat=1;\n"
-                    "server { listen 81; root /usr/share/nginx/html; mir4ge zone=own; include mir4ge/ruleset.conf; }\n")
-        s.start()
-        decoy = s.get(40, "/.env")
-        self.assertIn('invalid parameter "repeat=1" in /etc/nginx/conf.d/own.conf:1', run(make))
-        self.assertEqual(s.get(40, "/")[0], 200)                 # what runs was not touched
-        with open(extra) as f:
+            return p.returncode, p.stdout
+        own, other = os.path.join(s.dir, "conf.d", "own.conf"), os.path.join(s.dir, "other.conf")
+        texts = {own: "mir4ge_zone zone=own:1m threshold=20 ban=5m window=10m repeat=1;\n"
+                      "server { listen 81; root /usr/share/nginx/html; mir4ge zone=own; include mir4ge/ruleset.conf; }\n",
+                 other: 'server { listen 82; mir4ge zone=own; mir4ge_sig "evil-one" name=mine refuse; }\n',
+                 os.path.join(s.dir, "compose.override.yaml"):
+                     'services: {nginx: {volumes: ["./other.conf:/etc/nginx/other/other.conf:ro"]}}\n'}
+        for path, text in texts.items():
+            with open(path, "w") as f:
+                f.write(text)
+        with open(os.path.join(s.dir, "nginx.conf"), "r+") as f:
             text = f.read()
-        with open(extra, "w") as f:
-            f.write(text.replace(" repeat=1", ""))
-        self.assertIn("successful", run(make.strip().splitlines()[-1]))
-        run(up)
+            self.assertEqual(text.count("    include conf.d/*.conf;"), 1)
+            f.seek(0)
+            f.write(text.replace("    include conf.d/*.conf;", "    include conf.d/*.conf; include other/*.conf;"))
+        s.start()
+        decoy, running = s.get(40, "/.env"), s.compose("ps", "-q")
+        address = "{{range .NetworkSettings.Networks}}{{.IPAMConfig}}{{end}}"
+        fixed = docker("inspect", "-f", address, s.compose("ps", "-q", "nginx").strip())
+
+        state = "cd %s && ls -lR fake local && cat fake/* local/*" % DIR
+        before = s.compose("exec", "-T", "nginx", "sh", "-c", state)
+        attempt = re.search(r"(?ms)^C=.*", make)[0]
+        code, said = run(make)
+        for path, word, line in (own, " repeat=1", "conf.d/own.conf:1"), (other, " refuse", "other/other.conf:1"):
+            self.assertNotEqual(code, 0, said)
+            self.assertRegex(said, r'invalid parameter "%s" in /etc/nginx/%s' % (word.strip(), re.escape(line)))
+            with open(path + ".new", "w") as f:                  # as many editors do: a new file in its place
+                f.write(texts[path].replace(word, ""))
+            os.replace(path + ".new", path)
+            code, said = run(attempt)
+        self.assertEqual(code, 0, said)
+        self.assertIn("successful", said)
+        self.assertEqual(s.compose("ps", "-q"), running)         # what runs was not touched, nor what it keeps
+        self.assertEqual(s.compose("exec", "-T", "nginx", "sh", "-c", state), before)
+        self.assertEqual(s.get(40, "/")[0], 200)
+
+        self.assertEqual(run(up)[0], 0)
         s.ready()
         self.assertIn(tag, s.compose("ps", "--format", "{{.Image}}"))
+        self.assertEqual(docker("inspect", "-f", address, s.compose("ps", "-q", "nginx").strip()), fixed)
         self.assertEqual(s.get(40, "/.env"), decoy)              # the decoys of this installation
         for _ in range(4):
             s.get(41, "/.git/config")
@@ -343,6 +374,13 @@ class Upgrade(unittest.TestCase):
         for _ in range(2):
             s.get(42, "/.git/config")
         self.assertEqual(s.get(42, "/")[0], 403)
+
+    def test_back_with_compose(self):
+        self.back_with_compose("compose", "nginx")
+
+    def test_back_behind_a_proxy(self):
+        """nginx has an address of its own there, and no second one can have it"""
+        self.back_with_compose("behind-proxy", "front")
 
     def test_edited_by_hand(self):
         """traps taken out of the file are not put back, traps written otherwise
