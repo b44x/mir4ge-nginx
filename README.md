@@ -110,7 +110,7 @@ cd ../mir4ge
 cp conf/*.conf /etc/nginx/mir4ge/
 cp -r rules fake /etc/nginx/mir4ge/
 cp tools/mir4ge-init tools/mir4ge-remove /usr/local/bin/
-mir4ge-init                      # unique decoys and secret traps
+mir4ge-init                      # unique decoys, and markers in them
 ```
 
 The source is unpacked only after a "Good signature" of an
@@ -205,7 +205,7 @@ what to do. Then write `block` in place of `detect`, `nginx -t` and reload. What
 who was banned in `block` less than ten minutes ago.
 
 `nginx -t` warns that no rule bans on its own in the zone `mir4ge_detect`. That
-is meant. An address can still get there with many hits: 100 on secret traps, or 10 000 on
+is meant. An address can still get there with many hits: 100 with a private marker, or 10 000
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
 
 `http.conf` with `server.conf`, the set of earlier versions (tarpit, an hour,
@@ -264,7 +264,7 @@ context: http
 
 Declares a shared memory zone for scores and bans. Defaults: `threshold=10`,
 `ban=1h`, `window=10m`, `ipv6_prefix=64`. A rule scores at most 1000: with a
-`threshold` above that, no rule bans on its own, secret traps and canaries
+`threshold` above that, no rule bans on its own, the breadcrumb and canaries
 included, and nginx warns about it. One request still adds up the points
 of its trap, User-Agent rule and signatures. A 10 MB zone holds about 80 000
 entries on a typical 64-bit build. Each client can have one score entry
@@ -668,7 +668,7 @@ look different from a real site:
   the script reuses the decoys unless you set `MIR4GE_FORCE=1`.
   The repository includes fallback decoys.
 - **Shared volumes.** Share the whole mir4ge directory, or both `fake/`
-  and `local/`, never just one of them: the canaries and secret traps in
+  and `local/`, never just one of them: the canaries and the breadcrumb in
   `local/` are made from the decoys in `fake/`. Concurrent runs of
   `mir4ge-init` then take turns, if the filesystem supports `flock` on
   directories. If `flock` is missing or a lock fails, the script warns
@@ -683,17 +683,12 @@ look different from a real site:
   keeps the owner, group, mode and ACL of the file it replaces; where it
   cannot, only its owner may read it. Hard links keep pointing to the
   old files.
-- **Secret traps.** `mir4ge-init` also writes `local/secret-traps.conf`:
-  2 to 5 random paths of different shapes that are in no public rule list,
-  plus `robots.txt` lines and hidden links that lead to them (paste
-  `local/hidden-links.html` before `</body>`). The big search engines follow
-  `Disallow` and stay away; scanners and AI agents read `robots.txt`
-  precisely to go there. One hit, with or without the final `/`, bans
-  (score 1000, the most a rule gives, so with any `threshold` up to 1000);
-  `$mir4ge_rule` says `trap:secret`.
+- **Private markers.** What `mir4ge-init` hides in the decoys, and nothing public
+  names: the canaries and the breadcrumb. Whoever uses one has read a decoy.
 - **Breadcrumb.** The decoy `.env` names an admin path (`TELESCOPE_PATH`,
   `ADMIN_PATH` or `DJANGO_ADMIN_URL`) that nothing else names, and
-  `local/breadcrumbs.conf` traps it (`trap:breadcrumb`, score 1000):
+  `local/breadcrumbs.conf` traps it (`trap:breadcrumb`, score 1000, the most a rule
+  gives, so one hit bans with any `threshold` up to 1000):
   whoever asks for it read the decoy and acted on it, perhaps from another
   address than the one that read it. While an address is banned, its hit on the
   breadcrumb is logged as any refused request, without the rule (a canary still
@@ -701,23 +696,31 @@ look different from a real site:
   run; the trap is that path and what is under it, not every path it
   begins, and a value without a letter and a digit or shorter than 8
   characters (`/v2`, `/admin`) gets no trap: `mir4ge-init` says so. Never put a real path there.
+- **Listed traps**, if you ask for them: `mir4ge-init --robots /var/www/robots.txt` makes
+  2 to 5 random paths, asks crawlers in your `robots.txt` to leave them alone, and
+  writes `local/listed.http`, a log of who goes there all the same. Its first lines say
+  how to switch the log on. **They give no points and ban nobody.** `robots.txt` is public:
+  anybody can read the paths there and put one into a page as a picture, and then it is
+  your visitors who ask for it. So do not let another program ban for them either.
+  Before 0.2.0 such paths were *secret traps*, and one hit banned. An installation that
+  has them [keeps them](https://github.com/b44x/mir4ge-nginx/blob/main/UPGRADING.md#to-020) until you decide.
 
-  Have a `robots.txt` already? `mir4ge-init --robots /var/www/robots.txt`
-  puts the paths into **every** group of it (a crawler obeys only the most
-  specific group naming it: a `User-agent: Googlebot` group without them
-  would send Googlebot into a trap), and adds a group for all others where the
+  The paths go into **every** group of the file (a crawler obeys only the most
+  specific group naming it), and a group for all others is added where the
   file names only some crawlers. The file as it was before the first run is kept as
   `local/robots.txt.orig`. Run it as often as you like: lines
   from earlier runs are replaced, nothing else changes, and nothing in the
-  file mentions mir4ge. Run as root, it touches only a `robots.txt` nobody
+  file mentions mir4ge. It knows its earlier lines from `local/robots-paths`: without
+  that file it adds new ones and leaves the old, so with Docker, where you set
+  `MIR4GE_ROBOTS=/path/robots.txt`, keep `fake/` and `local/` in volumes. Run as root, it
+  touches only a `robots.txt` nobody
   else can swap for a link or another file: in a directory, and below
   directories, that only root can write to (or sticky ones, like `/tmp`,
   with root's files in them). In a docroot the application can write to it
-  refuses: add the lines of `local/robots.txt` yourself. With Docker, set
-  `MIR4GE_ROBOTS=/path/robots.txt`.
-  If your application generates `robots.txt` (WordPress, Django...), add the
-  `Disallow` lines of `local/robots.txt` to every group in its settings, and the
-  group for AdsBot.
+  refuses: name a copy of the file elsewhere, and put that in place yourself.
+  If your application generates `robots.txt` (WordPress, Django...), name a file with the
+  line `User-agent: *` in it, add its `Disallow` lines to every group in the settings of
+  the application, and the group for AdsBot.
 - **Ads.** Google's AdsBot, which looks at the pages your ads lead to,
   [ignores](https://developers.google.com/crawling/docs/crawlers-fetchers/google-special-case-crawlers)
   `User-agent: *`. So it has a group of its own, with the trap paths and nothing else:
@@ -801,7 +804,7 @@ address did. What is on depends on how you set it up:
 | ban | `ban=1h`, `threshold=10` | the same | `ban=10m`, `threshold=20`, `repeat=1` |
 | banned clients get | 403 (`deny`) | the tarpit | 403 |
 | 404 counter | off | `mir4ge_notfound 50/10s score=5` | off |
-| traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s secret traps and canaries | the same |
+| traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s canaries and breadcrumb | the same |
 
 `detect.conf` has the same rules and bans nobody.
 
@@ -982,8 +985,8 @@ Prepare the configuration before you restart nginx with the old module:
   signatures.
 - Anyone can make a visitor's browser ask for a trap, with an `<img>` on
   another site, or in a comment on your own if users can post pictures by
-  address: that visitor's address is banned for `ban=`. Secret trap
-  paths are in your public `robots.txt`. Whoever read the decoy can do the
+  address: that visitor's address is banned for `ban=`. The secret
+  traps of an installation from before 0.2.0 are in its public `robots.txt`. Whoever read the decoy can do the
   same with a canary or the breadcrumb: a link or an `<img>` with a token in
   its query string, a page that sends its full address as `Referer`
   (`referrerpolicy="unsafe-url"`), a cookie set by a neighbouring subdomain

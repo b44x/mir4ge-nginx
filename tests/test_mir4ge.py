@@ -396,6 +396,14 @@ def make_prefix():
     return prefix
 
 
+def before_0_2_0(d):
+    """makes D (a mir4ge directory) one that mir4ge-init sees as set up before
+    0.2.0, with secret traps: it goes on writing them there"""
+    os.makedirs(os.path.join(d, "local"), exist_ok=True)
+    with open(os.path.join(d, "local/secret-traps.conf"), "w") as f:
+        f.write("mir4ge_trap /admin-x7k2p score=1000 name=secret;\n")
+
+
 def wait_ports(timeout=30):
     deadline = time.time() + timeout
     for port in PORTS:
@@ -2468,9 +2476,13 @@ class Config(unittest.TestCase):
 
 
 class Init(unittest.TestCase):
-    """tools/mir4ge-init: every installation unique, still valid."""
+    """tools/mir4ge-init: every installation unique, still valid.  With the
+    secret traps of an installation from before 0.2.0, which keeps them; what a new
+    one gets is in ListedTraps."""
 
     def init(self, d, force=False, robots=None):
+        if not os.path.exists(os.path.join(d, "local/secret-traps.conf")):
+            before_0_2_0(d)
         env = dict(os.environ, MIR4GE_FORCE="1" if force else "0")
         args = ["--robots", robots] if robots else []
         p = subprocess.run(["sh", os.path.join(ROOT, "tools", "mir4ge-init")]
@@ -2733,6 +2745,7 @@ class Init(unittest.TestCase):
             prefix = make_prefix()
             self.addCleanup(shutil.rmtree, prefix, True)
             d = os.path.join(prefix, "conf/mir4ge")
+            before_0_2_0(d)
             runs = [subprocess.Popen(["sh", script, d], env=env,
                                      stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE, text=True)
@@ -2781,6 +2794,7 @@ class Init(unittest.TestCase):
             os.makedirs(os.path.join(shared, "local"))
             shutil.move(os.path.join(prefix, "conf/mir4ge/fake"),
                         os.path.join(shared, "fake"))
+            before_0_2_0(shared)
             dirs = []
             for i in range(3):
                 d = os.path.join(prefix, "container%d" % i)
@@ -2822,6 +2836,7 @@ class Init(unittest.TestCase):
         prefix = make_prefix()
         self.addCleanup(shutil.rmtree, prefix, True)
         d = os.path.join(prefix, "conf/mir4ge")
+        before_0_2_0(d)
         bare = tempfile.mkdtemp(prefix="mir4ge-path-")
         self.addCleanup(shutil.rmtree, bare, True)
         for src in ("/usr/local/bin", "/usr/bin", "/bin"):
@@ -3623,6 +3638,190 @@ mir4ge_zone zone=p:1m; %s
         self.assertLess(self.PER_SITE, 150, "KB for the rules of each more site")
 
 
+class ListedTraps(unittest.TestCase):
+    """mir4ge-init since 0.2.0: no traps in robots.txt, or, for who asks for
+    them, paths that are only watched.  Who had secret traps keeps them."""
+
+    PORT = 18993
+    start, stop = SharedPatterns.start, SharedPatterns.stop
+
+    def setUp(self):
+        self.prefix = make_prefix()
+        self.addCleanup(shutil.rmtree, self.prefix, True)
+        self.proc = None
+        self.addCleanup(self.stop)
+        self.dir = os.path.join(self.prefix, "conf/mir4ge")
+        self.robots = os.path.join(self.prefix, "html/robots.txt")
+
+    def init(self, robots=False, force=False, d=None):
+        p = subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init")] + (["--robots", self.robots] if robots else [])
+                           + [d or self.dir], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, MIR4GE_FORCE="1" if force else "0"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.out, self.err = p.stdout, p.stderr
+        return set(os.listdir(os.path.join(d or self.dir, "local")))
+
+    def owner(self, text="User-agent: *\nDisallow: /own/\n"):
+        with open(self.robots, "w") as f:
+            f.write(text)
+
+    def listed(self):
+        return re.findall(r'^    "~\^/\+(\S+)\(\?:\[/\?\]\|\$\)" 1;$', slurp(os.path.join(self.dir, "local/listed.http")), re.M)
+
+    def disallowed(self):
+        return set(re.findall(r"^Disallow: /(\S+)/$", slurp(self.robots), re.M)) - {"own"}
+
+    MARKERS = {".initialized", "canaries.conf", "breadcrumbs.conf"}
+
+    def test_a_new_installation_has_none(self):
+        self.assertEqual(self.init(), self.MARKERS)
+        self.assertNotIn("traps:", self.out)
+        self.assertEqual(self.init(), self.MARKERS)
+        self.assertIn("already initialized", self.out)
+        self.assertEqual(self.init(force=True), self.MARKERS)
+        # and gets them when it asks, without new decoys
+        env = slurp(os.path.join(self.dir, "fake/env.txt"))
+        self.owner()
+        self.init(robots=True)
+        self.assertTrue(self.listed())
+        self.assertEqual(slurp(os.path.join(self.dir, "fake/env.txt")), env)
+
+    def test_no_line_in_robots_without_a_log_and_no_trap_at_all(self):
+        self.owner()
+        files = self.init(robots=True)
+        self.assertEqual(files, self.MARKERS | {"listed.http", "robots.txt", "robots-paths", "robots.txt.orig"})
+        paths = self.listed()
+        self.assertTrue(2 <= len(paths) <= 5)
+        self.assertEqual(self.disallowed(), set(paths))
+        self.assertIn("volumes", self.err)
+        rules = "".join(slurp(os.path.join(self.dir, "local", n)) for n in files if n.endswith(".conf"))
+        self.assertFalse([p for p in paths if p in rules])
+        self.assertNotIn("mir4ge", slurp(self.robots))
+        # again: the same paths, once each, and no more warnings
+        before = slurp(self.robots)
+        for _ in range(3):
+            self.init(robots=True)
+            self.assertEqual((self.listed(), slurp(self.robots)), (paths, before))
+            self.assertNotIn("volumes", self.err)
+        # new ones take the place of the old
+        self.init(robots=True, force=True)
+        self.assertFalse(set(self.listed()) & set(paths))
+        self.assertEqual(self.disallowed(), set(self.listed()))
+
+    def test_containers_without_volumes(self):
+        """each starts from the image: it adds paths, says so, and takes away nothing
+        it does not know, the owner's lines least of all"""
+        self.owner()
+        seen = set()
+        for n in range(3):
+            shutil.rmtree(os.path.join(self.dir, "local"), True)
+            self.init(robots=True)
+            self.assertIn("cannot take these out again", self.err)
+            seen |= set(self.listed())
+            self.assertEqual(self.disallowed(), seen)
+            self.assertIn("Disallow: /own/\n", slurp(self.robots))
+            self.assertNotIn("secret-traps.conf", os.listdir(os.path.join(self.dir, "local")))
+
+    def test_who_had_secret_traps_keeps_them(self):
+        before_0_2_0(self.dir)
+        self.owner()
+        self.init(robots=True, force=True)
+        files = {n: slurp(os.path.join(self.dir, "local", n)) for n in os.listdir(os.path.join(self.dir, "local"))}
+        self.assertIn("score=1000 name=secret;", files["secret-traps.conf"])
+        text = slurp(self.robots)
+        for robots in (False, True):
+            self.init(robots=robots)
+            self.assertEqual({n: slurp(os.path.join(self.dir, "local", n)) for n in files}, files)
+            self.assertNotIn("listed.http", os.listdir(os.path.join(self.dir, "local")))
+            self.assertEqual(slurp(self.robots), text)
+        # as UPGRADING.md says: their file away, then either nothing, or only a log
+        old = self.disallowed()
+        os.remove(os.path.join(self.dir, "local/secret-traps.conf"))
+        self.init()
+        self.assertEqual(slurp(self.robots), text)
+        self.init(robots=True)
+        self.assertEqual(self.disallowed(), set(self.listed()))
+        self.assertFalse(old & self.disallowed())
+
+    def test_what_the_file_says_decides(self):
+        """traps are found in each way of writing that mir4ge-init names: one that is
+        missed loses its line in robots.txt, and bans the crawlers that obey it"""
+        traps = lambda text: re.findall(r"(?m)^mir4ge_trap /(\S+) score=1000 name=secret;$", text)
+        path = os.path.join(self.dir, "local/secret-traps.conf")
+
+        def fresh():
+            shutil.rmtree(os.path.join(self.dir, "local"), True)
+            before_0_2_0(self.dir)
+            self.owner()
+            self.init(robots=True, force=True)
+            text = slurp(path)
+            self.assertEqual(self.disallowed(), set(traps(text)))
+            return text
+        for how, write in (
+                ("indented", lambda t: re.sub("(?m)^mir4ge_trap", " \t mir4ge_trap", t)),
+                ("more blanks", lambda t: t.replace("mir4ge_trap ", "mir4ge_trap \t ")),
+                ("quoted", lambda t: re.sub(r"(?m)^mir4ge_trap (\S+)", r'mir4ge_trap "\1"', t)),
+                ("with the final /", lambda t: t.replace(" score=1000", "/ score=1000")),
+                ("on one line", lambda t: " ".join(l for l in t.splitlines() if l[:1] != "#")),
+                ("on several", lambda t: t.replace(" score=1000", "\n    score=1000")),
+                ("a comment behind", lambda t: t.replace(";", ";   # mine"))):
+            with self.subTest(how):
+                old = fresh()
+                with open(path, "w") as f:
+                    f.write(write(old))
+                changed, robots = slurp(path), slurp(self.robots)
+                self.assertNotEqual(changed, old)
+                self.init(robots=True)
+                self.assertEqual((slurp(path), slurp(self.robots)), (changed, robots))
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "local/listed.http")))
+        for how, write in (("empty", lambda t: ""), ("commented out", lambda t: t.replace("mir4ge_trap", "  # mir4ge_trap"))):
+            with self.subTest(how):
+                old = traps(fresh())
+                with open(path, "w") as f:
+                    f.write(write(slurp(path)))
+                changed, robots = slurp(path), slurp(self.robots)
+                for force in (False, True):
+                    self.init(force=force)
+                    self.assertFalse(traps(slurp(path)))
+                    self.assertEqual(slurp(self.robots), robots)
+                self.init(robots=True)
+                self.assertEqual(slurp(path), changed)
+                self.assertEqual(self.disallowed(), set(self.listed()))
+                self.assertFalse(set(old) & self.disallowed())
+        # one of them taken out: the others keep their lines, its own goes
+        old = fresh()
+        gone = traps(old)[0]
+        with open(path, "w") as f:
+            f.write(old.replace("mir4ge_trap /%s score" % gone, "#mir4ge_trap /%s score" % gone))
+        self.init(robots=True)
+        self.assertEqual(self.disallowed(), set(traps(old)) - {gone})
+
+    def test_watched_and_never_judged(self):
+        self.owner()
+        self.init(robots=True)
+        path = "/" + self.listed()[0]
+        log = os.path.join(self.prefix, "logs/listed.log")
+        with open(os.path.join(self.prefix, "conf/p.conf"), "w") as f:
+            f.write("""load_module %s;
+daemon off; worker_processes 1; error_log logs/error.log info; pid logs/p.pid; events {}
+http { set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For; include mir4ge/http.conf; include mir4ge/local/listed.http;
+    access_log logs/all.log; access_log logs/listed.log mir4ge_listed if=$mir4ge_listed;
+    server { listen 127.0.0.1:%d; include mir4ge/server.conf; root html;
+        add_header X-S $mir4ge_score always; location / { try_files $uri /index.html; } } }
+""" % (MODULE, self.PORT))
+        self.start()
+        ip, asked = fresh_ip(), [path, path + "/", path + "/x?y=1", path + "?z", "/" + path + "/"]
+        for p in asked * 30:
+            status, headers, _ = request(self.PORT, p, ip)
+            self.assertEqual((status, headers.get("x-s")), (200, "0"))
+        for p in ("/", path + "x", "/a" + path, "/robots.txt", "/?q=" + path):
+            request(self.PORT, p, ip)
+        time.sleep(0.2)
+        lines = slurp(log).splitlines()
+        self.assertEqual([re.match(r'\S+ %s 200 "(\S+)" "' % re.escape(ip), l)[1] for l in lines], asked * 30)
+        self.assertNotIn("mir4ge: ", slurp(os.path.join(self.prefix, "logs/error.log")))
+
+
 class RefuseAndRepeat(unittest.TestCase):
     """"refuse" of a signature: this request, not the address.  "repeat" of a
     zone: the same rule again is no new evidence.  Without them, all as before."""
@@ -4186,6 +4385,7 @@ http {
         cls.prefix = make_prefix()
         cls.addClassCleanup(shutil.rmtree, cls.prefix, True)
         d = cls.dir = os.path.join(cls.prefix, "conf/mir4ge")
+        before_0_2_0(d)
         subprocess.run(["sh", os.path.join(ROOT, "tools/mir4ge-init"), d],
                        check=True, capture_output=True)
         with open(os.path.join(d, "detect.conf")) as f:

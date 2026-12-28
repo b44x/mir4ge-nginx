@@ -20,8 +20,8 @@ security advisories of the repository, with steps to reproduce.
   the normalized URI the client sent, before rewrites. Every client request
   is judged once, also when the server rewrites it.
 - **Hard to fingerprint.** Decoys are answered exactly like static files and
-  only for their exact path; `mir4ge-init` makes decoys and secret traps
-  unique per installation; stealth mode makes trap paths answer like any
+  only for their exact path; `mir4ge-init` makes decoys, canaries and the
+  breadcrumb unique per installation; stealth mode makes trap paths answer like any
   other path.
 - **No blind spots, bounded work.** Signatures look at the whole query
   string and every header, so padding cannot hide a payload; nginx bounds

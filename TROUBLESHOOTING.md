@@ -110,8 +110,8 @@ rm /usr/local/bin/mir4ge-init /usr/local/bin/mir4ge-remove
 ```
 
 The files as they were stay in `/var/backups/mir4ge` until you delete them. Also
-remove the lines of `local/robots.txt` from your `robots.txt` and the hidden links
-from your pages, if you put them there. The exporter has
+remove the lines of `local/robots.txt` from your `robots.txt`, and the hidden links
+of a version before 0.2.0 from your pages, if you put them there. The exporter has
 [its own](contrib/prometheus/README.md#run-it-as-a-service) instructions.
 
 With Docker, go back to the image you had.

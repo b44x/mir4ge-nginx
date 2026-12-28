@@ -401,9 +401,9 @@ class ReverseProxy(Example, unittest.TestCase):
     def test_2c_no_cache_may_keep_a_decoy(self):
         out = self.site.get(31, "/.env", "-D", "-", "-o", "/dev/null")[1]
         self.assertEqual(re.findall(r"(?mi)^cache-control: *(.*?)\r?$", out), ["no-store"])
-        # a secret path looks like any other: a header would tell them apart
+        # the breadcrumb looks like any other path: a header would tell them apart
         secret = re.search(r"mir4ge_trap [^/\n]*(/[^ ;\"\n]+)", self.site.compose(
-            "exec", "-T", self.site.service, "cat", "/etc/nginx/mir4ge/local/secret-traps.conf"))[1]
+            "exec", "-T", self.site.service, "cat", "/etc/nginx/mir4ge/local/breadcrumbs.conf"))[1]
         heads = []
         for path in ("/", secret, "/nothing/there"):
             out = self.site.get(31, path, "-D", "-", "-o", "/dev/null")[1]
