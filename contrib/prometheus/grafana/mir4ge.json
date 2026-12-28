@@ -647,7 +647,7 @@
       "id": 9,
       "type": "stat",
       "title": "Refused",
-      "description": "Requests of banned addresses, and those whose signature or User-Agent started a ban. Requests, not clients and not attacks stopped. Dry run refuses nobody.",
+      "description": "Requests of banned addresses, those whose signature or User-Agent started a ban, and those refused for what they carried, without a ban. Requests, not clients and not attacks stopped. Dry run refuses nobody.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

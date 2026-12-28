@@ -78,8 +78,8 @@ In `conf.d/site.conf` write `block-docker` in place of `detect`, and
 docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload
 ```
 
-Everybody starts without points. Whoever asks for `/.env` now still gets the decoy,
-and after that its address gets 403 for ten minutes. If that was you, `docker compose restart
+Everybody starts without points. Whoever asks for `/.env` and then for `/.git/config` still gets
+both decoys, and after that its address gets 403 for ten minutes. If that was you, `docker compose restart
 nginx` forgets all bans. From this machine itself you will not be banned: Docker
 shows your requests as its own.
 

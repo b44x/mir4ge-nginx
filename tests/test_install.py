@@ -120,7 +120,9 @@ class Install(unittest.TestCase):
     def test_3_block_and_back_in(self):
         sh("sed -i 's#mir4ge/detect.conf#mir4ge/block.conf#' /etc/nginx/sites-available/*")
         reload()
-        self.assertEqual((get("/.env", 3), get("/", 3), get("/", 4)), ("200", "403", "200"))
+        # one trap is a mistake, two are a scan
+        self.assertEqual([get(path, 3) for path in ("/.git/config", "/", "/.env", "/")], ["200", "200", "200", "403"])
+        self.assertEqual(get("/", 4), "200")
         command = blocks("TROUBLESHOOTING.md", "Somebody cannot get in")[0].replace("192.0.2.7", "127.0.0.3")
         self.assertRegex(sh(command), r'banned=yes rule="/\.env"')
         sh("sed -i 's#mir4ge_allow .*#& mir4ge_allow 127.0.0.3;#' /etc/nginx/sites-available/one")
@@ -233,7 +235,7 @@ server { listen 127.0.0.1:9000; location / { return 200 "app:$http_x_kind"; } }
         sh(blocks("TROUBLESHOOTING.md", "Take mir4ge out")[2])
         sh("nginx -s stop; sleep 1; nginx")
         self.assertEqual(answers(44), before)
-        self.assertEqual((get("/.env", 45, "shop"), get("/", 45, "shop")), ("200", "403"))
+        self.assertEqual([get(path, 45, "shop") for path in ("/.git/config", "/.env", "/")], ["200", "200", "403"])
 
     def test_5c_a_new_module_and_back(self):
         """UPGRADING.md: whatever fails, the module that worked is still there,

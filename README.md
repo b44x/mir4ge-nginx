@@ -160,10 +160,15 @@ To watch it in Grafana, with alerts, see
 | | `detect.conf` | `block.conf` |
 |---|---|---|
 | decoys: `/.env`, `/.git/config`, `/.git/HEAD` | served by nginx | served by nginx |
-| a client that hits a trap | gets the decoy, or what your site has there, and goes on as before | gets the decoy or a 404, then 403 for ten minutes |
-| a scanner's User-Agent | goes on as before | gets 403 at once, for ten minutes |
-| your site | sees every request but those for the decoys | sees no hit on a trap and nothing from banned clients |
-| the rule that was hit | in the log | in the log up to the start of the ban; the refusals after it name none |
+| a client that hits a trap | gets the decoy, or what your site has there, and goes on as before | gets the decoy or a 404: 10 points |
+| a clear attack payload: Log4Shell, `/etc/passwd`... | goes on as before | this request gets 403: 10 points |
+| a scanner's User-Agent | goes on as before | goes on: 10 points |
+| what may be a search for code: `<script`, `union select`... | goes on as before | goes on: 5 points |
+| the same rule again | noted | 1 point |
+| 20 points in ten minutes | nobody is banned | 403 for ten minutes, for everybody behind that address |
+| the path or a secret from the decoy | noted | banned at once |
+| your site | sees every request but those for the decoys | sees no hit on a trap, no clear payload and nothing from banned clients |
+| the rule that was hit | in the log | in the log up to the start of the ban; what is refused after it names none |
 | missing pages | logged when they come in bursts | not counted |
 
 Begin with `detect`. **mir4ge bans nobody in that mode**, however many points
@@ -174,6 +179,7 @@ fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for n
 Let such a program act only where both are true: `$mir4ge_status` is `trap` or `ban`, **and**
 `$mir4ge_ban_state` is `new`. Neither will do alone. `ban` is also the status of every refusal
 after the first, and `new` can stand beside `dry_trap` in `detect`. `scored` is written in both modes.
+`refused` is no reason to ban: a link somebody sent can make a visitor's browser ask for that.
 
 **It hides nothing you really have.** Is there an `/api/.env` or a `backup.sql` in
 your site, nginx hands it out in `detect`, as it did before. Look for such files
@@ -190,9 +196,10 @@ grep -hE 'mir4ge: (trap|ua|sig) ' /var/log/nginx/error.log
 zgrep -hE 'mir4ge: (trap|ua|sig) ' /var/log/nginx/*error.log*     # older ones too
 ```
 
-A site with an `error_log` of its own has them there. In `block`, each of these
-lines counts its `score`, and 10 points ban the address. Is there somebody in
-them who only used your site? [Keeping visitors in](#keeping-visitors-in) says
+A site with an `error_log` of its own has them there. In `block`, the first line of
+an address for each rule counts in full, 10 points or 5, the next ones for the same rule
+1 point, and 20 ban the address. Those with `sig` and the rule `rce`, `ssti` or `lfi-ssrf`
+would have been refused. Is there somebody in them who only used your site? [Keeping visitors in](#keeping-visitors-in) says
 what to do. Then write `block` in place of `detect`, `nginx -t` and reload. What
 `detect` noted does not count there: everybody starts without points, except
 who was banned in `block` less than ten minutes ago.
@@ -210,7 +217,7 @@ the others open:
 
 ```nginx
 # in http
-mir4ge_zone zone=customer1:5m threshold=10 ban=5m window=10m;
+mir4ge_zone zone=customer1:5m threshold=20 ban=5m window=10m repeat=1;
 
 # in that server, in place of detect.conf or block.conf
 mir4ge zone=customer1;
@@ -250,7 +257,8 @@ server level rewrites cannot hide it.
 ### mir4ge_zone
 
 ```
-mir4ge_zone zone=name:size [threshold=N] [ban=time] [window=time] [ipv6_prefix=N];
+mir4ge_zone zone=name:size [threshold=N] [ban=time] [window=time] [ipv6_prefix=N]
+            [repeat=N];
 context: http
 ```
 
@@ -270,6 +278,21 @@ Those that are over go; if none of the 64 is, the one of them that ends first go
 though it is still active. So in a zone full of bans a single 404 can end a ban
 early, even while a ban that is over is still in it. Nobody is banned wrongly by
 that, a scanner only comes back sooner. Size the zone for your traffic.
+
+**`repeat=N`** (1 to 1000): a rule that this client has hit before counts N points at most.
+Without it, each hit counts in full. A page that shows `/.git/logo.png` as a picture makes
+a visitor's browser ask again and again; that says no more than the first time.
+
+- The rule counts, not the address asked for: with the trap `/.git`, `/.git/index` after
+  `/.git/config` is the same rule. It is the same rule on every site that uses the zone.
+- mir4ge remembers the last three rules of a client, until its points are forgotten: when
+  it hit nothing for `window`, and after a ban. A fourth one pushes out the oldest, which then
+  counts in full again.
+- Canaries and bursts of 404s always count in full. A dry run has a memory of its own.
+- A change needs only a reload. What was remembered stays: with `repeat` taken out all hits count
+  in full, and put back within the window, the rules from before are still known.
+- Rules are told apart by a 32-bit checksum. Should two of yours have the same, which is
+  very unlikely, the second one counts as a repeat: a ban comes later, never sooner.
 
 Scores and bans survive `nginx -s reload`.
 **Changing `ipv6_prefix` needs a restart**, or a new name for the zone: the old bans
@@ -324,7 +347,7 @@ A case-insensitive regular expression for the User-Agent header (its first
 ### mir4ge_sig
 
 ```
-mir4ge_sig regex [in=uri,args,headers] [score=N] [name=name];
+mir4ge_sig regex [in=uri,args,headers] [score=N] [name=name] [refuse];
 context: http, server, location
 ```
 
@@ -349,8 +372,14 @@ test them with long input. Without it one with `.*` in the middle took a third o
 second for a single long request in a local test, and other visitors wait. The JIT
 helps with many patterns, not with all.
 
-The first matching rule counts. A request whose signature gets its client
-banned is refused, unless in a dry run. `name` (letters, digits, `.`, `_`, `-`, up
+With `refuse`, a request that matches gets 403 and does not reach your application, not
+through its error page either. That is this request only: its points count, and the address is
+banned when they reach the threshold, not before. So a link somebody else wrote closes nothing
+for the visitor who follows it. `$mir4ge_status` says `refused`. It is a 403 with every
+`mir4ge_action`, a trap keeps its own answer, and a dry run refuses nothing.
+
+The first matching rule counts, or the first with `refuse` if there is one. A request
+whose signature gets its client banned is refused, unless in a dry run. `name` (letters, digits, `.`, `_`, `-`, up
 to 32) is shown in logs instead of the pattern; `mir4ge_ua` takes it too.
 Request bodies are not inspected: that is a WAF's job.
 
@@ -527,10 +556,11 @@ of `local/canaries.conf` included. Include that file again there:
 
 ## Variables
 
-- `$mir4ge_status`: `pass`, `allow`, `scored`, `trap`, `ban`, `dry_trap`,
+- `$mir4ge_status`: `pass`, `allow`, `scored`, `refused`, `trap`, `ban`, `dry_trap`,
   `dry_ban`, or `-` in logs when the module did not look at the request.
-  `trap` and `ban` are enforcement, `dry_trap` and `dry_ban` a dry run. `scored`
-  can be either: a signature or a User-Agent that started no ban. `ban` is the
+  `trap`, `ban` and `refused` are enforcement, `dry_trap` and `dry_ban` a dry run. `scored`
+  can be either: a signature or a User-Agent that started no ban. `refused` is a signature
+  with `refuse` that started none: that request got 403, the client goes on. `ban` is the
   request that started one and every refusal after it: `$mir4ge_ban_state` tells them apart.
 - `$mir4ge_score`: the client's score after this request.
 - `$mir4ge_rule`: what scored this request, such as `trap:/.env`,
@@ -612,6 +642,7 @@ was in its query string.
 | `rules/traps-common.conf` | every site: secrets, VCS, backups, logs, traversal |
 | `rules/traps-appliances.conf` | every site: router, camera and VPN gateway probes |
 | `rules/scanners-ua.conf` | every site: sqlmap, nikto, nuclei, ffuf, zgrab... |
+| `rules/sigs-block.conf` | the same patterns for `detect.conf` and `block.conf`: the clear ones refuse the request |
 | `rules/sigs-common.conf` | every site: Log4Shell, Shellshock, SSTI, SQLi, XSS probes... (dry run first where visitors search for code) |
 | `rules/traps-wordpress.conf` | sites that do **not** run WordPress |
 | `rules/traps-php.conf` | sites that do **not** run PHP |
@@ -767,7 +798,7 @@ address did. What is on depends on how you set it up:
 
 | | the module alone | `server.conf`, the Docker image | `block.conf` |
 |---|---|---|---|
-| ban | `ban=1h`, `threshold=10` | the same | `ban=10m`, `threshold=10` |
+| ban | `ban=1h`, `threshold=10` | the same | `ban=10m`, `threshold=20`, `repeat=1` |
 | banned clients get | 403 (`deny`) | the tarpit | 403 |
 | 404 counter | off | `mir4ge_notfound 50/10s score=5` | off |
 | traps, User-Agent rules, signatures | those you include | the shipped packs, and `mir4ge-init`'s secret traps and canaries | the same |
@@ -810,7 +841,7 @@ for `server.conf`. With Docker, where these files are in the image, make
 [a mode of your own](https://github.com/b44x/mir4ge-nginx#detect-then-block) in your `conf.d` instead:
 
 ```nginx
-mir4ge_zone zone=mine:10m threshold=10 ban=5m window=10m;
+mir4ge_zone zone=mine:10m threshold=20 ban=5m window=10m repeat=1;
 ```
 
 Scanners get it back sooner too. After each ban, a scanner that is still
@@ -821,8 +852,8 @@ something. After a reload, bans that had started keep their old end.
 
 **Files you offer yourself.** Some sites really have a trap's name at the top:
 `/docker-compose.yml` or `/Dockerfile` to download, `/composer.json`, `/backup.zip`,
-a page called `/shell` or `/vpns/`, a WebDAV share that begins at `/`. Whoever fetches it is noted, or banned in
-`block`. `detect` shows this before anybody is refused. Then turn mir4ge off for
+a page called `/shell` or `/vpns/`, a WebDAV share that begins at `/`. Whoever fetches it is noted, and gets
+a 404 in `block`. `detect` shows this before anybody is refused. Then turn mir4ge off for
 that one path: `location = /docker-compose.yml { mir4ge off; }`.
 
 **Missing files of your own**, such as old galleries or images users deleted,

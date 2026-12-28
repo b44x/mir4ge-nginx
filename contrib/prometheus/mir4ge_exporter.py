@@ -25,8 +25,8 @@ mir4ge_exporter_detections_verified is 0.  Bursts of 404s are only ever in the
 error log.
 
 Mode of a line (label mode: enforce, dry, unknown), in order:
-  1. its status when that settles it: dry_trap and dry_ban are dry, trap and
-     ban are enforcement (nothing overrides them);
+  1. its status when that settles it: dry_trap and dry_ban are dry, trap, ban
+     and refused are enforcement (nothing overrides them);
   2. for pass, allow and scored, which both modes write: a mode field of the
      line (--field mode=..., values enforce/off or dry/dry_run/observe/on),
      else the mode declared for the site (--mode site=...);
@@ -59,7 +59,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-EVENTS = {"pass", "allow", "scored", "trap", "ban", "dry_trap", "dry_ban"}
+EVENTS = {"pass", "allow", "scored", "refused", "trap", "ban", "dry_trap", "dry_ban"}
 SITE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 MODES = ("enforce", "dry", "unknown")
 MECHANISMS = ("trap", "ua", "sig", "notfound")
@@ -67,7 +67,8 @@ VERIFIABLE = ("trap", "ua", "sig")     # in the access log, too
 OUTCOMES = ("403", "444", "499", "other")
 MODE_VALUES = {"enforce": "enforce", "off": "enforce",
                "dry": "dry", "dry_run": "dry", "observe": "dry", "on": "dry"}
-STATUS_MODE = {"dry_trap": "dry", "dry_ban": "dry", "trap": "enforce", "ban": "enforce"}
+STATUS_MODE = {"dry_trap": "dry", "dry_ban": "dry", "trap": "enforce", "ban": "enforce",
+               "refused": "enforce"}
 LEVELS = ("debug", "info", "notice", "warn", "error", "crit", "alert", "emerg")
 COMPLETE_LEVELS = {"debug", "info", "notice", "warn"}
 LEVEL_RE = re.compile(rb"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[([a-z]+)\] ")
@@ -101,7 +102,7 @@ C, G = "counter", "gauge"
 # name: (type, saved with the log positions, help).  Saved counters are shown
 # as last saved; the rest describe this process and are shown at once.
 METRICS = {
-    "mir4ge_refusals_total": (C, True, "Requests mir4ge refused in enforcement, by logged HTTP status."),
+    "mir4ge_refusals_total": (C, True, "Requests mir4ge refused in enforcement, of banned clients or for what they carried (event refused), by logged HTTP status."),
     "mir4ge_ban_starts_observed_total": (C, True, "Bans seen to start; in dry mode, bans that would have started."),
     "mir4ge_events_total": (C, True, "Access log lines with a mir4ge status, by status and mode."),
     "mir4ge_canary_matches_total": (C, True, "Requests in which a canary signature matched."),
@@ -614,7 +615,7 @@ def parse_access(site, line, fields, count, declared=None, live=None, detect=Fal
             count("mir4ge_detections_total", {
                 "site": site, "mode": mode,
                 "mechanism": mechanism, "ban_started": "yes" if ban == "new" else "no"})
-        elif live and (ban == "new" or ev in ("trap", "dry_trap", "scored")):
+        elif live and (ban == "new" or ev in ("trap", "dry_trap", "scored", "refused")):
             live.inc("mir4ge_exporter_events_without_mechanism_total", {"site": site})
     if str(rec.get(fields["canary"], "")) == "1":
         count("mir4ge_canary_matches_total", {"site": site, "mode": mode})
@@ -623,7 +624,7 @@ def parse_access(site, line, fields, count, declared=None, live=None, detect=Fal
             count("mir4ge_exporter_events_without_time_total", {"site": site})
         elif live:
             live.raise_to("mir4ge_canary_last_seen_timestamp_seconds", {"site": site, "mode": mode}, at)
-    if ev == "ban":
+    if ev in ("ban", "refused"):
         st = str(rec.get(fields["status"], ""))
         outcome = st if st in ("403", "444", "499") else "other"
         count("mir4ge_refusals_total", {"site": site, "outcome": outcome})

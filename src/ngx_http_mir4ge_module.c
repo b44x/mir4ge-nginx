@@ -41,6 +41,10 @@
 /* A 404 key appends the mode and three normalized rule parameters. */
 #define NGX_HTTP_MIR4GE_BUCKET_LEN     (NGX_HTTP_MIR4GE_KEY_LEN + 1          \
                                         + 3 * sizeof(uint32_t))
+#define NGX_HTTP_MIR4GE_SEEN           3
+#define NGX_HTTP_MIR4GE_HITS           3    /* a trap, a ua, a sig */
+#define NGX_HTTP_MIR4GE_KIND_UA        100  /* beside the types of traps */
+#define NGX_HTTP_MIR4GE_KIND_SIG       101
 #define NGX_HTTP_MIR4GE_SCORE_MAX      1000
 #define NGX_HTTP_MIR4GE_THRESHOLD_MAX  100000
 #define NGX_HTTP_MIR4GE_TIME_MAX       (30 * 24 * 60 * 60)
@@ -106,6 +110,7 @@
 #define NGX_HTTP_MIR4GE_ST_BAN         5
 #define NGX_HTTP_MIR4GE_ST_DRY_TRAP    6
 #define NGX_HTTP_MIR4GE_ST_DRY_BAN     7
+#define NGX_HTTP_MIR4GE_ST_REFUSED     8
 
 /* whether a signature named "canary" matched, as $mir4ge_canary_hit */
 #define NGX_HTTP_MIR4GE_CANARY_NONE    0      /* "-": none looked at */
@@ -126,9 +131,19 @@ typedef struct {
     time_t                       last;
     time_t                       ban_until;
     ngx_uint_t                   score;
-    ngx_msec_t                   nf_last;     /* last 404, for the bucket */
-    uint32_t                     nf_excess;   /* 404 bucket, 1/1000 units */
-    uint32_t                     nf_period;   /* bucket lifetime in ms */
+    union {                                   /* "period" says which */
+        struct {
+            uint32_t             period;      /* a 404 bucket: its lifetime
+                                                 in ms, never 0 */
+            uint32_t             excess;      /* 1/1000 units */
+            ngx_msec_t           last;        /* last 404 */
+        } nf;
+        struct {
+            uint32_t             period;      /* a score: 0 */
+            uint32_t             rules[NGX_HTTP_MIR4GE_SEEN];
+                                              /* the last ones hit */
+        } seen;
+    } u;
     u_char                       len;
     u_char                       addr[NGX_HTTP_MIR4GE_BUCKET_LEN];
 } ngx_http_mir4ge_node_t;
@@ -151,6 +166,8 @@ typedef struct {
     time_t                       ban_time;
     time_t                       window;
     ngx_uint_t                   ipv6_prefix;
+    ngx_uint_t                   repeat;      /* points for the same rule
+                                                 again, 0: all of them */
 } ngx_http_mir4ge_zone_t;
 
 
@@ -184,6 +201,7 @@ typedef struct {
     ngx_uint_t                   score;
     ngx_uint_t                   in;
     ngx_uint_t                   canary;      /* named "canary" */
+    ngx_uint_t                   refuse;      /* 403 for this request */
 #if (NGX_PCRE)
     ngx_regex_t                 *regex;
 #endif
@@ -226,10 +244,17 @@ typedef struct {
 
 
 typedef struct {
+    uint32_t                     rule;        /* 0: none */
+    ngx_uint_t                   score;
+} ngx_http_mir4ge_hit_t;
+
+
+typedef struct {
     ngx_str_t                    uri;         /* URI before any rewrite */
     ngx_str_t                    args;        /* and its query string */
     ngx_uint_t                   status;
     ngx_uint_t                   score;
+    ngx_http_mir4ge_hit_t        hits[NGX_HTTP_MIR4GE_HITS];
     ngx_http_mir4ge_loc_conf_t  *lcf;         /* where it was judged */
     const char                  *event;       /* what matched, for */
     ngx_str_t                   *rule;        /* $mir4ge_rule */
@@ -296,8 +321,8 @@ static ngx_http_mir4ge_node_t *ngx_http_mir4ge_create(
 static void ngx_http_mir4ge_refresh(ngx_http_mir4ge_zone_t *zone,
     ngx_http_mir4ge_node_t *mn, time_t now);
 static ngx_int_t ngx_http_mir4ge_add(ngx_http_mir4ge_zone_t *zone,
-    ngx_http_mir4ge_node_t *mn, ngx_uint_t delta, time_t now,
-    ngx_uint_t *score);
+    ngx_http_mir4ge_node_t *mn, ngx_uint_t delta, ngx_http_mir4ge_hit_t *hits,
+    time_t now, ngx_uint_t *score);
 static void ngx_http_mir4ge_expire(ngx_http_mir4ge_zone_t *zone, time_t now,
     ngx_uint_t force);
 static void ngx_http_mir4ge_free(ngx_http_mir4ge_zone_t *zone,
@@ -399,7 +424,7 @@ static ngx_command_t  ngx_http_mir4ge_commands[] = {
       NULL },
 
     { ngx_string("mir4ge_sig"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1234,
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
       ngx_http_mir4ge_sig,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -524,7 +549,8 @@ static ngx_str_t  ngx_http_mir4ge_status_text[] = {
     ngx_string("trap"),
     ngx_string("ban"),
     ngx_string("dry_trap"),
-    ngx_string("dry_ban")
+    ngx_string("dry_ban"),
+    ngx_string("refused")
 };
 
 
@@ -571,6 +597,82 @@ ngx_http_mir4ge_post_read_handler(ngx_http_request_t *r)
 }
 
 
+/*
+ * The same rule in every server, after a reload and for the workers of before
+ * it, whatever its place in the configuration: what it says, not a number.
+ */
+
+static uint32_t
+ngx_http_mir4ge_rule_id(ngx_str_t *pattern, ngx_uint_t kind)
+{
+    u_char    k;
+    uint32_t  id;
+
+    k = (u_char) kind;
+
+    ngx_crc32_init(id);
+    ngx_crc32_update(&id, pattern->data, pattern->len);
+    ngx_crc32_update(&id, &k, 1);
+    ngx_crc32_final(id);
+
+    return id ? id : 1;
+}
+
+
+/*
+ * The points of a request: those of each rule, or "repeat" for a rule the
+ * client hit before.  Then puts the rules in front of the last few, which are
+ * kept.  All are looked up first, or the new ones would push out one that is
+ * hit again by the same request.
+ */
+
+static ngx_uint_t
+ngx_http_mir4ge_points(uint32_t *seen, ngx_http_mir4ge_hit_t *hits,
+    ngx_uint_t repeat)
+{
+    ngx_uint_t  i, k, points;
+
+    points = 0;
+
+    for (k = 0; k < NGX_HTTP_MIR4GE_HITS; k++) {
+
+        if (hits[k].rule == 0) {
+            continue;
+        }
+
+        for (i = 0; i < NGX_HTTP_MIR4GE_SEEN; i++) {
+            if (seen[i] == hits[k].rule) {
+                break;
+            }
+        }
+
+        points += i == NGX_HTTP_MIR4GE_SEEN ? hits[k].score
+                                            : ngx_min(hits[k].score, repeat);
+    }
+
+    for (k = 0; k < NGX_HTTP_MIR4GE_HITS; k++) {
+
+        if (hits[k].rule == 0) {
+            continue;
+        }
+
+        for (i = 0; i < NGX_HTTP_MIR4GE_SEEN - 1; i++) {
+            if (seen[i] == hits[k].rule) {
+                break;
+            }
+        }
+
+        for ( /* void */ ; i > 0; i--) {
+            seen[i] = seen[i - 1];
+        }
+
+        seen[0] = hits[k].rule;
+    }
+
+    return points;
+}
+
+
 static ngx_int_t
 ngx_http_mir4ge_handler(ngx_http_request_t *r)
 {
@@ -579,7 +681,7 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
     time_t                       now;
     ngx_int_t                    rc;
     ngx_str_t                   *rule;
-    ngx_uint_t                   delta, score, banned;
+    ngx_uint_t                   delta, score, banned, refuse;
     const char                  *event;
     ngx_http_mir4ge_ua_t        *ua;
     ngx_http_mir4ge_sig_t       *sig, *canary;
@@ -745,6 +847,30 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
             + (sig ? sig->score : 0)
             + ((canary && canary != sig) ? canary->score : 0);
 
+    refuse = (sig && sig->refuse);
+
+    if (zone->repeat && !canary) {
+        /* with a canary all points count, however often it comes */
+
+        if (trap) {
+            ctx->hits[0].rule = ngx_http_mir4ge_rule_id(&trap->pattern,
+                                                        trap->type);
+            ctx->hits[0].score = trap->score;
+        }
+
+        if (ua) {
+            ctx->hits[1].rule = ngx_http_mir4ge_rule_id(&ua->pattern,
+                                                   NGX_HTTP_MIR4GE_KIND_UA);
+            ctx->hits[1].score = ua->score;
+        }
+
+        if (sig) {
+            ctx->hits[2].rule = ngx_http_mir4ge_rule_id(&sig->pattern,
+                                                   NGX_HTTP_MIR4GE_KIND_SIG);
+            ctx->hits[2].score = sig->score;
+        }
+    }
+
     if (canary) {
         sig = canary;
     }
@@ -822,12 +948,12 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
         /*
          * A trap answers like a missing page, through the site's error
-         * page.  But a payload that got its sender banned never reaches
-         * the application, trap or not: neither through its error page,
-         * nor in stealth mode.
+         * page.  But a payload that got its sender banned, or one of a
+         * signature with "refuse", never reaches the application, trap or
+         * not: neither through its error page, nor in stealth mode.
          */
 
-        if (banned && sig) {
+        if ((banned && sig) || refuse) {
             ctx->refuse = NGX_HTTP_NOT_FOUND;
         }
 
@@ -886,6 +1012,14 @@ ngx_http_mir4ge_handler(ngx_http_request_t *r)
 
     if (!banned) {
         ctx->status = NGX_HTTP_MIR4GE_ST_SCORED;
+
+        if (refuse && !lcf->dry_run) {
+            ctx->status = NGX_HTTP_MIR4GE_ST_REFUSED;
+            /* this request, not the client: nor through an error page */
+            ctx->refuse = NGX_HTTP_FORBIDDEN;
+            return ngx_http_mir4ge_forbidden(r);
+        }
+
         return NGX_DECLINED;
     }
 
@@ -1204,6 +1338,7 @@ ngx_http_mir4ge_log_handler(ngx_http_request_t *r)
 
     case NGX_HTTP_MIR4GE_ST_PASS:
     case NGX_HTTP_MIR4GE_ST_SCORED:
+    case NGX_HTTP_MIR4GE_ST_REFUSED:
     case NGX_HTTP_MIR4GE_ST_TRAP:
     case NGX_HTTP_MIR4GE_ST_DRY_TRAP:
         break;
@@ -1520,10 +1655,12 @@ ngx_http_mir4ge_match_ua(ngx_http_request_t *r, ngx_array_t *uas)
  * match per request.
  *
  * Returns the first signature, in configuration order, that matches.
- * Signatures named "canary" are still looked at after that first match
- * (the others are not): *hit is the first canary that matched, if any,
- * and *canary says whether one matched or was looked for.  Each signature
- * runs at most once per input.
+ * Signatures named "canary" are still looked at after that first match:
+ * *hit is the first canary that matched, if any, and *canary says whether
+ * one matched or was looked for.  So are those with "refuse", until one
+ * matches, which then counts in place of the first: a harmless match in
+ * front must not let a payload through.  The others are not.  Each
+ * signature runs at most once per input.
  */
 
 static ngx_http_mir4ge_sig_t *
@@ -1554,11 +1691,13 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
     for (i = 0; i < sigs->nelts; i++) {
 
         if (sig[i].canary) {
-            if (*canary == NGX_HTTP_MIR4GE_CANARY_NONE) {
-                *canary = NGX_HTTP_MIR4GE_CANARY_MISS;
+            if (*hit) {
+                continue;
             }
 
-        } else if (first) {
+            *canary = NGX_HTTP_MIR4GE_CANARY_MISS;
+
+        } else if (first && (first->refuse || !sig[i].refuse)) {
             continue;
         }
 
@@ -1568,15 +1707,17 @@ ngx_http_mir4ge_match_sig(ngx_http_request_t *r, ngx_array_t *sigs,
             continue;
         }
 
-        if (first == NULL) {
+        if (first == NULL || (sig[i].refuse && !first->refuse)) {
             first = &sig[i];
         }
 
         if (sig[i].canary) {
-            *canary = NGX_HTTP_MIR4GE_CANARY_HIT;
             *hit = &sig[i];
-            break;
         }
+    }
+
+    if (*hit) {
+        *canary = NGX_HTTP_MIR4GE_CANARY_HIT;
     }
 
     return first;
@@ -1929,7 +2070,7 @@ ngx_http_mir4ge_lookup(ngx_http_mir4ge_zone_t *zone,
         return NGX_HTTP_MIR4GE_CLEAN;
     }
 
-    return ngx_http_mir4ge_add(zone, mn, delta, now, score);
+    return ngx_http_mir4ge_add(zone, mn, delta, ctx->hits, now, score);
 }
 
 
@@ -1958,28 +2099,29 @@ ngx_http_mir4ge_notfound(ngx_http_mir4ge_zone_t *zone,
             return NGX_ERROR;
         }
 
-        mn->nf_period = (uint32_t) lcf->notfound_t;
-        mn->nf_last = ms;
-        mn->nf_excess = 1000;
+        mn->u.nf.period = (uint32_t) lcf->notfound_t;
+        mn->u.nf.last = ms;
+        mn->u.nf.excess = 1000;
         return NGX_HTTP_MIR4GE_CLEAN;
     }
 
     /* Worker clocks may differ slightly. Never move the bucket back. */
-    elapsed = (ngx_msec_int_t) (ms - mn->nf_last);
+    elapsed = (ngx_msec_int_t) (ms - mn->u.nf.last);
     if (elapsed < 0) {
         elapsed = 0;
     } else {
-        mn->nf_last = ms;
+        mn->u.nf.last = ms;
     }
 
     capacity = (uint64_t) lcf->notfound_n * 1000;
-    leak = ngx_min((uint64_t) elapsed, mn->nf_period) * capacity / mn->nf_period;
-    excess = mn->nf_excess > leak ? mn->nf_excess - leak : 0;
+    leak = ngx_min((uint64_t) elapsed, mn->u.nf.period) * capacity
+           / mn->u.nf.period;
+    excess = mn->u.nf.excess > leak ? mn->u.nf.excess - leak : 0;
     excess += 1000;
 
     if (excess <= capacity) {
         /* Configuration caps capacity at 100000 * 1000. */
-        mn->nf_excess = (uint32_t) excess;
+        mn->u.nf.excess = (uint32_t) excess;
         ngx_queue_remove(&mn->queue);
         ngx_queue_insert_head(&zone->sh->queue, &mn->queue);
         return NGX_HTTP_MIR4GE_CLEAN;
@@ -1987,6 +2129,7 @@ ngx_http_mir4ge_notfound(ngx_http_mir4ge_zone_t *zone,
 
     /* Release the empty bucket before allocating a score in a full zone. */
     ngx_http_mir4ge_free(zone, mn);
+    ngx_memzero(ctx->hits, sizeof(ctx->hits));
     return ngx_http_mir4ge_lookup(zone, ctx, lcf->notfound_score, now, score);
 }
 
@@ -2074,6 +2217,7 @@ ngx_http_mir4ge_refresh(ngx_http_mir4ge_zone_t *zone,
     if (mn->ban_until || now - mn->last >= zone->window) {
         mn->ban_until = 0;
         mn->score = 0;
+        ngx_memzero(mn->u.seen.rules, sizeof(mn->u.seen.rules));
         mn->last = now;
 
         ngx_queue_remove(&mn->queue);
@@ -2084,9 +2228,16 @@ ngx_http_mir4ge_refresh(ngx_http_mir4ge_zone_t *zone,
 
 static ngx_int_t
 ngx_http_mir4ge_add(ngx_http_mir4ge_zone_t *zone, ngx_http_mir4ge_node_t *mn,
-    ngx_uint_t delta, time_t now, ngx_uint_t *score)
+    ngx_uint_t delta, ngx_http_mir4ge_hit_t *hits, time_t now,
+    ngx_uint_t *score)
 {
     ngx_http_mir4ge_refresh(zone, mn, now);
+
+    /* the same thing again, such as a picture on a page: no new evidence */
+
+    if (zone->repeat && (hits[0].rule || hits[1].rule || hits[2].rule)) {
+        delta = ngx_http_mir4ge_points(mn->u.seen.rules, hits, zone->repeat);
+    }
 
     ngx_queue_remove(&mn->queue);
 
@@ -2140,9 +2291,9 @@ ngx_http_mir4ge_expire(ngx_http_mir4ge_zone_t *zone, time_t now,
 
         if (!force) {
 
-            if (mn->nf_period) {
-                if ((ngx_msec_int_t) (ngx_current_msec - mn->nf_last)
-                    < (ngx_msec_int_t) mn->nf_period)
+            if (mn->u.nf.period) {
+                if ((ngx_msec_int_t) (ngx_current_msec - mn->u.nf.last)
+                    < (ngx_msec_int_t) mn->u.nf.period)
                 {
                     break;
                 }
@@ -2770,6 +2921,21 @@ ngx_http_mir4ge_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             continue;
         }
 
+        if (ngx_strncmp(value[i].data, "repeat=", 7) == 0) {
+
+            n = ngx_atoi(value[i].data + 7, value[i].len - 7);
+
+            if (n == NGX_ERROR || n < 1 || n > 1000) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "invalid repeat \"%V\", it must be "
+                                   "between 1 and 1000", &value[i]);
+                return NGX_CONF_ERROR;
+            }
+
+            zone->repeat = (ngx_uint_t) n;
+            continue;
+        }
+
         if (ngx_strncmp(value[i].data, "ipv6_prefix=", 12) == 0) {
 
             n = ngx_atoi(value[i].data + 12, value[i].len - 12);
@@ -3202,6 +3368,11 @@ ngx_http_mir4ge_sig(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             }
 
             sig->score = (ngx_uint_t) score;
+            continue;
+        }
+
+        if (ngx_strcmp(value[i].data, "refuse") == 0) {
+            sig->refuse = 1;
             continue;
         }
 

@@ -35,6 +35,8 @@ import uuid
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UA = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 SECRET = "REAL-SECRET-DO-NOT-SERVE"
+# two rules: "block" bans at the second, however often the first is hit
+PROBES = ("/.git/index", "/.env")
 DECOYS = ("/.env", "/.git/config", "/%2eenv", "//.env", "/x/../.env")
 
 
@@ -224,6 +226,9 @@ class Example:
         self.assertEqual(self.site.get(11, "/")[0], 200)
         status, body = self.site.get(12, "/.env")
         self.assertEqual((status, body), (200, self.site.decoy()))
+        self.site.get(12, "/.env")
+        self.assertEqual(self.site.get(12, "/")[0], 200)                 # one rule, one mistake
+        self.site.get(12, "/.git/index")
         self.assertEqual(self.site.get(12, "/")[0], 403)
         self.assertTrue(self.site.log(r"mir4ge: trap key=127\.0\.0\.12 .*banned=yes rule="))
         self.pages(11)                       # the others get in
@@ -261,7 +266,8 @@ class Example:
         self.site.ready()
         self.assertEqual(self.site.decoy(), decoy)
         self.pages(12)                       # bans are in memory only
-        self.site.get(14, "/.env")
+        for path in PROBES:
+            self.site.get(14, path)
         self.assertEqual(self.site.get(14, "/")[0], 403)
 
     def test_7_new_containers(self):
@@ -278,7 +284,8 @@ class Example:
         self.site.up()
         self.assertEqual(self.site.decoy(), decoy)
         self.pages(15)
-        self.site.get(15, "/.env")
+        for path in PROBES:
+            self.site.get(15, path)
         self.assertEqual(self.site.get(15, "/")[0], 403)
 
     def test_8_only_this_machine(self):
@@ -410,6 +417,8 @@ class ReverseProxy(Example, unittest.TestCase):
             return re.findall(r"(?mi)^cache-control: *(.*?)\r?$", out)
         self.assertEqual(header(25, "/"), [])                # the application's own
         self.assertEqual(header(25, "/.git/x"), ["no-store"])            # a trap
+        self.assertEqual(self.site.get(25, "/")[0], 200)
+        self.site.get(25, "/.env")
         self.assertEqual(self.site.get(25, "/")[0], 403)
         self.assertEqual(header(25, "/"), ["no-store"])                  # a ban
         self.assertEqual(header(26, "/?x=%24%7Bjndi:ldap://x/%7D"), ["no-store"])
@@ -427,7 +436,8 @@ class BehindProxy(ReverseProxy):
     NAME, ENTRY = "behind-proxy", "front"
 
     def test_9_nobody_gets_somebody_else_banned(self):
-        self.site.get(22, "/.env", "-H", "X-Forwarded-For: 127.0.0.23")
+        for path in PROBES:
+            self.site.get(22, path, "-H", "X-Forwarded-For: 127.0.0.23")
         self.assertEqual(self.site.get(22, "/")[0], 403)
         self.assertEqual(self.site.get(22, "/", "-H", "X-Forwarded-For: 127.0.0.24")[0], 403)
         self.pages(23)
@@ -500,7 +510,8 @@ networks: {outer: {ipam: {config: [{subnet: %s0/24}]}}}
     def test_1_without_the_ranges_all_are_the_cdn(self):
         """what the guide warns of, and how its command shows it"""
         self.site.block()
-        self.site.get(20, "/.git/index")
+        for path in PROBES:
+            self.site.get(20, path)
         self.assertEqual(self.site.get(21, "/")[0], 403)
         with open(os.path.join(ROOT, "examples", "README.md")) as f:
             command = re.search(r"docker compose logs --no-log-prefix nginx \| grep .*", f.read()).group(0)
@@ -517,7 +528,7 @@ networks: {outer: {ipam: {config: [{subnet: %s0/24}]}}}
         self.edit(ranges)
         self.site.compose("exec", "-T", "nginx", "nginx", "-t")
         self.fresh()
-        self.assertEqual(self.site.get(30, "/.git/index")[0], 404)
+        self.assertEqual([self.site.get(30, path)[0] for path in PROBES], [404, 200])
         self.assertEqual(self.site.get(30, "/")[0], 403)
         self.assertEqual(self.site.get(31, "/")[0], 200)
 
@@ -527,7 +538,8 @@ networks: {outer: {ipam: {config: [{subnet: %s0/24}]}}}
             with self.subTest(way=name):
                 for forged in ("127.0.0.77", "127.0.0.77, %s2" % self.outer, "%s2, 127.0.0.77" % self.outer,
                                "unknown", "127.0.0.77, x", ", ,", "2001:db8:1:2::77"):
-                    self.through(name, client, "/.git/index", "-H", "X-Forwarded-For: " + forged)
+                    for path in PROBES:
+                        self.through(name, client, path, "-H", "X-Forwarded-For: " + forged)
                 self.assertEqual(self.through(name, client, "/"), 403)
                 self.assertEqual(self.through(name, client, "/", "-H", "X-Forwarded-For: 127.0.0.78"), 403)
                 self.assertEqual(self.through(name, client + 1, "/"), 200)
@@ -536,26 +548,30 @@ networks: {outer: {ipam: {config: [{subnet: %s0/24}]}}}
 
     def test_4_from_the_addresses_of_the_cdn(self):
         """the exception the guide names"""
-        self.through("cdn", 0, "/.git/index", "-H", "X-Forwarded-For: 127.0.0.88", to="front")
+        for path in PROBES:
+            self.through("cdn", 0, path, "-H", "X-Forwarded-For: 127.0.0.88", to="front")
         self.assertEqual(self.through("cdn", 88, "/"), 403)
 
     def test_5_without_the_header(self):
         """a health check of the load balancer: it is let in, and stays in"""
-        for _ in range(3):
-            self.through("front", 0, "/.git/index", to="nginx")
+        for path in PROBES * 2:
+            self.through("front", 0, path, to="nginx")
         self.assertEqual(self.through("front", 0, "/", to="nginx"), 200)
-        self.as_front(self.outer + "2", "/.git/index")                  # nor the CDN itself
+        for path in PROBES:
+            self.as_front(self.outer + "2", path)                       # nor the CDN itself
         self.assertEqual(self.as_front(self.outer + "2", "/"), 200)
         self.assertEqual(self.site.get(50, "/")[0], 200)
 
     def test_6_ipv6(self):
         cdn = self.V6 + "7"
         self.assertEqual(self.as_front("2001:db8:1:2::5, " + cdn, "/"), 200)
-        self.as_front("2001:db8:1:2::5, " + cdn, "/.git/index")
+        for path in PROBES:
+            self.as_front("2001:db8:1:2::5, " + cdn, path)
         self.assertEqual(self.as_front("2001:db8:1:2::9, " + cdn, "/"), 403)    # the same /64
         self.assertEqual(self.as_front("2001:db8:1:2::5, %s2" % self.outer, "/"), 403)
         self.assertEqual(self.as_front("2001:db8:1:3::5, " + cdn, "/"), 200)
-        self.as_front("192.0.2.9, " + cdn, "/.git/index")
+        for path in PROBES:
+            self.as_front("192.0.2.9, " + cdn, path)
         self.assertEqual(self.as_front("192.0.2.9, %s2" % self.outer, "/"), 403)
         self.assertEqual(self.as_front("192.0.2.10, " + cdn, "/"), 200)
         self.assertFalse(self.site.log(r"key=" + self.V6, 0))
@@ -612,7 +628,7 @@ class NginxProxyManager(BehindProxy):
             self.assertIn("Host: %s\n" % host, body.replace("\r", ""))
             names[host] = re.search(r"Hostname: (\S+)", body).group(1)
         self.assertEqual(len(set(names.values())), 2, names)
-        self.assertEqual(self.site.get(46, "/.git/index")[0], 404)
+        self.assertEqual([self.site.get(46, path)[0] for path in PROBES], [404, 200])
         for self.site.host in reversed(self.HOSTS):
             self.assertEqual(self.site.get(46, "/")[0], 403)
             self.assertEqual(self.site.get(47, "/")[0], 200)
@@ -624,7 +640,8 @@ class NginxProxyManager(BehindProxy):
                                      "Host: " + self.HOSTS[0], "-H", "X-Real-IP: " + address,
                                      "http://%s3%s" % (self.site.net, path))[-3:]
         self.assertEqual(visit("2001:db8:1:2::5", "/"), "200")
-        visit("2001:db8:1:2::5", "/.git/index")
+        for path in PROBES:
+            visit("2001:db8:1:2::5", path)
         self.assertEqual(visit("2001:db8:1:2:a:b:c:d", "/"), "403")         # the same network
         self.assertEqual(visit("2001:db8:1:3::5", "/"), "200")
         self.assertEqual(visit("192.0.2.200", "/"), "200")
@@ -640,8 +657,8 @@ class NginxProxyManager(BehindProxy):
             except urllib.error.HTTPError as e:
                 e.close()
                 return e.code
-        for _ in range(3):
-            host("/.git/index")
+        for path in PROBES * 2:
+            host(path)
         self.assertEqual(host("/"), 200)
         seen = set(self.site.log(r"(?m)^(\S+) - .* mir4ge=allow "))
         self.assertEqual(seen, {self.site.net + "1"})
@@ -657,12 +674,13 @@ class NginxProxyManager(BehindProxy):
             except urllib.error.HTTPError as e:
                 e.close()
                 return e.code
-        claim("198.51.100.7", "/.git/index")
+        for path in PROBES:
+            claim("198.51.100.7", path)
         self.assertEqual(claim("198.51.100.7", "/"), 200)
         self.assertFalse(self.site.log(r"key=198\.51\.100\.7 ", 2))
         # and from a private address in the same network, with any header there is
         for header in ("X-Real-IP", "X-Forwarded-For", "X-None", "CF-Connecting-IP", "Forwarded"):
-            for path in ("/.git/index", "/"):
+            for path in PROBES + ("/",):
                 self.site.compose("exec", "-T", "mir4ge", "curl", "-s", "-o", "/dev/null", "-H", "Host: " + self.HOSTS[0],
                                   "-H", header + ": 198.51.100.9", "http://%s2%s" % (self.site.net, path))
         self.assertFalse(self.site.log(r"key=198\.51\.100\.9 ", 2))
@@ -674,7 +692,8 @@ class NginxProxyManager(BehindProxy):
         open(self.site.dir + "/npm/server_proxy.conf", "w").close()
         self.site.compose("restart", "npm")
         self.up()
-        claim("198.51.100.8", "/.git/index")
+        for path in PROBES:
+            claim("198.51.100.8", path)
         self.assertTrue(self.site.log(r"key=198\.51\.100\.8 .*banned=yes"))
         os.replace(self.site.dir + "/npm/off", self.site.dir + "/npm/server_proxy.conf")
         self.site.compose("restart", "npm")
