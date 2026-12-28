@@ -479,7 +479,8 @@ class ReverseProxy(Example, unittest.TestCase):
     def test_9_no_cache_may_keep_a_ban(self):
         def header(client, path):
             out = self.site.get(client, path, "-D", "-", "-o", "/dev/null")[1]
-            return re.findall(r"(?mi)^cache-control: *(.*?)\r?$", out)
+            # a newer module says it for a ban too: the same line twice means the same
+            return sorted(set(re.findall(r"(?mi)^cache-control: *(.*?)\r?$", out)))
         self.assertEqual(header(25, "/"), [])                # the application's own
         self.assertEqual(header(25, "/.git/x"), ["no-store"])            # a trap
         self.assertEqual(self.site.get(25, "/")[0], 200)
