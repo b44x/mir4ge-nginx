@@ -16,6 +16,7 @@ import base64
 import contextlib
 import html
 import http.cookiejar
+import ipaddress
 import json
 import os
 import random
@@ -40,6 +41,39 @@ PROBES = ("/.git/index", "/.env")
 DECOYS = ("/.env", "/.git/config", "/%2eenv", "//.env", "/x/../.env")
 
 
+class Network:
+    """A /24 for one run, from its choice to release().  Docker refuses a network
+    that overlaps another one, so none is taken that Docker has.  And some are
+    made long after they were chosen: until then a port of the loopback address,
+    one for each, tells other runs on this machine.  It is free again however the
+    run ends."""
+
+    PORTS, NUMBERS = 21000, range(1, 255)
+
+    def __init__(self, prefix):
+        ids = subprocess.run(["docker", "network", "ls", "-q"], capture_output=True, text=True, check=True).stdout.split()
+        # one of them may be gone by now: that is no error
+        there = [ipaddress.ip_network(n) for n in subprocess.run(
+            ["docker", "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids],
+            capture_output=True, text=True).stdout.split()]
+        for n in random.sample(self.NUMBERS, len(self.NUMBERS)):
+            net = ipaddress.ip_network("%s.%d.0/24" % (prefix, n))
+            if any(net.version == t.version and net.overlaps(t) for t in there):
+                continue
+            self.held = socket.socket()
+            try:
+                self.held.bind(("127.0.0.1", self.PORTS + n))
+            except OSError:
+                self.held.close()
+                continue
+            self.start = "%s.%d." % (prefix, n)
+            return
+        raise AssertionError("no network left in %s.0.0/16" % prefix)
+
+    def release(self):
+        self.held.close()
+
+
 class Site:
     """One example, running.  Clients are the loopback addresses of the
     container the visitors come to: one address each."""
@@ -53,6 +87,7 @@ class Site:
         self.env = dict(os.environ, **(env or {}),
                         COMPOSE_PROJECT_NAME="mir4ge-test-%s-%s" % (name, uuid.uuid4().hex[:12]))
         self.net = "10.213.84." if name == "nginx-proxy-manager" else "10.213.83."
+        self.held = None
         self.choose()
 
     def choose(self):
@@ -64,7 +99,10 @@ class Site:
                 self.port = s.getsockname()[1]
                 self.env[name] = str(self.port)
         self.base = "http://127.0.0.1:%d" % self.port
-        net = "10.213.%d." % random.randrange(1, 255)
+        if self.held:
+            self.held.release()
+        self.held = Network("10.213")
+        net = self.held.start
         for path in ("compose.yaml", "conf.d/site.conf", "add-to-existing.yaml"):
             path = os.path.join(self.dir, path)
             if not os.path.exists(path):
@@ -76,8 +114,8 @@ class Site:
         self.net = net
 
     def start(self):
-        """The first start: somebody else may take the port or the network
-        between our choice and this"""
+        """The first start: somebody else may take the port, or a network that is
+        none of a test, between our choice and this"""
         for left in range(9, -1, -1):
             try:
                 self.compose("up", "-d")
@@ -167,7 +205,34 @@ class Site:
                                    + self.env["COMPOSE_PROJECT_NAME"]], capture_output=True, text=True).stdout.split()
             if left:
                 subprocess.run(["docker", kind, "rm", *left], capture_output=True)
+        self.held.release()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class Networks(unittest.TestCase):
+    """runs side by side do not get in each other's way"""
+
+    def test(self):
+        a, b = Network("10.213"), Network("10.213")
+        self.addCleanup(a.release)
+        self.addCleanup(b.release)
+        self.assertNotEqual(a.start, b.start)
+
+        def only(net):
+            """the choice of a run for which no other number is left"""
+            return type("Only", (Network,), {"NUMBERS": [int(net.start.split(".")[2])]})("10.213")
+        with self.assertRaisesRegex(AssertionError, "no network left"):         # b is held, Docker does not know it
+            only(b)
+        name = "mir4ge-test-net-" + uuid.uuid4().hex[:12]
+        subprocess.run(["docker", "network", "create", "--subnet", a.start + "0/25", name], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["docker", "network", "rm", name], capture_output=True)
+        a.release()
+        with self.assertRaisesRegex(AssertionError, "no network left"):         # not held, but Docker has it
+            only(a)
+        b.release()
+        again = only(b)
+        self.addCleanup(again.release)
+        self.assertEqual(again.start, b.start)
 
 
 class Example:
@@ -459,9 +524,11 @@ class BehindCDN(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        outer = Network("198.18")                                       # not private: nothing lets it in by itself
+        cls.addClassCleanup(outer.release)                              # after the site is gone
+        cls.outer = outer.start
         cls.site = site = Site("behind-proxy", "cdn")
         cls.addClassCleanup(site.close)
-        cls.outer = "198.18.%d." % random.randrange(1, 255)             # not private: nothing lets it in by itself
         shutil.copytree(site.dir + "/front", site.dir + "/cdn")
         with open(site.dir + "/cdn/default.conf") as f:
             conf = f.read()
