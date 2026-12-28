@@ -425,6 +425,12 @@ class Rule(unittest.TestCase):
                 self.assertGreaterEqual(self.seconds(find), 3 * ban * (int(bans) - 1))
                 self.assertGreater(self.seconds(again), ban)
 
+    def test_a_zone_of_its_own_bans_like_block(self):
+        with open(os.path.join(HERE, "../../README.md")) as f:
+            own = re.search(r"`mir4ge_zone zone=own:(.*);`", f.read())[1]
+        with open(os.path.join(HERE, "../../conf/modes.conf")) as f:
+            self.assertEqual(own, re.search(r"(?m)^mir4ge_zone zone=mir4ge_block:(.*);", f.read())[1])
+
 
 class Enforced(Server, unittest.TestCase):
     """The administrator asked fail2ban to ban for what detect notes"""

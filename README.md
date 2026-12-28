@@ -219,7 +219,7 @@ cd /etc/nginx/mir4ge && sed 's/zone=mir4ge_block/zone=own/' block.conf > own.con
 ```
 
 Below `include mir4ge/modes.conf;` add
-`mir4ge_zone zone=own:10m threshold=10 ban=10m window=10m;`, and include
+`mir4ge_zone zone=own:10m threshold=20 ban=10m window=10m repeat=1;`, and include
 `mir4ge/own.conf` in that server.
 
 Those who come back after a ban can be kept out of the whole server for longer, in the
