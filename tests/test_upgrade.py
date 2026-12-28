@@ -11,6 +11,7 @@ Needs Docker.  Names are unique to a run, and only they are removed.
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -360,6 +361,9 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(s.compose("ps", "-q"), running)         # what runs was not touched, nor what it keeps
         self.assertEqual(s.compose("exec", "-T", "nginx", "sh", "-c", state), before)
         self.assertEqual(s.get(40, "/")[0], 200)
+        code, said = run(make)                                   # a second time: the first one's image is there
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("successful", said)
 
         self.assertEqual(run(up)[0], 0)
         s.ready()
@@ -374,6 +378,42 @@ class Upgrade(unittest.TestCase):
         for _ in range(2):
             s.get(42, "/.git/config")
         self.assertEqual(s.get(42, "/")[0], 403)
+
+    def test_back_with_compose_stops_at_the_first_error(self):
+        """An image of the same name may be there from last time: it is not looked
+        at when the new one was not made"""
+        make = self.back()[0][3]
+        steps = ["mkdir"] + ["cat .*/%s.conf" % f for f in ("modes", "detect", "block", "block-docker",
+                                                            "allow-private", "ruleset")] + ["sed", "docker build", "docker compose ps"]
+        fake = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$CALLS"
+if echo "$(basename "$0") $*" | grep -qE "$FAIL"; then echo "no: $FAIL" >&2; exit 1; fi
+case "$(basename "$0") $*" in mkdir*|sed*) exec "$REAL/$(basename "$0")" "$@" ;; "docker build"*) cat > /dev/null ;; *) echo x ;; esac
+"""
+        for shell in ("sh", "bash"):
+            for n, fail in enumerate(steps + ["nothing at all"]):
+                with self.subTest(shell=shell, fail=fail), tempfile.TemporaryDirectory() as tmp:
+                    os.mkdir(tmp + "/bin")
+                    os.mkdir(tmp + "/real")
+                    os.mkdir(tmp + "/site")
+                    for name in ("docker", "mkdir", "sed"):
+                        with open(tmp + "/bin/" + name, "w") as f:
+                            f.write(fake)
+                        os.chmod(tmp + "/bin/" + name, 0o755)
+                        if name != "docker":
+                            os.symlink(shutil.which(name), tmp + "/real/" + name)
+                    p = subprocess.run([shell, "-c", make], cwd=tmp + "/site", capture_output=True, text=True,
+                                       env=dict(os.environ, PATH=tmp + "/bin:" + os.environ["PATH"], CALLS=tmp + "/calls",
+                                                REAL=tmp + "/real", FAIL=fail))
+                    with open(tmp + "/calls") as f:
+                        calls = f.read().splitlines()
+                    if n == len(steps):
+                        self.assertEqual((p.returncode, len(calls)), (0, len(steps) + 1), calls)
+                        self.assertRegex(calls[-1], "^docker run ")
+                    else:
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertEqual(len(calls), n + 1, calls)       # nothing after the one that failed
+                        self.assertRegex(calls[-1], fail)
 
     def test_back_with_compose(self):
         self.back_with_compose("compose", "nginx")

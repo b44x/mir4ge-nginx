@@ -176,13 +176,18 @@ With Docker Compose, in the directory of `compose.yaml`. The image of 0.1.10 doe
 the modes, so this makes one that does, from those you run now:
 
 ```sh
-mkdir mir4ge-back && for f in modes detect block block-docker allow-private ruleset; do
-  docker compose exec -T nginx cat /etc/nginx/mir4ge/$f.conf > mir4ge-back/$f.conf; done
-sed -i.new -e '/^ *mir4ge_zone /s/ repeat=[0-9]*//' -e 's/sigs-block\.conf/sigs-common.conf/' mir4ge-back/*.conf
-printf 'FROM ghcr.io/b44x/mir4ge-nginx:0.1.10\nCOPY *.conf /etc/nginx/mir4ge/\n' | docker build -t mir4ge:back -f - mir4ge-back
+( mkdir mir4ge-back &&
+  for f in modes detect block block-docker allow-private ruleset; do
+    docker compose exec -T nginx cat /etc/nginx/mir4ge/$f.conf > mir4ge-back/$f.conf || exit 1; done &&
+  sed -i.new -e '/^ *mir4ge_zone /s/ repeat=[0-9]*//' -e 's/sigs-block\.conf/sigs-common.conf/' mir4ge-back/*.conf &&
+  printf 'FROM ghcr.io/b44x/mir4ge-nginx:0.1.10\nCOPY *.conf /etc/nginx/mir4ge/\n' | docker build -t mir4ge:back -f - mir4ge-back ) &&
 C=$(docker compose ps -q nginx) &&
   docker run --rm --network "container:$C" --volumes-from "$C:ro" --entrypoint nginx mir4ge:back -t
 ```
+
+Each step waits for the one before. Did it stop before `nginx:` said anything, or is it `File exists`?
+Then there is no new image, and an old `mir4ge:back` says nothing about today: correct what failed,
+`rm -r mir4ge-back`, and run the whole block again.
 
 The last command only reads: nginx of 0.1.10 looks at the files of the container that runs, which goes on.
 Does it name a line of your own files? Take `repeat=1` or `refuse` out there, and run that command
