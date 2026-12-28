@@ -12,9 +12,12 @@ Needs Docker.  Names are unique to a run, and only they are removed.
 import os
 import re
 import subprocess
+import tempfile
 import time
 import unittest
 import uuid
+
+import test_examples
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OLD, NEW = "ghcr.io/b44x/mir4ge-nginx:0.1.10", os.environ.get("MIR4GE_IMAGE", "mir4ge")
@@ -220,6 +223,126 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(i.listed(), listed)
         self.assertEqual(i.files()["fake/env.txt"], files["fake/env.txt"])
         self.in_robots(i, listed)
+
+    @staticmethod
+    def back():
+        """"Back to 0.1.10": the blocks of commands, in their order"""
+        with open(os.path.join(ROOT, "UPGRADING.md")) as f:
+            text = f.read()
+        part = re.search(r"(?ms)^### Back to 0\.1\.10\n(.*?)^## ", text)[1]
+        blocks = [re.sub(r"(?m)^   ", "", b) if b.startswith("   ") else b
+                  for b in re.findall(r"(?ms)^ *```sh\n(.*?)^ *```$", part)]
+        place = re.search(r"(?ms)^## Put a new module in place\n(.*?)^## ", text)[1]
+        return blocks, re.findall(r"(?ms)^```sh\n(.*?)^```$", place)[1]
+
+    def test_back_with_a_module_of_your_own(self):
+        """all modes, and zones of one's own as the README makes them: they stay
+        what they are, and each site keeps its bans to itself"""
+        (words, look, attempt, *_), place = self.back()
+        with open(os.path.join(ROOT, "README.md")) as f:
+            readme = f.read()
+        copy = re.search(r"(?m)^cd /etc/nginx/mir4ge && sed .*own\.conf$", readme)[0]
+        mode = re.search(r"(?ms)^mir4ge zone=customer1;\n.*?(?=^```)", readme)[0]
+        zone = re.search(r"(?m)^mir4ge_zone zone=customer1:.*;$", readme)[0]
+        self.assertIn("repeat=", zone)
+        module = "/usr/lib/nginx/modules/ngx_http_mir4ge_module.so"
+        i = Installation(self, ("fake", "local"), False)
+        with tempfile.TemporaryDirectory() as tmp:
+            docker("cp", "%s:%s" % (i.name, module), tmp + "/old")
+            i.run(NEW)
+            docker("cp", tmp + "/old", i.name + ":/root/mir4ge_module.old")
+        i.sh(copy + "; echo 'mir4ge_trap /mine/;' >> own.conf; echo 'mir4ge_trap /shop-old/;' >> ruleset.conf;"
+             " printf '#!/bin/sh\\n' > /usr/local/bin/systemctl; chmod +x /usr/local/bin/systemctl")
+        conf = ["load_module modules/ngx_http_mir4ge_module.so;", "pcre_jit on; events {}", "error_log stderr warn;",
+                "http {", "root /usr/share/nginx/html;", "include mir4ge/modes.conf;",
+                zone.replace("customer1", "own"), zone,
+                "server { listen 80; include mir4ge/detect.conf; }",
+                "server { listen 81; include mir4ge/block.conf; }",
+                "server { listen 82; include mir4ge/own.conf; }",
+                "server { listen 83; include mir4ge/block-docker.conf; }",
+                "server { listen 84; " + mode.replace("\n", " "),
+                'mir4ge_sig "evil-one" name=mine refuse;', "}", "}"]
+
+        def write():
+            docker("exec", "-i", i.name, "sh", "-c", "cat > /etc/nginx/nginx.conf", stdin="\n".join(conf) + "\n")
+        write()
+        i.sh("nginx -t 2>&1; nginx -s reload; sleep 1")
+        # the old module does not take it, and nginx goes on
+        said = i.sh("{ " + attempt.strip() + "; } 2>&1 || true")
+        self.assertIn("load_module /root/mir4ge_module.old;", said)
+        self.assertIn('invalid parameter "repeat=1"', said)
+        self.assertEqual(i.ask("/", 99), 200)
+        i.sh(words)
+        self.assertRegex(docker("exec", i.name, "sh", "-c", words + "echo again", check=False), "File exists")
+        found = i.sh("{ " + look.strip() + "; } 2>/dev/null")
+        self.assertEqual([l.split(":")[0] for l in found.splitlines()], ["/etc/nginx/nginx.conf"] * 3, found)
+        for line in range(len(conf)):
+            conf[line] = conf[line].replace(" repeat=1", "").replace(" refuse", "")
+        write()
+        self.assertEqual(i.sh("{ " + look.strip() + "; } 2>/dev/null"), "")
+        self.assertIn("successful", i.sh("{ " + attempt.strip() + "; } 2>&1"))
+        self.assertNotIn("nginx.conf.try", i.sh("ls /etc/nginx"))
+        self.assertIn("BACK", i.sh("{ " + place.strip() + "; } 2>&1"))
+        docker("restart", i.name)                                # what systemctl would do
+        i.ready()
+        self.assertEqual(i.sh("cmp %s /root/mir4ge_module.old && echo same" % module).strip(), "same")
+
+        def codes(port, client, *paths):
+            return [i.ask(":%d%s" % (port, path), client) for path in paths]
+        trap, sites = "/.git/x", (80, 81, 82, 83, 84)
+        for n, port in enumerate(sites):
+            with self.subTest(port=port):
+                client = 100 + n
+                self.assertEqual(codes(port, client, "/", trap, "/"), [200, 404, 200])       # one hit is no ban
+                self.assertEqual(codes(port, client, trap, "/"), [404, 200 if port == 80 else 403])
+                shut = {80: set(), 81: {81, 83}, 82: {82}, 83: {81, 83}, 84: {84}}[port]
+                self.assertEqual({p for p in sites if codes(p, client, "/") == [403]}, shut)
+        for path in ("/mine/", "/shop-old/"):                    # what the owner added is still there
+            self.assertEqual(codes(82, 120, path), [404])
+        self.assertEqual(codes(82, 120, "/"), [403])
+        # everybody has Docker's address: block-docker lets it in, block does not
+        shared = i.sh("a=$(hostname -i | cut -d' ' -f1); for p in 83 83 83 81 81 81; do"
+                      " curl -s -o /dev/null http://$a:$p%s; curl -s -o /dev/null -w '%%{http_code} ' http://$a:$p/; done" % trap)
+        self.assertEqual(shared.split(), ["200", "200", "200", "200", "403", "403"])
+
+    def test_back_with_compose(self):
+        blocks, _ = self.back()
+        make, up = blocks[3:]
+        tag = "mir4ge-test-back:" + uuid.uuid4().hex[:12]
+        self.addCleanup(docker, "rmi", tag, check=False)
+        self.assertIn("mir4ge:back", up)
+        s = test_examples.Site("compose", env={"MIR4GE_IMAGE": NEW})
+        self.addCleanup(s.close)
+
+        def run(commands):
+            p = subprocess.run(["sh", "-c", commands.replace("mir4ge:back", tag)], cwd=s.dir, env=s.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return p.stdout
+        extra = os.path.join(s.dir, "conf.d", "own.conf")
+        with open(extra, "w") as f:
+            f.write("mir4ge_zone zone=own:1m threshold=20 ban=5m window=10m repeat=1;\n"
+                    "server { listen 81; root /usr/share/nginx/html; mir4ge zone=own; include mir4ge/ruleset.conf; }\n")
+        s.start()
+        decoy = s.get(40, "/.env")
+        self.assertIn('invalid parameter "repeat=1" in /etc/nginx/conf.d/own.conf:1', run(make))
+        self.assertEqual(s.get(40, "/")[0], 200)                 # what runs was not touched
+        with open(extra) as f:
+            text = f.read()
+        with open(extra, "w") as f:
+            f.write(text.replace(" repeat=1", ""))
+        self.assertIn("successful", run(make.strip().splitlines()[-1]))
+        run(up)
+        s.ready()
+        self.assertIn(tag, s.compose("ps", "--format", "{{.Image}}"))
+        self.assertEqual(s.get(40, "/.env"), decoy)              # the decoys of this installation
+        for _ in range(4):
+            s.get(41, "/.git/config")
+        self.assertEqual(s.get(41, "/")[0], 200)                 # still detect
+        s.env["MIR4GE_IMAGE"] = tag
+        s.block("block")
+        for _ in range(2):
+            s.get(42, "/.git/config")
+        self.assertEqual(s.get(42, "/")[0], 403)
 
     def test_edited_by_hand(self):
         """traps taken out of the file are not put back, traps written otherwise

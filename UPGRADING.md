@@ -51,17 +51,27 @@ the old one until the restart.
 Take the new module and restart nginx: you built it yourself, then
 [put it in place](#put-a-new-module-in-place); with Docker, take the new image. The restart
 forgets bans and scores. From an older version, read [0.1.10](#to-0110) and
-[0.1.9](#to-019) too. Nothing of what you have changes by itself: `http.conf` with
-`server.conf` stays as it is.
+[0.1.9](#to-019) too. **Keep the old module, or the name of the old image, for some days**, to
+be able to go [back](#back-to-0110).
 
-The new module compiles a pattern once, however many of your sites include it. With many
-sites nginx needs much less memory. What the rules do is the same.
+**Whom mir4ge bans, for how long and with what answer does not change by itself,** with one
+exception: secret traps in a container that does not keep `local/`. `http.conf` with `server.conf`, the rules,
+your decoys and your canaries stay as they are, and so does what the Docker image does without a
+configuration of yours: an hour in the tarpit. This does change:
 
-A ban's 403 now says `Cache-Control: no-store`, so that a cache in front does not give it to
-others. Who is refused, and with what page, is the same. Did you add that header yourself? Then
-it is there twice, which does no harm.
+| | before | now | you have to do something |
+|---|---|---|---|
+| 403 of a ban, with `mir4ge_action deny` | no `Cache-Control` | `no-store`, so that a cache in front does not give it to others | no. Did you add it yourself? Then it is there twice, which does no harm |
+| memory, with many sites | each site has the patterns once more | they are there once | no |
+| secret traps, of a new installation | `mir4ge-init` made 2 to 5, one hit banned | none | no |
+| secret traps you have | one hit bans | the same, as long as `local/` stays: no Docker, or a volume for it | [read this](#secret-traps) |
+| secret traps in a container without a volume for `local/`, also with one for `fake/` | new ones with each container | none | [read this](#secret-traps) |
+| `MIR4GE_ROBOTS`, `--robots`, without secret traps | made them | makes [listed traps](README.md#staying-invisible), which ban nobody | no |
+| the [examples](examples) | refused nobody until you took out `mir4ge_dry_run on` | refuse nobody until you write `block-docker` | [when you run one from a clone](#an-example-from-a-clone) |
 
-New, if you want them, are the [modes](README.md#detect-then-block): copy `modes.conf`,
+### The new modes
+
+They are there if you want them: [detect and block](README.md#detect-then-block). Copy `modes.conf`,
 `detect.conf`, `block.conf`, `block-docker.conf`, `allow-private.conf` and
 `ruleset.conf` from `conf/` to `/etc/nginx/mir4ge/`, and `rules/sigs-block.conf` to
 `/etc/nginx/mir4ge/rules/`. The Docker image has them. **Restart nginx with the new
@@ -73,10 +83,9 @@ something of yours count refusals or act on `$mir4ge_status`? `refused` is one r
 403, not a ban. Update the exporter first: the one from before counts such a line as the event
 `other` and not as a refusal.
 
-The [examples](examples) use them and do not start with an older image. Do you run one from a
-clone? After `git pull`, run `docker compose pull` before `docker compose up -d`.
+### Secret traps
 
-**`mir4ge-init` makes no secret traps any more.** Their paths are in your public `robots.txt`, so
+**`mir4ge-init` makes no new ones any more.** Their paths are in your public `robots.txt`, so
 anybody can put one into a page as a picture, and your visitors are banned for looking at it.
 
 Do you have some already? What `local/secret-traps.conf` says decides, not that the file is there:
@@ -96,11 +105,16 @@ To give them up, in this order:
    `mir4ge-init --robots /path/to/robots.txt`: it puts [listed traps](README.md#staying-invisible) in
    their place, which are only logged. With Docker and `MIR4GE_ROBOTS`, the next start does that.
 
-A container without volumes for `fake/` and `local/` has no secret traps from its first start with the
-new image on. With `MIR4GE_ROBOTS` it gets listed traps. The lines of earlier containers stay
+A container without a volume for `local/` has no secret traps from its first start with the
+new image on, also when it has one for `fake/`. With `MIR4GE_ROBOTS` it gets listed traps. The lines of earlier containers stay
 in your `robots.txt`, since nothing tells them from yours, and do no harm.
 
-**Did you switch blocking on in an example,** with `mir4ge_dry_run off`? A change you did not commit
+### An example from a clone
+
+The examples use the modes and do not start with an older image. After `git pull`, run
+`docker compose pull` before `docker compose up -d`.
+
+**Did you switch blocking on,** with `mir4ge_dry_run off`? A change you did not commit
 stops `git pull`, and nothing changes until you decide. If you committed it, git merges: with a
 conflict, or without one and without asking. So look before you start it again:
 
@@ -114,6 +128,86 @@ not the same as before. A ban is ten minutes
 and a plain 403, where it was an hour, in some examples in the tarpit. Missing pages no longer
 count, and private addresses are never banned, except in a location with a `mir4ge_allow` of its
 own: that replaces the list.
+
+### Back to 0.1.10
+
+**You use none of the modes, no `repeat` and no `refuse`?** Then nothing in your configuration has to
+change: put the old module back, with the second block of commands
+[above](#put-a-new-module-in-place), or name the image `ghcr.io/b44x/mir4ge-nginx:0.1.10`.
+
+Otherwise the configuration goes first: 0.1.10 does not know these two words, and nginx does not start
+with them. Without them the modes work there too. So a site in `detect` stays in `detect`, and one
+with a zone of its own, such as `own.conf`, keeps it. **Do not write `server.conf` for
+`detect.conf`:** that bans for an hour at the first trap.
+
+With a module you built yourself, as root:
+
+1. Take the words out of two files of mir4ge. What you changed in them stays. `File exists`? Then you
+   did this before.
+
+   ```sh
+   cd /etc/nginx/mir4ge && mkdir /root/mir4ge-0.2.0 && cp -a . /root/mir4ge-0.2.0/ &&
+     sed -i '/^ *mir4ge_zone /s/ repeat=[0-9]*//' modes.conf &&
+     sed -i 's/sigs-block\.conf/sigs-common.conf/' ruleset.conf
+   ```
+
+2. Take them out of lines of your own. This shows where they are, and nothing when you are done:
+
+   ```sh
+   nginx -t && nginx -T 2>/dev/null | awk '/^# configuration file /{f=$4}
+     /^[^#]*(mir4ge_zone.* repeat=|mir4ge_sig.* refuse|sigs-block)/{print f $0}'
+   ```
+
+   Write `sigs-common.conf` for `sigs-block.conf`, and nothing for `repeat=1` and `refuse`.
+3. Let the old module read all of it, while nginx goes on with the new one:
+
+   ```sh
+   cd /etc/nginx && sed 's|^ *load_module .*ngx_http_mir4ge_module\.so.*|load_module /root/mir4ge_module.old;|' nginx.conf > nginx.conf.try &&
+     grep mir4ge_module.old nginx.conf.try && nginx -t -c /etc/nginx/nginx.conf.try; rm nginx.conf.try
+   ```
+
+   It has to show the line with `mir4ge_module.old`, and `successful`. An error names the line to
+   correct. Nothing at all? Your `load_module` is in another file: look for it, and try with a copy.
+   You did not keep the old module? Build `v0.1.10` again, and put it there under that name.
+4. Only then put the old module back, with the second block of commands [above](#put-a-new-module-in-place).
+
+With Docker Compose, in the directory of `compose.yaml`. The image of 0.1.10 does not have the files of
+the modes, so this makes one that does, from those you run now:
+
+```sh
+mkdir mir4ge-back && for f in modes detect block block-docker allow-private ruleset; do
+  docker compose exec -T nginx cat /etc/nginx/mir4ge/$f.conf > mir4ge-back/$f.conf; done
+sed -i.new -e '/^ *mir4ge_zone /s/ repeat=[0-9]*//' -e 's/sigs-block\.conf/sigs-common.conf/' mir4ge-back/*.conf
+printf 'FROM ghcr.io/b44x/mir4ge-nginx:0.1.10\nCOPY *.conf /etc/nginx/mir4ge/\n' | docker build -t mir4ge:back -f - mir4ge-back
+MIR4GE_IMAGE=mir4ge:back docker compose run --rm --no-deps nginx nginx -t
+```
+
+Does it name a line of your own files? Take `repeat=1` or `refuse` out there, and run the last line
+again. When it says `successful`:
+
+```sh
+MIR4GE_IMAGE=mir4ge:back docker compose up -d
+```
+
+Write `MIR4GE_IMAGE=mir4ge:back` into the file `.env` next to `compose.yaml`, or the next `up` takes another
+image. There is no example for Nginx Proxy Manager in 0.1.10, and its fixed address does not allow the test
+beside it: [take mir4ge out](examples/README.md#you-run-nginx-proxy-manager-already) there.
+
+What is different then, in `block` and in zones of your own:
+
+- **Every hit counts in full.** The same trap twice bans, where it took eleven hits. A page that shows a
+  trap as a picture can ban who opens it twice. Is that too strict? Go back to `detect`.
+- A clear payload is 10 points and goes on to your application. It gets no 403 of its own.
+- A ban's 403 has no `Cache-Control`. With a cache or CDN in front, do not let it keep 403.
+
+nginx restarts and forgets bans and scores. Decoys, canaries and secret traps stay when `fake/` and
+`local/` do, and listed traps go on banning nobody. **A container that does not keep `local/` gets
+secret traps again**, as every one of 0.1.10 does, and with `MIR4GE_ROBOTS` their paths are added to
+your `robots.txt`.
+
+Leave the exporter as it is: the one of 0.2.0 reads the log of both. An older one does not
+take the counts of the new one when there is a `refused` in them. It puts the file aside as `.bad`
+and counts again from the log that is there.
 
 ## To 0.1.10
 
