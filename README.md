@@ -39,6 +39,7 @@ protect a login, and does not replace updates. Begin with a
 | look up a directive | [Configuration guide](https://b44x.github.io/mir4ge-nginx/configuration.html), or [below](#directives) |
 | watch it | [Grafana dashboard, alerts and exporter](contrib/prometheus) |
 | know what it costs and what it stops | [benchmarks](https://b44x.github.io/mir4ge-nginx/benchmarks.html), and the [test for your own site](tests/efficacy) |
+| keep them out in the firewall | [filter and jail for fail2ban](contrib/fail2ban) |
 | solve a problem, or take it out | [When something is wrong](TROUBLESHOOTING.md) |
 | update, or go back | [Upgrading](UPGRADING.md) |
 | report or change something | [Contributing](CONTRIBUTING.md), [security](SECURITY.md) |
@@ -174,8 +175,9 @@ To watch it in Grafana, with alerts, see
 Begin with `detect`. **mir4ge bans nobody in that mode**, however many points
 they collect, because it is a [dry run](#mir4ge_dry_run). That holds for every
 location that does not set `mir4ge_dry_run off` or a mode of its own.
-**Other programs still can.** One that reads mir4ge's lines and acts on them, such as
-fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds for nginx only.
+**Other programs still can.** One that reads mir4ge's lines and acts on them, such as a
+filter of your own for fail2ban or a rule in your SIEM, bans in `detect` as well: a dry run holds
+for nginx only. [Our jail](contrib/fail2ban) is off, and leaves `detect` alone unless you tell it.
 Let such a program act only where both are true: `$mir4ge_status` is `trap` or `ban`, **and**
 `$mir4ge_ban_state` is `new`. Neither will do alone. `ban` is also the status of every refusal
 after the first, and `new` can stand beside `dry_trap` in `detect`. `scored` is written in both modes.
@@ -207,6 +209,23 @@ who was banned in `block` less than ten minutes ago.
 `nginx -t` warns that no rule bans on its own in the zone `mir4ge_detect`. That
 is meant. An address can still get there with many hits: 100 with a private marker, or 10 000
 others. For a second it is then noted as `dry_ban`, without the rule. It is not refused.
+
+**All sites in `block` share their bans:** who is banned on one gets 403 on the others.
+For a site that is to ban on its own, such as that of another owner, make a copy with
+another zone:
+
+```sh
+cd /etc/nginx/mir4ge && sed 's/zone=mir4ge_block/zone=own/' block.conf > own.conf
+```
+
+Below `include mir4ge/modes.conf;` add
+`mir4ge_zone zone=own:10m threshold=20 ban=10m window=10m repeat=1;`, and include
+`mir4ge/own.conf` in that server.
+
+Those who come back after a ban can be kept out of the whole server for longer, in the
+firewall: there is a jail for [fail2ban](contrib/fail2ban), to switch on yourself. Programs that
+act on hits should read the log `mir4ge_hits` described there, never the error
+log: anybody can write lines into that.
 
 `http.conf` with `server.conf`, the set of earlier versions (tarpit, an hour,
 missing pages count), stays as it is. Moving over is up to you: put `modes.conf`
@@ -919,7 +938,7 @@ In these lines, everything taken from the request is escaped (`\xHH`) and cut at
 of a missing file into its own messages as it is, line breaks included, so anybody
 can add a line that looks like one of mir4ge's. Read it to find out what happened,
 and let programs act only on an access log with fixed fields: the JSON line under
-[Variables](#variables).
+[Variables](#variables), or `mir4ge_hits` for [fail2ban](https://github.com/b44x/mir4ge-nginx/tree/main/contrib/fail2ban).
 
 ## Upgrading
 

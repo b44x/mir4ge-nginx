@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDES = ["README.md", "UPGRADING.md", "TROUBLESHOOTING.md", "CONTRIBUTING.md", "SECURITY.md", "examples/README.md",
-          "contrib/prometheus/README.md", "tests/efficacy/README.md"]
+          "contrib/prometheus/README.md", "contrib/fail2ban/README.md", "tests/efficacy/README.md"]
 OWN = "https://github.com/b44x/mir4ge-nginx/blob/main/"
 
 

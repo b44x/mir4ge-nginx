@@ -63,7 +63,7 @@ jobs:
         with:
           persist-credentials: false
       - run: make examples
-
+      - run: make fail2ban
 
   # the README's installation, UPGRADING.md and TROUBLESHOOTING.md, on a clean Debian
   install:
